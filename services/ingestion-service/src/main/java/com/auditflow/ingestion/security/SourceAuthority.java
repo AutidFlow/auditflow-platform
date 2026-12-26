@@ -4,12 +4,26 @@ import com.auditflow.ingestion.intake.Source;
 import org.jspecify.annotations.Nullable;
 
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.Optional;
 
 /** A credential proves either one approved binding or nothing. */
-interface SourceAuthority extends AutoCloseable {
+public interface SourceAuthority extends AutoCloseable {
 
     Optional<Source> resolve(@Nullable String presented) throws SQLException;
+
+    /**
+     * How far the source that this credential proves has confirmed its log, or null when it never did.
+     * Synthetic local sources have no ledger, and every other failure is an exception.
+     */
+    default @Nullable Instant confirmedThrough(String credential) throws SQLException {
+        throw new SQLException("No coverage ledger");
+    }
+
+    /** @return how far coverage reaches now */
+    default Instant recordCoverage(String credential, Instant from, Instant to, @Nullable String reason) throws SQLException {
+        throw new SQLException("No coverage ledger");
+    }
 
     default void checkAvailable() throws SQLException {
     }

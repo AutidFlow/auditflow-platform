@@ -36,6 +36,8 @@ class IngestionPublisherTest {
     private record Request(String method, String token, String type, String body) {
     }
 
+    private static final Instant REFUSED_AT = Instant.parse("2026-01-02T03:04:05Z");
+
     @TempDir
     Path directory;
     private HttpServer server;
@@ -93,7 +95,7 @@ class IngestionPublisherTest {
         accepted(500);
         accepted(1);
         assertThat(publisher("tok-1").publish(IntStream.range(0, 501).mapToObj(IngestionPublisherTest::event).toList()))
-                .isTrue();
+                .contains(List.of());
         assertThat(sent).hasSize(2).allSatisfy(request -> {
             assertThat(request.method()).isEqualTo("POST");
             assertThat(request.type()).isEqualTo("application/json");
@@ -112,7 +114,7 @@ class IngestionPublisherTest {
                 {"accepted":1,"rejected":[{"index":1,"eventId":"evt-2","error":"validation","message":"private"}]}
                 """));
         var cut = event(2).toBuilder().query("SELECT 'it\\'s private_marker").build();
-        assertThat(publisher("").publish(List.of(event(1), cut))).isTrue();
+        assertThat(publisher("").publish(List.of(event(1), cut))).contains(List.of(REFUSED_AT));
         assertThat(sent.get(0).token()).isNull();
         assertThat(sent.get(0).body()).contains("SELECT ?").doesNotContain("private_marker");
         assertThat(Files.readAllLines(quarantine())).singleElement().asString()
@@ -127,7 +129,7 @@ class IngestionPublisherTest {
         replies.add(new Answer(413, ""));
         accepted(1);
         replies.add(new Answer(400, ""));
-        assertThat(publisher("").publish(List.of(event(1), event(2)))).isTrue();
+        assertThat(publisher("").publish(List.of(event(1), event(2)))).contains(List.of(REFUSED_AT));
         assertThat(sent).hasSize(3);
         assertThat(Files.readString(quarantine())).contains("evt-2").doesNotContain("evt-1");
     }
@@ -136,7 +138,7 @@ class IngestionPublisherTest {
     void quarantineFailureHoldsTheCheckpoint() throws IOException {
         Files.createDirectory(quarantine());
         replies.add(new Answer(400, "private"));
-        assertThat(publisher("").publish(List.of(event(1)))).isFalse();
+        assertThat(publisher("").publish(List.of(event(1)))).isEmpty();
     }
 
     @ParameterizedTest
@@ -144,9 +146,9 @@ class IngestionPublisherTest {
     void holdsTheCheckpointAndBacksOffWithoutForwardingCredentials(int status) {
         replies.add(new Answer(status, "private"));
         var publisher = publisher("secret");
-        assertThat(publisher.publish(List.of(event(1)))).isFalse();
+        assertThat(publisher.publish(List.of(event(1)))).isEmpty();
         assertThat(publisher.ready()).isFalse();
-        assertThat(publisher.publish(List.of(event(1)))).isFalse();
+        assertThat(publisher.publish(List.of(event(1)))).isEmpty();
         assertThat(sent).hasSize(1);
         assertThat(quarantine()).doesNotExist();
     }
@@ -157,7 +159,7 @@ class IngestionPublisherTest {
             "{\"accepted\":0,\"rejected\":[{\"index\":0,\"eventId\":\"wrong\"}]}"})
     void anInvalidReceiptNeverAdvancesTheCheckpoint(String body) {
         replies.add(new Answer(200, body));
-        assertThat(publisher("").publish(List.of(event(1)))).isFalse();
+        assertThat(publisher("").publish(List.of(event(1)))).isEmpty();
         assertThat(quarantine()).doesNotExist();
     }
 

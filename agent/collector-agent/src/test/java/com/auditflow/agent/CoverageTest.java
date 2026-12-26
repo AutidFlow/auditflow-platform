@@ -1,0 +1,668 @@
+package com.auditflow.agent;
+
+import com.auditflow.agent.collector.CoverageClaim;
+import com.auditflow.agent.collector.MySqlGeneralLogCollector;
+import com.auditflow.agent.publish.IngestionPublisher;
+import com.auditflow.common.json.AuditJson;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpsServer;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.mysql.MySQLContainer;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+import tools.jackson.databind.JsonNode;
+
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManagerFactory;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyStore;
+import java.security.MessageDigest;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * What the ledger says about the logs of two customers, after what can happen
+ * to a log or a collector. Both servers are real, and so is the registry. Only
+ * the HTTP between them is a stand-in, for what SourceEnrollmentTest covers.
+ */
+@Testcontainers(disabledWithoutDocker = true)
+class CoverageTest {
+
+    @Container
+    static final MySQLContainer ACME_SERVER = mysql();
+    @Container
+    static final MySQLContainer BETA_SERVER = mysql();
+    @Container
+    static final PostgreSQLContainer REGISTRY = new PostgreSQLContainer("postgres:16-alpine");
+
+    @TempDir
+    static Path keys;
+    @TempDir
+    Path directory;
+
+    private static SSLSocketFactory systemTrust;
+    private static HttpsServer intake;
+    private static JdbcTemplate ledger;
+    private static JdbcTemplate acmeRoot;
+    private static JdbcTemplate betaRoot;
+    private static int sources;
+
+    private Source acme;
+    private Source beta;
+
+    /** What intake answers instead of its own decision; 0 leaves it alone. */
+    private static volatile int batchStatus;
+    private static volatile int verifyStatus;
+    private static volatile int stateStatus;
+    private static volatile int claimStatus;
+    /** The claim is stored, and then the answer is lost. */
+    private static volatile boolean loseAnswer;
+    private static volatile String claimAnswer;
+    /** Approval is withdrawn, or cannot be read, once the claim is stored. */
+    private static volatile int verifyStatusAfterClaim;
+
+    private record Delivered(String customer, String id, String query, Instant at) {
+    }
+
+    private static final List<Delivered> delivered = new CopyOnWriteArrayList<>();
+    private static final List<String> claims = new CopyOnWriteArrayList<>();
+
+    private static MySQLContainer mysql() {
+        return new MySQLContainer("mysql:9").withDatabaseName("shop").withUsername("test").withPassword("test")
+                .withConfigurationOverride("mysql-conf");
+    }
+
+    @BeforeAll
+    static void start() throws Exception {
+        Flyway.configure().dataSource(REGISTRY.getJdbcUrl(), REGISTRY.getUsername(), REGISTRY.getPassword()).load().migrate();
+        ledger = new JdbcTemplate(new SingleConnectionDataSource(REGISTRY.getJdbcUrl(), REGISTRY.getUsername(),
+                REGISTRY.getPassword(), true));
+        ledger.execute("CREATE ROLE intake LOGIN PASSWORD 'synthetic' IN ROLE auditflow_ingestion");
+        acmeRoot = root(ACME_SERVER);
+        betaRoot = root(BETA_SERVER);
+
+        intake = PackagedJarIT.secureReceiver(keys);
+        intake.createContext("/api/v1/events/batch", exchange -> answer(exchange, CoverageTest::batch));
+        intake.createContext("/api/v1/source/verify", exchange -> answer(exchange, CoverageTest::verify));
+        intake.createContext("/api/v1/source/coverage", exchange -> answer(exchange, CoverageTest::coverage));
+        intake.start();
+        KeyStore trusted = KeyStore.getInstance(keys.resolve("trust.p12").toFile(), "fixture".toCharArray());
+        var managers = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
+        managers.init(trusted);
+        SSLContext context = SSLContext.getInstance("TLS");
+        context.init(null, managers.getTrustManagers(), null);
+        systemTrust = HttpsURLConnection.getDefaultSSLSocketFactory();
+        HttpsURLConnection.setDefaultSSLSocketFactory(context.getSocketFactory());
+    }
+
+    private static JdbcTemplate root(MySQLContainer server) {
+        var db = new JdbcTemplate(new SingleConnectionDataSource(server.getJdbcUrl().replace("/shop", "/mysql"),
+                "root", "test", true));
+        db.execute("CREATE USER agent IDENTIFIED BY 'read-only'");
+        db.execute("GRANT SELECT ON mysql.general_log TO agent");
+        return db;
+    }
+
+    @AfterAll
+    static void stop() {
+        if (systemTrust != null) {
+            HttpsURLConnection.setDefaultSSLSocketFactory(systemTrust);
+        }
+        if (intake != null) {
+            intake.stop(0);
+        }
+    }
+
+    @BeforeEach
+    void enroll() {
+        batchStatus = verifyStatus = stateStatus = claimStatus = verifyStatusAfterClaim = 0;
+        loseAnswer = false;
+        claimAnswer = null;
+        delivered.clear();
+        claims.clear();
+        ledger.execute("TRUNCATE source_coverage, ingestion_credentials, ingestion_sources");
+        sources++;
+        acme = new Source("acme", acmeRoot, ACME_SERVER);
+        beta = new Source("beta", betaRoot, BETA_SERVER);
+    }
+
+    private record Answer(int status, String body) {
+    }
+
+    private interface Handler {
+        Answer handle(HttpExchange request, String body) throws SQLException;
+    }
+
+    private static void answer(HttpExchange exchange, Handler handler) throws IOException {
+        try (exchange) {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            Answer answer;
+            try {
+                answer = handler.handle(exchange, body);
+            } catch (SQLException e) {
+                answer = new Answer("42501".equals(e.getSQLState()) ? 403 : "22023".equals(e.getSQLState()) ? 400 : 503, "");
+            }
+            byte[] bytes = answer.body.getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(answer.status, bytes.length == 0 ? -1 : bytes.length);
+            if (bytes.length > 0) {
+                exchange.getResponseBody().write(bytes);
+            }
+        }
+    }
+
+    /** Permanently refuses what asks for it. */
+    private static Answer batch(HttpExchange request, String body) {
+        if (batchStatus != 0) {
+            return new Answer(batchStatus, "");
+        }
+        String customer = request.getRequestHeaders().getFirst("X-Audit-Customer");
+        List<String> rejected = new ArrayList<>();
+        int index = 0;
+        JsonNode events = AuditJson.mapper().readTree(body);
+        for (JsonNode event : events) {
+            assertThat(event.get("customerId").asString()).isEqualTo(customer);
+            String query = event.hasNonNull("query") ? event.get("query").asString() : "";
+            if (query.contains("refuse_me")) {
+                rejected.add("{\"index\":" + index + "}");
+            } else {
+                delivered.add(new Delivered(customer, event.get("eventId").asString(), query,
+                        Instant.parse(event.get("occurredAt").asString())));
+            }
+            index++;
+        }
+        return new Answer(200, "{\"accepted\":" + (events.size() - rejected.size()) + ",\"rejected\":" + rejected + "}");
+    }
+
+    private static Answer verify(HttpExchange request, String body) throws SQLException {
+        return verifyStatus != 0 ? new Answer(verifyStatus, "") : new Answer(proven(request) ? 204 : 403, "");
+    }
+
+    private static Answer coverage(HttpExchange request, String body) throws SQLException {
+        if (!proven(request)) {
+            return new Answer(403, "");
+        }
+        boolean asks = request.getRequestMethod().equals("GET");
+        int instead = asks ? stateStatus : claimStatus;
+        if (instead != 0) {
+            return new Answer(instead, "");
+        }
+        try (var db = DriverManager.getConnection(REGISTRY.getJdbcUrl(), "intake", "synthetic");
+             var query = db.prepareStatement(asks ? "SELECT source_coverage_state(?)"
+                     : "SELECT record_source_coverage(?, ?::timestamptz, ?::timestamptz, ?)")) {
+            query.setBytes(1, digest(request.getRequestHeaders().getFirst("X-Audit-Token")));
+            if (!asks) {
+                JsonNode claim = AuditJson.mapper().readTree(body);
+                assertThat(claim.propertyNames()).containsExactlyInAnyOrder("from", "to", "reason");
+                claims.add(request.getRequestHeaders().getFirst("X-Audit-Customer") + " " + body);
+                query.setString(2, claim.get("from").asString());
+                query.setString(3, claim.get("to").asString());
+                query.setString(4, claim.get("reason").isNull() ? null : claim.get("reason").asString());
+            }
+            try (var row = query.executeQuery()) {
+                row.next();
+                if (!asks && verifyStatusAfterClaim != 0) {
+                    verifyStatus = verifyStatusAfterClaim;
+                }
+                OffsetDateTime through = row.getObject(1, OffsetDateTime.class);
+                if (!asks && loseAnswer) {
+                    return new Answer(503, "");
+                }
+                return new Answer(200, !asks && claimAnswer != null ? claimAnswer : "{\"confirmedThrough\":"
+                        + (through == null ? "null" : "\"" + through.toInstant() + "\"") + "}");
+            }
+        }
+    }
+
+    private static boolean proven(HttpExchange request) throws SQLException {
+        var headers = request.getRequestHeaders();
+        try (var db = DriverManager.getConnection(REGISTRY.getJdbcUrl(), "intake", "synthetic");
+             var query = db.prepareStatement("SELECT customer_id, source_id, mysql_instance FROM resolve_ingestion_source(?)")) {
+            query.setBytes(1, digest(headers.getFirst("X-Audit-Token")));
+            try (var row = query.executeQuery()) {
+                return row.next() && row.getString(1).equals(headers.getFirst("X-Audit-Customer"))
+                        && row.getString(2).equals(headers.getFirst("X-Audit-Source"))
+                        && row.getString(3).equals(headers.getFirst("X-Audit-Instance"));
+            }
+        }
+    }
+
+    private static byte[] digest(String token) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private record Span(Instant claimed, Instant from, Instant to, String because) {
+    }
+
+    /** What a report shows before a span that is not the first. */
+    private static void assertGap(List<Span> spans, int index, String because, Instant includes, Instant andIncludes) {
+        Span span = spans.get(index);
+        Instant end = spans.get(index - 1).to;
+        assertThat(span.because).isEqualTo(because);
+        assertThat(List.of(includes, andIncludes)).allSatisfy(time ->
+                assertThat(time).isBetween(span.claimed.isBefore(end) ? span.claimed : end, span.from));
+    }
+
+    /** One customer's server and the collector that reads it. */
+    private final class Source {
+        private final String customer;
+        private final JdbcTemplate db;
+        private final SourceBinding binding;
+        private final String token;
+        private final SingleConnectionDataSource reader;
+        private final Path checkpoint;
+        private MySqlGeneralLogCollector collector;
+        private IngestionPublisher publisher;
+
+        Source(String customer, JdbcTemplate db, MySQLContainer server) {
+            this.customer = customer;
+            this.db = db;
+            db.execute("SET time_zone = '+00:00'");
+            db.execute("SET GLOBAL general_log = ON");
+            db.execute("TRUNCATE TABLE mysql.general_log");
+            String instance = db.queryForObject("SELECT @@global.server_uuid", String.class);
+            binding = new SourceBinding(customer, customer + "-shop-" + sources, instance);
+            ledger.update("INSERT INTO ingestion_sources(source_id, customer_id, kind, mysql_instance, dedicated, approval_ref)"
+                    + " VALUES (?, ?, 'mysql', ?::uuid, true, 'A')", binding.source(), customer, instance);
+            token = ledger.queryForObject("SELECT token FROM issue_ingestion_credential(?)", String.class, binding.source());
+            reader = new SingleConnectionDataSource(server.getJdbcUrl().replace("/shop", "/mysql"), "agent", "read-only", true);
+            checkpoint = directory.resolve(customer + ".checkpoint");
+            restart(Duration.ZERO, 500);
+        }
+
+        void restart() {
+            restart(Duration.ZERO, 500);
+        }
+
+        /** A new process, with nothing but what is on disk. */
+        void restart(Duration lookback, int batchSize) {
+            publisher();
+            collector = new MySqlGeneralLogCollector(reader, binding, "shop", batchSize, checkpoint.toString(), lookback,
+                    () -> publisher.confirmedThrough());
+        }
+
+        private void publisher() {
+            publisher = new IngestionPublisher("https://127.0.0.1:" + intake.getAddress().getPort(), token, false,
+                    checkpoint.toString(), binding);
+        }
+
+        /** @return whether the collector is ready to go on, which it is not while it waits after a failure */
+        boolean poll() {
+            // as if the wait after the last failure was over
+            publisher();
+            new AgentRunner(List.of(collector), publisher).poll();
+            return publisher.ready();
+        }
+
+        void run(String alias) {
+            db.execute("SELECT 1 AS " + alias);
+        }
+
+        /** By the clock that dates the rows of the log. */
+        Instant now() {
+            BigDecimal seconds = db.queryForObject("SELECT UNIX_TIMESTAMP(NOW(6))", BigDecimal.class);
+            return Instant.ofEpochSecond(seconds.longValue(),
+                    seconds.remainder(BigDecimal.ONE).movePointRight(9).longValue());
+        }
+
+        List<Span> spans() {
+            return ledger.query("""
+                    SELECT claimed_from, covered_from, covered_to, opened_because FROM source_coverage
+                    WHERE customer_id = ? AND source_id = ? ORDER BY span""", (row, number) -> new Span(
+                    row.getObject(1, OffsetDateTime.class).toInstant(), row.getObject(2, OffsetDateTime.class).toInstant(),
+                    row.getObject(3, OffsetDateTime.class).toInstant(), row.getString(4)), customer, binding.source());
+        }
+
+        List<String> reasons() {
+            return spans().stream().map(Span::because).toList();
+        }
+
+        List<Delivered> received(String alias) {
+            return delivered.stream().filter(event -> event.customer.equals(customer) && event.query.endsWith(alias)).toList();
+        }
+
+        String saved() throws IOException {
+            return Files.exists(checkpoint) ? Files.readString(checkpoint) : null;
+        }
+    }
+
+    @Test
+    void coverageStartsAtEnrollmentAndGrowsWithWhatIsDelivered() throws Exception {
+        Instant before = acme.now();
+        assertThat(acme.poll()).isTrue();
+        Instant enrolled = acme.now();
+        acme.run("first_marker");
+        assertThat(acme.poll()).isTrue();
+
+        assertThat(acme.received("first_marker")).hasSize(1);
+        assertThat(acme.spans()).singleElement().satisfies(span -> {
+            assertThat(span.because).isEqualTo("FIRST_ENROLLMENT");
+            assertThat(span.from).isBetween(before, enrolled);
+            assertThat(span.to).isAfterOrEqualTo(acme.received("first_marker").get(0).at);
+        });
+        assertThat(acme.saved()).isNotNull();
+        assertThat(beta.spans()).isEmpty();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"301", "400", "401", "403", "429", "503", "answer lost", "{}", "not json",
+            "{\"confirmedThrough\":null}", "{\"confirmedThrough\":\"2020-01-01T00:00:00Z\"}", "withdrawn"})
+    void theCheckpointWaitsForTheClaimAndThePageIsRepeated(String failure) throws Exception {
+        acme.poll();
+        String before = acme.saved();
+        claims.clear();
+        acme.run("held_marker");
+        switch (failure) {
+            case "answer lost" -> loseAnswer = true;
+            case "withdrawn" -> verifyStatusAfterClaim = 503;
+            default -> {
+                if (failure.matches("\\d+")) {
+                    claimStatus = Integer.parseInt(failure);
+                } else {
+                    claimAnswer = failure;
+                }
+            }
+        }
+        assertThat(acme.poll()).as("backs off").isFalse();
+        assertThat(acme.saved()).isEqualTo(before);
+
+        claimStatus = verifyStatus = verifyStatusAfterClaim = 0;
+        loseAnswer = false;
+        claimAnswer = null;
+        assertThat(acme.poll()).isTrue();
+        assertThat(acme.saved()).isNotEqualTo(before);
+        assertThat(claims.stream().distinct()).as("the identical claim").hasSize(1);
+        // A process that only has the disk repeats the start and the event ids too
+        Files.writeString(acme.checkpoint, before);
+        acme.restart();
+        assertThat(acme.poll()).isTrue();
+        assertThat(acme.received("held_marker")).hasSizeGreaterThan(1)
+                .extracting(Delivered::id).containsOnly(acme.received("held_marker").get(0).id);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
+    }
+
+    @Test
+    void nothingIsClaimedForWhatWasNotDelivered() throws Exception {
+        acme.poll();
+        List<Span> before = acme.spans();
+        acme.run("undelivered_marker");
+        batchStatus = 503;
+        assertThat(acme.poll()).isFalse();
+        assertThat(acme.spans()).isEqualTo(before);
+    }
+
+    @Test
+    void aLostCheckpointReplaysWhatIsLeftAndShowsAGapToItsCustomerOnly() throws Exception {
+        acme.restart(Duration.ofHours(1), 500);
+        for (Source source : List.of(acme, beta)) {
+            source.poll();
+            source.run("same_marker");
+            source.poll();
+        }
+        List<Span> untouched = beta.spans();
+        String original = acme.received("same_marker").get(0).id;
+        Files.delete(acme.checkpoint);
+        acme.run("while_lost");
+        Instant during = acme.now();
+        acme.restart();
+        assertThat(acme.poll()).isTrue();
+
+        assertThat(acme.received("same_marker")).hasSize(2).extracting(Delivered::id).containsOnly(original);
+        assertThat(acme.received("while_lost")).hasSize(1);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "CHECKPOINT_LOST");
+        assertGap(acme.spans(), 1, "CHECKPOINT_LOST", acme.received("while_lost").get(0).at, during);
+        assertThat(beta.spans()).isEqualTo(untouched);
+        assertThat(beta.received("while_lost")).isEmpty();
+
+        acme.poll();
+        assertThat(acme.reasons()).as("it goes on from there").hasSize(2);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {403, 503})
+    void aRegistryThatDoesNotAnswerIsNotAFirstEnrollment(int status) throws Exception {
+        acme.run("early_marker");
+        acme.restart(Duration.ofHours(1), 500);
+        stateStatus = status;
+        assertThat(acme.poll()).isFalse();
+        assertThat(delivered).isEmpty();
+        assertThat(claims).isEmpty();
+        assertThat(acme.saved()).isNull();
+    }
+
+    @Test
+    void whatALookbackFindsIsDeliveredButNotProven() throws Exception {
+        acme.run("before_enrollment");
+        Instant enrolled = acme.now();
+        acme.restart(Duration.ofHours(1), 500);
+        acme.poll();
+        assertThat(acme.received("before_enrollment")).hasSize(1);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
+        assertThat(acme.spans().get(0).from).isAfterOrEqualTo(enrolled);
+    }
+
+    @Test
+    void aReplacedLogIsAGapUpToWhereItWasNoticed() throws Exception {
+        acme.poll();
+        beta.poll();
+        acme.run("erased_marker");
+        Instant erased = acme.now();
+        acme.db.execute("TRUNCATE TABLE mysql.general_log");
+        acme.run("in_new_log");
+        Instant noticed = acme.now();
+        claimStatus = 503;
+        assertThat(acme.poll()).isFalse();
+        claimStatus = 0;
+        loseAnswer = true;
+        assertThat(acme.poll()).isFalse();
+        loseAnswer = false;
+        assertThat(acme.poll()).isTrue();
+        beta.poll();
+
+        assertThat(acme.received("erased_marker")).isEmpty();
+        assertThat(acme.received("in_new_log")).isNotEmpty();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LOG_REPLACED");
+        assertGap(acme.spans(), 1, "LOG_REPLACED", erased, noticed);
+        assertThat(beta.reasons()).containsExactly("FIRST_ENROLLMENT");
+    }
+
+    @Test
+    void nothingIsCoveredWhileTheLogIsOff() throws Exception {
+        acme.poll();
+        acme.db.execute("SET GLOBAL general_log = OFF");
+        List<Span> before = acme.spans();
+        acme.run("unseen_marker");
+        Instant unseen = acme.now();
+        acme.poll();
+        acme.poll();
+        assertThat(acme.spans()).isEqualTo(before);
+
+        acme.db.execute("SET GLOBAL general_log = ON");
+        Instant on = acme.now();
+        acme.poll();
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF");
+        assertGap(acme.spans(), 1, "RECORDING_OFF", unseen, on);
+    }
+
+    @Test
+    void aLogThatWasOffBetweenTwoPollsIsAGapToo() throws Exception {
+        acme.poll();
+        acme.poll();
+        acme.db.execute("SET GLOBAL general_log = OFF");
+        Instant off = acme.now();
+        // The time of a change must not be taken from the session that made it
+        acme.db.execute("SET timestamp = 1700000000");
+        acme.db.execute("SET GLOBAL general_log = ON");
+        acme.db.execute("SET timestamp = DEFAULT");
+        Instant on = acme.now();
+        acme.poll();
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF");
+        assertGap(acme.spans(), 1, "RECORDING_OFF", off, on);
+    }
+
+    @Test
+    void anUnreadableLogIsNotCoverage() throws Exception {
+        acme.poll();
+        List<Span> before = acme.spans();
+        acme.db.execute("REVOKE SELECT ON mysql.general_log FROM agent");
+        Instant unreadable;
+        try {
+            unreadable = acme.now();
+            acme.poll();
+            acme.poll();
+            assertThat(acme.spans()).isEqualTo(before);
+        } finally {
+            acme.db.execute("GRANT SELECT ON mysql.general_log TO agent");
+        }
+        Instant readable = acme.now();
+        acme.poll();
+        assertGap(acme.spans(), 1, "RECORDING_OFF", unreadable, readable);
+        assertThat(acme.spans()).hasSize(2);
+    }
+
+    /** The loss is known from the start, and what follows it when the log comes back. */
+    @Test
+    void aCheckpointLostWhileTheLogIsOffKeepsBothReasons() throws Exception {
+        acme.poll();
+        Files.delete(acme.checkpoint);
+        acme.db.execute("SET GLOBAL general_log = OFF");
+        acme.restart();
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "CHECKPOINT_LOST");
+        assertThat(acme.spans().get(1)).satisfies(span -> assertThat(span.to).isEqualTo(span.from));
+        acme.db.execute("SET GLOBAL general_log = ON");
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "CHECKPOINT_LOST", "RECORDING_OFF");
+    }
+
+    @Test
+    void refusedEventsAreGapsAtTheirOwnTimes() throws Exception {
+        acme.poll();
+        beta.poll();
+        Instant first = acme.now();
+        acme.run("refuse_me");
+        acme.run("kept_marker");
+        acme.run("refuse_me_too");
+        Instant last = acme.now();
+        loseAnswer = true;
+        assertThat(acme.poll()).isFalse();
+        loseAnswer = false;
+        assertThat(acme.poll()).isTrue();
+        acme.poll();
+        beta.poll();
+
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "EVENTS_REFUSED", "EVENTS_REFUSED");
+        assertGap(acme.spans(), 1, "EVENTS_REFUSED", first, first);
+        Span second = acme.spans().get(2);
+        assertThat(second.claimed).isBetween(acme.received("kept_marker").get(0).at, last);
+        assertThat(second.from).as("the time before the second refusal is not whole either").isEqualTo(second.claimed);
+        assertThat(beta.reasons()).containsExactly("FIRST_ENROLLMENT");
+    }
+
+    /** Any session can choose the time zone that its rows are dated in. */
+    @Test
+    void aRefusedEventWithAMisleadingTimeNeitherHidesNorStopsAnything() throws Exception {
+        acme.poll();
+        acme.db.execute("SET time_zone = '-05:00'");
+        acme.run("refuse_me");
+        acme.db.execute("SET time_zone = '+00:00'");
+        Instant actual = acme.now();
+        assertThat(acme.poll()).isTrue();
+        assertGap(acme.spans(), 1, "EVENTS_REFUSED", actual.minus(Duration.ofHours(4)), acme.spans().get(0).to);
+
+        acme.db.execute("SET time_zone = '+05:00'");
+        acme.run("refuse_me");
+        acme.db.execute("SET time_zone = '+00:00'");
+        actual = acme.now();
+        assertThat(acme.poll()).as("no waiting until that time comes").isTrue();
+        assertGap(acme.spans(), 2, "EVENTS_REFUSED", actual, actual);
+        assertThat(acme.spans()).hasSize(3);
+    }
+
+    @Test
+    void aRefusalOnTheFirstPageStandsForTheEnrollment() throws Exception {
+        acme.run("refuse_me");
+        acme.restart(Duration.ofHours(1), 500);
+        loseAnswer = true;
+        acme.poll();
+        loseAnswer = false;
+        acme.poll();
+        Instant enrolled = acme.now();
+        acme.poll();
+        assertThat(acme.reasons()).as("nothing proves the time from the refusal to the enrollment")
+                .containsExactly("EVENTS_REFUSED", "LEDGER_BEHIND");
+        assertThat(acme.spans().get(0)).satisfies(span -> assertThat(span.to).isEqualTo(span.from));
+        assertThat(acme.spans().get(1).to).isAfterOrEqualTo(enrolled);
+    }
+
+    @Test
+    void aBacklogIsCoveredOnlyOnceItIsDelivered() throws Exception {
+        acme.restart(Duration.ZERO, 5);
+        acme.poll();
+        Instant through = acme.spans().get(0).to;
+        for (int i = 0; i < 150; i++) {
+            acme.run("backlog_marker");
+        }
+        Instant written = acme.now();
+        acme.poll();
+        assertThat(acme.received("backlog_marker")).hasSizeBetween(1, 149);
+        assertThat(acme.spans()).singleElement().extracting(Span::to).isEqualTo(through);
+        // the agent's own queries are rows too, so this takes more pages than events
+        acme.poll();
+        acme.poll();
+        assertThat(acme.received("backlog_marker")).hasSize(150);
+        assertThat(acme.spans()).singleElement().satisfies(span -> assertThat(span.to).isAfterOrEqualTo(written));
+    }
+
+    /** As after restoring the registry from a backup. A refusal on the same page must not cover it up. */
+    @Test
+    void aLedgerThatIsBehindTheCheckpointShows() throws Exception {
+        acme.poll();
+        ledger.update("UPDATE source_coverage SET covered_from = covered_from - interval '1 hour', "
+                + "claimed_from = claimed_from - interval '1 hour', covered_to = covered_to - interval '1 hour'");
+        acme.db.execute("SET time_zone = '-05:00'");
+        acme.run("refuse_me");
+        acme.db.execute("SET time_zone = '+00:00'");
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LEDGER_BEHIND", "EVENTS_REFUSED");
+    }
+
+    @Test
+    void theSyntheticLocalSourceClaimsNothing() {
+        var local = new IngestionPublisher("http://127.0.0.1:1", "", false, directory.resolve("local").toString(),
+                new SourceBinding("acme", "synthetic", null));
+        assertThat(local.confirmedThrough()).isEmpty();
+        assertThat(local.record(List.of(new CoverageClaim(Instant.EPOCH, Instant.EPOCH, null)))).isTrue();
+        assertThat(local.ready()).isTrue();
+        assertThat(claims).isEmpty();
+    }
+}

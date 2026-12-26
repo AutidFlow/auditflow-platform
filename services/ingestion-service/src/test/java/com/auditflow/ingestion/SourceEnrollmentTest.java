@@ -18,6 +18,7 @@ import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -26,6 +27,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 
 import static com.auditflow.ingestion.TestEvents.event;
 import static com.auditflow.ingestion.TestEvents.json;
@@ -194,6 +197,138 @@ class SourceEnrollmentTest {
                         new HttpSource(port, beta).post(EVENTS, independent).statusCode(), 202);
             }
             assertEvidence();
+        }
+    }
+
+    private static final String COVERAGE = "/api/v1/source/coverage";
+
+    private record Database(int port, String source, String customer, String instance, String token) {
+        HttpRequest.Builder request() {
+            return new HttpSource(port, token).request(COVERAGE).header("X-Audit-Instance", instance)
+                    .header("X-Audit-Source", source).header("X-Audit-Customer", customer);
+        }
+
+        HttpResponse<String> state() {
+            return new HttpSource(port, token).send(request().GET()).join();
+        }
+
+        HttpResponse<String> claim(String json) {
+            return new HttpSource(port, token).send(request().POST(HttpRequest.BodyPublishers.ofString(json))).join();
+        }
+    }
+
+    private static Database database(int port, String source, String customer) throws SQLException {
+        String instance = UUID.randomUUID().toString();
+        try (var owner = owner(); var stmt = owner.createStatement()) {
+            stmt.execute("INSERT INTO ingestion_sources(source_id, customer_id, kind, mysql_instance, dedicated, approval_ref)"
+                    + " VALUES ('" + source + "', '" + customer + "', 'mysql', '" + instance + "', true, 'D')");
+        }
+        return new Database(port, source, customer, instance, issue(source, 0));
+    }
+
+    private static List<String> spans(String source) throws SQLException {
+        try (var owner = owner(); var stmt = owner.createStatement(); var rows = stmt.executeQuery("""
+                SELECT customer_id || ' ' || opened_because || ' '
+                       || to_char(covered_from AT TIME ZONE 'UTC', 'HH24:MI:SS.US') || ' '
+                       || to_char(covered_to AT TIME ZONE 'UTC', 'HH24:MI:SS.US')
+                FROM source_coverage WHERE source_id = '%s' ORDER BY span""".formatted(source))) {
+            List<String> found = new ArrayList<>();
+            while (rows.next()) {
+                found.add(rows.getString(1));
+            }
+            return found;
+        }
+    }
+
+    @Test
+    void aSourceConfirmsOnlyItsOwnCoverage() throws SQLException {
+        try (var app = replica(); var db = owner(); var sql = db.createStatement()) {
+            // Whatever the database defaults to, a claim that waited must see what it waited for
+            sql.execute("ALTER ROLE source_reader SET default_transaction_isolation = 'repeatable read'");
+            Database acme = database(port(app), "ledger-acme", "acme");
+            Database beta = database(port(app), "ledger-beta", "beta");
+            assertThat(acme.state().statusCode()).isEqualTo(200);
+            assertThat(acme.state().body()).as("said, not left out").isEqualTo("{\"confirmedThrough\":null}");
+
+            var recorded = acme.claim("""
+                    {"from":"2026-01-01T00:00:00.000001Z","to":"2026-01-01T00:01:00.123456Z","reason":"FIRST_ENROLLMENT"}""");
+            assertThat(recorded.statusCode()).isEqualTo(200);
+            assertThat(recorded.body()).isEqualTo("{\"confirmedThrough\":\"2026-01-01T00:01:00.123456Z\"}");
+            assertThat(acme.state().body()).isEqualTo(recorded.body());
+            assertThat(beta.state().body()).as("another customer's history").isEqualTo("{\"confirmedThrough\":null}");
+            assertThat(acme.claim("""
+                    {"from":"2026-01-01T00:01:00.123456Z","to":"2026-01-01T00:02:00Z","reason":null}""").statusCode()).isEqualTo(200);
+            assertThat(beta.claim("""
+                    {"from":"2026-01-01T00:05:00Z","to":"2026-01-01T00:06:00Z"}""").statusCode()).isEqualTo(200);
+
+            List<String> own = List.of("acme FIRST_ENROLLMENT 00:00:00.000001 00:02:00.000000");
+            List<String> others = List.of("beta FIRST_ENROLLMENT 00:05:00.000000 00:06:00.000000");
+            // Its own credential, with each part of the other customer's binding
+            for (Database claimed : List.of(
+                    new Database(acme.port, beta.source, acme.customer, acme.instance, acme.token),
+                    new Database(acme.port, acme.source, beta.customer, acme.instance, acme.token),
+                    new Database(acme.port, acme.source, acme.customer, beta.instance, acme.token),
+                    new Database(acme.port, beta.source, beta.customer, beta.instance, acme.token))) {
+                assertThat(claimed.state().statusCode()).isEqualTo(403);
+                assertThat(claimed.claim("""
+                        {"from":"2026-01-01T00:00:00Z","to":"2026-01-01T09:00:00Z"}""").statusCode()).isEqualTo(403);
+            }
+            String times = "\"from\":\"2026-01-01T00:00:00Z\",\"to\":\"2026-01-01T09:00:00Z\"";
+            for (String body : List.of("{" + times + ",\"customerId\":\"beta\"}", "{" + times + ",\"sourceId\":\"ledger-beta\"}",
+                    "{" + times + ",\"customer\":\"acme\"}", "{" + times + ",\"reason\":\"OPERATOR_SAID_SO\"}",
+                    "{" + times + ",\"to\":\"2026-01-01T10:00:00Z\"}", "{" + times + "} {}", "[]", "null", "", "{}",
+                    "{\"from\":\"yesterday\",\"to\":\"2026-01-01T09:00:00Z\"}",
+                    "{\"from\":\"2026-01-01T00:02:00Z\",\"to\":\"2026-01-01T00:01:00Z\"}",
+                    "{\"from\":\"2026-01-01T00:00:00Z\",\"to\":\"" + Instant.now().plusSeconds(600) + "\"}",
+                    "{\"from\":\"-1000000000-01-01T00:00:00Z\",\"to\":\"+1000000000-12-31T00:00:00Z\"}")) {
+                var refused = acme.claim(body);
+                assertThat(refused.statusCode()).as(body).isEqualTo(400);
+                assertThat(refused.body()).doesNotContain("coverage claim", "PL/pgSQL", "customer", "yesterday");
+            }
+            assertThat(acme.claim("{" + times + "," + " ".repeat(2000) + "\"reason\":null}").statusCode()).isEqualTo(413);
+            assertThat(spans("ledger-acme")).isEqualTo(own);
+            assertThat(spans("ledger-beta")).isEqualTo(others);
+
+            HttpSource pushed = new HttpSource(port(app), issue("other", 0));
+            assertThat(pushed.get(COVERAGE).statusCode()).as("an API source has no log to cover").isEqualTo(403);
+            assertThat(pushed.post(COVERAGE, "{" + times + "}").statusCode()).isEqualTo(403);
+        }
+    }
+
+    @Test
+    void aClaimThatCannotBeDecidedIsNotAnAnswer() throws Exception {
+        try (var app = replica(); var db = owner(); var sql = db.createStatement()) {
+            Database source = database(port(app), "ledger-waits", "acme");
+            String claim = "{\"from\":\"2026-01-01T00:00:00Z\",\"to\":\"2026-01-01T00:01:00Z\"}";
+            // The filter finds the credential valid. It is withdrawn while the claim waits its turn.
+            db.setAutoCommit(false);
+            sql.execute("UPDATE ingestion_sources SET retired_at = now() WHERE source_id = 'ledger-waits'");
+            var waiting = CompletableFuture.supplyAsync(() -> source.claim(claim));
+            try (var watcher = owner(); var locks = watcher.createStatement()) {
+                boolean blocked = false;
+                while (!blocked && !waiting.isDone()) {
+                    try (var row = locks.executeQuery("SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted)")) {
+                        row.next();
+                        blocked = row.getBoolean(1);
+                    }
+                }
+            }
+            db.commit();
+            db.setAutoCommit(true);
+            assertThat(waiting.join().statusCode()).isEqualTo(403);
+            assertThat(waiting.join().body()).doesNotContain("cannot confirm coverage", "PL/pgSQL");
+            assertThat(spans("ledger-waits")).isEmpty();
+
+            Database other = database(port(app), "ledger-outage", "beta");
+            sql.execute("ALTER TABLE source_coverage RENAME TO unavailable_coverage");
+            try {
+                assertThat(other.state().statusCode()).as("not a first enrollment").isEqualTo(503);
+                assertThat(other.claim(claim).statusCode()).isEqualTo(503);
+                assertThat(other.claim(claim).body()).doesNotContain("source_coverage", "relation");
+            } finally {
+                sql.execute("ALTER TABLE unavailable_coverage RENAME TO source_coverage");
+            }
+            assertThat(other.claim(claim).statusCode()).isEqualTo(200);
         }
     }
 

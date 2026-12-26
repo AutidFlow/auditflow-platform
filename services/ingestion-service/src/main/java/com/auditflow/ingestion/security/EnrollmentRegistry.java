@@ -7,7 +7,11 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.jspecify.annotations.Nullable;
 
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
@@ -29,6 +33,9 @@ final class EnrollmentRegistry implements SourceAuthority {
         config.setConnectionTimeout(2_000);
         config.setValidationTimeout(1_000);
         config.setMaximumPoolSize(8);
+        // A claim that waited for a withdrawal has to see it
+        config.setAutoCommit(true);
+        config.setTransactionIsolation("TRANSACTION_READ_COMMITTED");
         config.setMinimumIdle(1);
         config.addDataSourceProperty("socketTimeout", "3");
         config.addDataSourceProperty("connectTimeout", "3");
@@ -75,6 +82,41 @@ final class EnrollmentRegistry implements SourceAuthority {
                 }
                 return Optional.of(new Source(tenant, id, instance));
             }
+        }
+    }
+
+    @Override
+    public @Nullable Instant confirmedThrough(String credential) throws SQLException {
+        try (var conn = registry.getConnection();
+             var query = conn.prepareStatement("SELECT public.source_coverage_state(?)")) {
+            query.setBytes(1, TenantTokens.digest(credential));
+            return time(query);
+        }
+    }
+
+    @Override
+    public Instant recordCoverage(String credential, Instant from, Instant to, @Nullable String reason) throws SQLException {
+        try (var conn = registry.getConnection();
+             var query = conn.prepareStatement("SELECT public.record_source_coverage(?, ?, ?, ?)")) {
+            query.setBytes(1, TenantTokens.digest(credential));
+            query.setObject(2, from.atOffset(ZoneOffset.UTC));
+            query.setObject(3, to.atOffset(ZoneOffset.UTC));
+            query.setString(4, reason);
+            Instant through = time(query);
+            if (through == null) {
+                throw new SQLException("No coverage recorded");
+            }
+            return through;
+        }
+    }
+
+    private static @Nullable Instant time(PreparedStatement query) throws SQLException {
+        try (var row = query.executeQuery()) {
+            if (!row.next()) {
+                throw new SQLException("No answer");
+            }
+            OffsetDateTime at = row.getObject(1, OffsetDateTime.class);
+            return at == null ? null : at.toInstant();
         }
     }
 
