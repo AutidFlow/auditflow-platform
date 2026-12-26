@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
@@ -67,7 +68,7 @@ class MySqlGeneralLogCollectorIntegrationTest {
     private MySqlGeneralLogCollector collector(int batchSize, Duration lookback) {
         return new MySqlGeneralLogCollector(reader, new SourceBinding("resistance", "orders", instance()),
                 "resistance-mysql", batchSize,
-                directory.resolve("agent.checkpoint").toString(), lookback);
+                directory.resolve("agent.checkpoint").toString(), lookback, Optional::empty);
     }
 
     private static String instance() {
@@ -78,7 +79,7 @@ class MySqlGeneralLogCollectorIntegrationTest {
     void localCollectionChecksTheSyntheticCustomerAndInstanceBeforeEveryPage() throws Exception {
         var file = directory.resolve("agent.checkpoint");
         var local = new MySqlGeneralLogCollector(reader, new SourceBinding("resistance", "synthetic", null),
-                "orders", 500, file.toString(), Duration.ZERO);
+                "orders", 500, file.toString(), Duration.ZERO, Optional::empty);
         assertThatIllegalStateException().isThrownBy(local::collect);
         db.execute("CREATE DATABASE auditflow_fixture");
         db.execute("CREATE TABLE auditflow_fixture.synthetic_source (customer_id VARCHAR(64), mysql_instance CHAR(36))");
@@ -129,7 +130,7 @@ class MySqlGeneralLogCollectorIntegrationTest {
                 new SourceBinding("resistance", "orders", "00000000-0000-0000-0000-000000000000"),
                 new SourceBinding("other", "orders", instance()),
                 new SourceBinding("resistance", "other-source", instance()))) {
-            var changed = new MySqlGeneralLogCollector(reader, unapproved, "mysql", 10, file.toString(), Duration.ZERO);
+            var changed = new MySqlGeneralLogCollector(reader, unapproved, "mysql", 10, file.toString(), Duration.ZERO, Optional::empty);
             assertThatIllegalStateException().isThrownBy(changed::collect);
             changed.commit();
             assertThat(Files.readString(file)).isEqualTo(before);

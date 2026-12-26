@@ -100,7 +100,8 @@ const INGESTION = 'http://ingestion-service:8081/api/v1/';
 // upstream URL from the request or forward client-supplied routing headers.
 async function proxy(req, res) {
   const batch = req.method === 'POST' && req.url === '/api/v1/events/batch';
-  requireThat(batch || (req.method === 'GET' && req.url === '/api/v1/source/verify'), 'collector route');
+  const coverage = ['GET', 'POST'].includes(req.method) && req.url === '/api/v1/source/coverage';
+  requireThat(batch || coverage || (req.method === 'GET' && req.url === '/api/v1/source/verify'), 'collector route');
   const body = await requestBody(req, 8 * 1024 * 1024);
   const headers = {};
   for (const key of ['x-audit-token', 'x-audit-source', 'x-audit-customer', 'x-audit-instance', 'content-type']) {
@@ -113,8 +114,8 @@ async function proxy(req, res) {
       && event.sourceId === headers['x-audit-source']), 'collector ownership');
     state.batches++;
   }
-  const upstream = await fetch(INGESTION + (batch ? 'events/batch' : 'source/verify'), {
-    method: req.method, headers, body: batch ? body : undefined,
+  const upstream = await fetch(INGESTION + (batch ? 'events/batch' : coverage ? 'source/coverage' : 'source/verify'), {
+    method: req.method, headers, body: req.method === 'POST' ? body : undefined,
     redirect: 'manual', signal: AbortSignal.timeout(18000)
   });
   const receipt = await upstream.text();

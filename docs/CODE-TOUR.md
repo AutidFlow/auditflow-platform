@@ -218,11 +218,13 @@ handles SQL before delivery. `IngestionPublisher` posts batches and checks
 the receipt. It quarantines the allowed redacted fields on permanent refusal.
 [Enrollment](SOURCES.md) pins the customer, source and verified server
 identity before the agent can advance its checkpoint.
-After successful handling, the collector commits its position to
-`CheckpointStore`. A missing checkpoint defaults to starting at the current
-end of the log.
+After successful handling, the collector claims the period it delivered at
+`/api/v1/source/coverage` and then commits its position to `CheckpointStore`.
+Without a checkpoint it asks there whether this is a first enrollment, which
+starts at the current end of the log, or a loss, which replays what is left.
+See [coverage](SOURCES.md#coverage).
 
-Read `MySqlGeneralLogCollectorIntegrationTest`, `CheckpointStoreTest`,
+Read `CoverageTest`, `MySqlGeneralLogCollectorIntegrationTest`, `CheckpointStoreTest`,
 `SqlRedactorTest` and `IngestionPublisherTest`.
 
 ## 7. Verify the assembled system

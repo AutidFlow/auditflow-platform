@@ -42,11 +42,17 @@ public class AgentRunner {
                     }
                     List<AuditEvent> events = collector.collect();
                     // an empty batch (all rows filtered as noise) still moves the
-                    // checkpoint - there is nothing to lose by committing it
-                    if (!events.isEmpty() && !publisher.publish(events)) {
+                    // checkpoint and proves its period - nothing happened in it
+                    var refused = publisher.publish(events);
+                    if (refused.isEmpty()) {
                         break;
                     }
                     if (!(collector instanceof CommittableCollector committable)) {
+                        break;
+                    }
+                    // Claim a period only after the broker has all of it, and forget
+                    // the page only after the claim. A failure repeats both.
+                    if (!publisher.record(committable.coverage(refused.get()))) {
                         break;
                     }
                     // Even a page containing only filtered rows must not advance

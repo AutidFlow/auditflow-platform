@@ -124,7 +124,8 @@ docker compose -p auditflow-demo --profile demo down
    access, text alternatives, UTC windows and the strict content security policy.
 6. **Collector.** `agent/collector-agent` reads MySQL `general_log`, redacts
    literals and sends batches. Hold the checkpoint until accepted rows and
-   permanent rejections are accounted for. Protect both the checkpoint and
+   permanent rejections are accounted for and the registry has recorded the
+   period. Never claim a period that was not proven. Protect both the checkpoint and
    quarantine files on persistent storage. Only MySQL collection is implemented.
 
 ## Shared data and scaling

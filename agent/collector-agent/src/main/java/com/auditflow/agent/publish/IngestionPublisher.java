@@ -1,6 +1,8 @@
 package com.auditflow.agent.publish;
 
 import com.auditflow.agent.SourceBinding;
+import com.auditflow.agent.collector.ConfirmedCoverage;
+import com.auditflow.agent.collector.CoverageClaim;
 import com.auditflow.common.json.AuditJson;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.sql.SqlRedactor;
@@ -21,18 +23,21 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
  * The runner can commit a page only when every event has either a receipt
- * from ingestion or a durable copy in quarantine. A lost answer means
+ * from ingestion or a durable copy in quarantine, and the registry has the
+ * period that the page covers. A lost answer means
  * replaying the page with the same event ids.
  */
 @Component
-public final class IngestionPublisher {
+public final class IngestionPublisher implements ConfirmedCoverage {
 
     private static final Logger log = LoggerFactory.getLogger(IngestionPublisher.class);
     private static final int MAX_EVENTS = 500;
+    private static final int MAX_COVERAGE = 1024;
     private static final int MAX_RECEIPT = 1024 * 1024;
 
     private final URL endpoint;
@@ -125,15 +130,97 @@ public final class IngestionPublisher {
         }
     }
 
+    /** The synthetic local source has no registry, so every start of it is the first. */
+    @Override
+    public Optional<Instant> confirmedThrough() {
+        if (binding.instance() == null) {
+            return Optional.empty();
+        }
+        try {
+            HttpURLConnection connection = connection(coverageEndpoint());
+            try {
+                int status = connection.getResponseCode();
+                if (status == 200) {
+                    return through(connection);
+                }
+                retry(status, retryAfter(connection));
+            } finally {
+                connection.disconnect();
+            }
+        } catch (IOException | RuntimeException unreadable) {
+            retry(0, 0);
+        }
+        throw new IllegalStateException("Cannot tell a first enrollment from a lost checkpoint");
+    }
+
+    /**
+     * Repeating a claim after a lost answer is safe. The registry recognises it.
+     *
+     * @return whether the registry has all of them, and so whether the checkpoint may move
+     */
+    public boolean record(List<CoverageClaim> claims) {
+        if (binding.instance() != null) {
+            try {
+                for (CoverageClaim claim : claims) {
+                    if (!record(claim)) {
+                        return false;
+                    }
+                }
+            } catch (IOException | RuntimeException e) {
+                return retry(0, 0);
+            }
+        }
+        failures = 0;
+        return true;
+    }
+
+    private boolean record(CoverageClaim claim) throws IOException {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("from", claim.from().toString());
+        body.put("to", claim.to().toString());
+        body.put("reason", claim.reason() == null ? null : claim.reason().name());
+        HttpURLConnection connection = connection(coverageEndpoint());
+        try {
+            post(connection, AuditJson.mapper().writeValueAsBytes(body));
+            int status = connection.getResponseCode();
+            if (status != 200) {
+                if (status == 400) {
+                    log.error("Ingestion refused a coverage claim. Check the clock of the source database.");
+                }
+                return retry(status, retryAfter(connection));
+            }
+            // It never takes back what it has, so this covers the claim or is not an answer to it
+            return through(connection).filter(at -> !at.isBefore(claim.to())).isPresent() || retry(status, 0);
+        } finally {
+            connection.disconnect();
+        }
+    }
+
+    private URL coverageEndpoint() throws IOException {
+        return new URL(endpoint, "../source/coverage");
+    }
+
+    private static Optional<Instant> through(HttpURLConnection connection) throws IOException {
+        try (var in = connection.getInputStream()) {
+            // Only an explicit null means that nothing was ever recorded
+            JsonNode through = AuditJson.mapper().readTree(in.readNBytes(MAX_COVERAGE)).required("confirmedThrough");
+            return through.isNull() ? Optional.empty() : Optional.of(Instant.parse(through.asString()));
+        }
+    }
+
     public boolean ready() {
         return !Instant.now().isBefore(retryAt);
     }
 
-    public boolean publish(List<AuditEvent> events) {
-        if (!ready()) {
-            return false;
-        }
+    /** @return when each permanently refused event happened, or empty when not everything is accounted for */
+    public Optional<List<Instant>> publish(List<AuditEvent> events) {
         List<Map<String, Object>> refused = new ArrayList<>();
+        return ready() && deliver(events, refused)
+                ? Optional.of(refused.stream().map(event -> Instant.parse((String) event.get("occurredAt"))).toList())
+                : Optional.empty();
+    }
+
+    private boolean deliver(List<AuditEvent> events, List<Map<String, Object>> refused) {
         try {
             for (int i = 0; i < events.size(); i += MAX_EVENTS) {
                 var batch = events.subList(i, Math.min(i + MAX_EVENTS, events.size()))
@@ -152,22 +239,33 @@ public final class IngestionPublisher {
             log.error("Cannot save refused events. Check quarantine space and owner-only permissions. Checkpoint held.");
             return retry(0, 60);
         }
-        failures = 0;
-        retryAt = Instant.MIN;
         return true;
+    }
+
+    private static void post(HttpURLConnection connection, byte[] json) throws IOException {
+        connection.setRequestMethod("POST");
+        connection.setRequestProperty("Content-Type", "application/json");
+        connection.setDoOutput(true);
+        connection.setFixedLengthStreamingMode(json.length);
+        try (var body = connection.getOutputStream()) {
+            body.write(json);
+        }
+    }
+
+    private static long retryAfter(HttpURLConnection connection) {
+        long seconds = connection.getHeaderFieldLong("Retry-After", -1);
+        if (seconds < 0) {
+            long date = connection.getHeaderFieldDate("Retry-After", 0);
+            seconds = Math.max(0, (date - System.currentTimeMillis() + 999) / 1000);
+        }
+        return seconds;
     }
 
     private boolean send(List<Map<String, Object>> batch, List<Map<String, Object>> refused) throws IOException {
         byte[] json = AuditJson.mapper().writeValueAsBytes(batch);
         HttpURLConnection connection = connection(endpoint);
         try {
-            connection.setRequestMethod("POST");
-            connection.setRequestProperty("Content-Type", "application/json");
-            connection.setDoOutput(true);
-            connection.setFixedLengthStreamingMode(json.length);
-            try (var body = connection.getOutputStream()) {
-                body.write(json);
-            }
+            post(connection, json);
             int status = connection.getResponseCode();
             if (status == 200) {
                 try (var in = connection.getInputStream()) {
@@ -179,12 +277,7 @@ public final class IngestionPublisher {
                 }
             }
             if (status != 400 && status != 413) {
-                long seconds = connection.getHeaderFieldLong("Retry-After", -1);
-                if (seconds < 0) {
-                    long date = connection.getHeaderFieldDate("Retry-After", 0);
-                    seconds = Math.max(0, (date - System.currentTimeMillis() + 999) / 1000);
-                }
-                return retry(status, seconds);
+                return retry(status, retryAfter(connection));
             }
         } finally {
             connection.disconnect();

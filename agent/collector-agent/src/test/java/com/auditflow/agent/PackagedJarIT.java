@@ -135,6 +135,20 @@ class PackagedJarIT {
                 exchange.sendResponseHeaders(approved.get() && valid ? 204 : 503, -1);
             }
         });
+        var claims = new CopyOnWriteArrayList<String>();
+        server.createContext("/api/v1/source/coverage", exchange -> {
+            try (exchange) {
+                String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+                String through = "null";
+                if (exchange.getRequestMethod().equals("POST")) {
+                    claims.add(body);
+                    through = AuditJson.mapper().readTree(body).get("to").toString();
+                }
+                byte[] answer = ("{\"confirmedThrough\":" + through + "}").getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, answer.length);
+                exchange.getResponseBody().write(answer);
+            }
+        });
         server.start();
         Path logs = dir.resolve("agent.log");
         ProcessBuilder agent = agent(dir, jar, url, "collector", server);
@@ -151,6 +165,7 @@ class PackagedJarIT {
             approved.set(true);
             await().atMost(Duration.ofSeconds(35)).until(() -> !process.isAlive() || Files.exists(dir.resolve("checkpoint")));
             assertThat(process.isAlive()).isTrue();
+            assertThat(claims.get(0)).contains("FIRST_ENROLLMENT");
             db.execute("SELECT 'private-value' AS customer_marker");
             await().atMost(Duration.ofSeconds(15)).until(() -> received.stream().anyMatch(body -> body.contains("customer_marker")));
             assertThat(received).allSatisfy(body -> assertThat(body).doesNotContain("private-value", "local-test-password"));
@@ -164,7 +179,7 @@ class PackagedJarIT {
     }
 
     /** Trust only this test's temporary loopback certificate in the child JVM. */
-    private static HttpsServer secureReceiver(Path dir) throws Exception {
+    static HttpsServer secureReceiver(Path dir) throws Exception {
         char[] password = "fixture".toCharArray();
         Path keys = dir.resolve("server.p12");
         Process keytool = new ProcessBuilder("keytool", "-genkeypair", "-alias", "receiver", "-keyalg", "RSA",

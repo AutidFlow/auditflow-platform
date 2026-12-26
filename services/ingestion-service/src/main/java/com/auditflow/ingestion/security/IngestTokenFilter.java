@@ -31,7 +31,7 @@ public final class IngestTokenFilter extends OncePerRequestFilter {
     /** The {@link Source} of the request. Required by every controller, so one this filter missed fails. */
     public static final String SOURCE_ATTRIBUTE = "auditflow.ingestion.source";
 
-    static final String TOKEN_HEADER = "X-Audit-Token";
+    public static final String TOKEN_HEADER = "X-Audit-Token";
 
     private static final Set<String> PROBES =
             Set.of("/actuator/health", "/actuator/health/liveness", "/actuator/health/readiness");
