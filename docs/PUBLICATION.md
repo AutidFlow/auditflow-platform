@@ -77,7 +77,11 @@ find a stalled deployment.
 
 ### After restoring a database
 
-1. Stop enrichment and alerting before the restore. Keep the topics and the
+[The recovery runbook](RECOVERY.md#5-database-lost-restore-from-a-backup) has the
+complete order, with the roles, logins and withdrawals that a backup does not
+carry. These are the steps that concern publication:
+
+1. Stop enrichment, alerting and intake before the restore. Keep the topics and the
    evidence bucket as they are. Leave the consumer group of enrichment alone.
 2. Restore all tables from one backup. Never restore `processing_progress`
    separately. A backup from before the first start on V19 has no positions.

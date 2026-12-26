@@ -51,7 +51,7 @@ permits() {
   fi
 }
 
-for script in docker/security/run.sh docker/security/guest.sh docker/stress/run.sh docker/smoke.sh; do
+for script in docker/security/run.sh docker/security/guest.sh docker/recovery/run.sh docker/stress/run.sh docker/smoke.sh; do
   for inventory in volume ps network image; do
     refuses "$inventory-error"
     refuses "$inventory-occupied"

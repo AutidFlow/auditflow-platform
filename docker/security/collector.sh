@@ -1,7 +1,7 @@
 # Sourced by the isolated Docker harness. Use the shop's ordinary account to
 # generate queries. The agent has a distinct general-log reader account.
 collector_sql() {
-  compose exec -T demo-mysql sh -ec '
+  compose exec -T "${1:-demo-mysql}" sh -ec '
     export MYSQL_PWD="$MYSQL_PASSWORD"
     exec mysql -h127.0.0.1 -u"$MYSQL_USER" -N -B shop'
 }
@@ -16,6 +16,28 @@ collector_checkpoint() {
     grep -Fq "$1" "$file"
     if grep -Eq "excluded-49-secret|af1_" "$file"; then exit 1; fi
     sha256sum "$file"' sh "$1"
+}
+
+# Every start gets a credential of its own, which replaces the previous one.
+collector_start() {
+  local agent=$1 source=$2 i
+  compose up -d --no-build --no-deps --pull never "$agent"
+  db -qtA -c "SELECT s.mysql_instance, c.token FROM ingestion_sources s
+    CROSS JOIN LATERAL issue_ingestion_credential(s.source_id) c
+    WHERE s.source_id='$source'" |
+    compose exec -T "$agent" sh -ec '
+      for i in $(seq 1 30); do
+        if test -p /tmp/registration; then exec cat > /tmp/registration; fi
+        sleep 1
+      done
+      exit 1'
+  # The first successful poll establishes the cursor.
+  for i in {1..60}; do
+    if compose exec -T "$agent" test -s /data/enrolled.checkpoint; then return; fi
+    sleep 1
+  done
+  echo "No checkpoint from $agent" >&2
+  return 1
 }
 
 collector_enroll() {
@@ -50,23 +72,9 @@ BEGIN
 END $$;
 SQL
   compose up -d --no-deps --wait --wait-timeout 60 collector-tls
-  compose up -d --no-deps collector-agent
-  db -qtA -c "SELECT s.mysql_instance, c.token FROM ingestion_sources s
-    CROSS JOIN LATERAL issue_ingestion_credential(s.source_id) c
-    WHERE s.source_id='mysql-load-01'" |
-    compose exec -T collector-agent sh -ec '
-      for i in $(seq 1 30); do
-        if test -p /tmp/registration; then exec cat > /tmp/registration; fi
-        sleep 1
-      done
-      exit 1'
-
-  # The first successful poll establishes the cursor. Only then can we test
-  # that the fresh statement crosses intake with its alias but no literals.
-  for i in {1..60}; do
-    if compose exec -T collector-agent test -s /data/enrolled.checkpoint; then break; fi
-    sleep 1
-  done
+  collector_start collector-agent mysql-load-01
+  # Only now can we test that the fresh statement crosses intake with its
+  # alias but no literals.
   collector_checkpoint "$instance" >/dev/null
   collector_sql <<'SQL'
 UPDATE orders AS approved_mysql_49 SET status='excluded-49-secret' WHERE id=0;

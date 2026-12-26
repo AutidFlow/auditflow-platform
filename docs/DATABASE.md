@@ -196,6 +196,7 @@ reopens provisioning. Without one it sees no sources and cannot enroll any.
 
 Include these tables in backups with the events they describe. Never restore
 them separately. A newer position would hide events that the older copy lost.
+A dump contains no roles. Follow [the restore runbook](RECOVERY.md#5-database-lost-restore-from-a-backup).
 
 ## Local Docker
 

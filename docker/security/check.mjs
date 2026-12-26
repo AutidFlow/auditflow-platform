@@ -1,46 +1,15 @@
 // Only the fixture loader has the test signing key and source credentials.
-import {token, ingestionToken, tenants} from './fixture.mjs';
+import {ingestionToken} from './fixture.mjs';
+import {bearer, check, confined, customers, expected, gateway, intake, request, requests} from './client.mjs';
 import {hash} from 'node:crypto';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {readEvidence, reconcile} from './reconcile.mjs';
 
-const customers = tenants.slice(0, 3);
-const gateway = 'http://api-gateway-service:8080/api/v1';
-const intake = 'http://ingestion-service:8081/api/v1/events';
-const excluded = /excluded-49-secret|refused-49|withheld_mysql_49|af1_[0-9a-f]{64}/i;
-const expected = t => 'marker-' + t.slice(-2);
 const probe = 'load-02';
 const refsFile = '/tmp/references.json';
 const when = '/tmp/explicit-time';
 const identity = row => row.customer + '/' + row.id;
 const matches = (row, context) => row.key === context.evidenceKey && row.digest === context.evidenceSha256;
-let requests = 0;
-function check(ok, reason) {
-  if (!ok) throw Error(reason);
-}
-function confined(tenant, value) {
-  check(!excluded.test(value), 'Excluded marker');
-  for (const other of customers.filter(c => c !== tenant)) {
-    check(!value.includes(other) && !value.includes(expected(other))
-      && !value.includes('actor-' + other.slice(-2)), 'Foreign customer marker');
-  }
-  if (tenant !== 'load-01') {
-    check(!/approved_mysql_49|enrolled-orders|mysql-load-01/.test(value), 'Foreign collector marker');
-  }
-}
-async function request(url, status, tenant, headers, payload) {
-  const response = await fetch(url, {method: payload ? 'POST' : 'GET', headers,
-    body: payload && JSON.stringify(payload), signal:AbortSignal.timeout(15000), redirect:'error'});
-  const body = await response.text();
-  requests++;
-  check(response.status === status, 'HTTP ' + response.status + ' instead of ' + status + ' at ' + new URL(url).pathname);
-  confined(tenant, body + JSON.stringify([...response.headers]));
-  // The second source belongs to load-01. Its report names it and nothing it sent.
-  const content = tenant === 'load-01' ? body.replace(/^Source source-probe \(api\): UNVERIFIED, .*$/m, '') : body;
-  check(!/changed-54|source-probe/.test(content), 'Quarantine leaked through HTTP');
-  if (status >= 400) check(!/marker-0|load-0|actor-0|shared-49|ordinary-54|enrolled-orders/.test(body), 'Denied response disclosed data');
-  return body;
-}
 
 async function send(first) {
   if (first) writeFileSync(when, new Date().toISOString(), {flag:'wx'});
@@ -74,7 +43,6 @@ async function send(first) {
 async function api() {
   const refs = JSON.parse(readFileSync(refsFile, 'utf8'));
   const alerts = new Map();
-  const bearer = (t, role='auditors') => ({Authorization:'Bearer ' + token(t, ['customer-' + role])});
   for (const t of customers) {
     const owned = refs.canonical.filter(row => row.customer === t);
     const original = owned.find(row => row.id === 'shared-49');
@@ -137,7 +105,7 @@ async function api() {
       await request(gateway + '/alert-rules/rule-' + t, 404, other, bearer(other));
     }
   }
-  console.log('Direct API passed. ' + requests + ' checks, all six ordered customer pairs.');
+  console.log('Direct API passed. ' + requests() + ' checks, all six ordered customer pairs.');
 }
 
 function version(e) {

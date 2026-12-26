@@ -350,8 +350,9 @@ class ReportCoverageTest extends DatabaseTest {
         source("acme-api", "acme", "api", BEFORE, null);
         source("acme-db", "acme", "mysql", BEFORE, null);
         span("acme-db", "acme", 1, BEFORE, day(10), "FIRST_ENROLLMENT");
-        span("acme-db", "acme", 2, day(12), AFTER, "CHECKPOINT_LOST");
-        for (int i = 3; i < 24; i++) {
+        span("acme-db", "acme", 2, day(12), day(14), "CHECKPOINT_LOST");
+        span("acme-db", "acme", 3, day(16), AFTER, "RECORDING_OFF");
+        for (int i = 4; i < 25; i++) {
             span("acme-db", "acme", i, AFTER, AFTER, "LEDGER_BEHIND", "claimed_from", day(20));
         }
         setAside("enrichment", 1, "acme", "e-lost", day(9), day(9));
@@ -374,9 +375,10 @@ class ReportCoverageTest extends DatabaseTest {
 
                 Source acme-db (mysql): INCOMPLETE, covered from 2026-08-01T00:00:00Z through 2026-09-01T00:00:00Z
                   Gap 2026-08-11T00:00:00Z - 2026-08-13T00:00:00Z: the collector lost its place
-                  Gap 2026-08-21T00:00:00Z - 2026-09-10T00:00:00Z: coverage was not recorded
+                  Gap 2026-08-15T00:00:00Z - 2026-08-17T00:00:00Z: the database restarted, or its log was off or could not be checked
+                  Gap 2026-08-21T00:00:00Z - 2026-09-10T00:00:00Z: the collector's confirmation is missing here, for example after a backup was restored
                 """)
-                .contains("\n  2 more gaps are not listed\nSource acme-api (api): UNVERIFIED, no part of this period is proven\n")
+                .contains("\n  3 more gaps are not listed\nSource acme-api (api): UNVERIFIED, no part of this period is proven\n")
                 .endsWith("\nCoverage: INCOMPLETE\nEND OF REPORT, 1 events\n");
         assertThat(report.indexOf("Coverage: INCOMPLETE")).isLessThan(report.indexOf(" | e-1 | "));
     }

@@ -160,8 +160,9 @@ and the [multi-customer isolation
 suite](../stress/README.md). Retain only sanitized totals, timings and
 failure stages. A skipped check or failed control blocks sign-off. See
 [database rollout](../../docs/DATABASE.md) for production prerequisites.
-Capacity, disaster recovery and third-party configuration need separate
-verification.
+Capacity and third-party configuration need separate verification.
+[The recovery drills](../../docs/RECOVERY.md) reuse this stack, its fixtures and
+its reconciliation for failures and a local restore.
 
 ### Upgrade and safe recovery
 

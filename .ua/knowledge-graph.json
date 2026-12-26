@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-26T11:26:40.681Z",
-    "gitCommitHash": "19e94de967e51355ac33d59a04a2c272678e63a3"
+    "analyzedAt": "2026-12-26T22:48:54.000Z",
+    "gitCommitHash": "ab6497b662afcaea18e1a2a5099d6d4a98b00b5e"
   },
   "nodes": [
     {
@@ -213,7 +213,7 @@
       "type": "file",
       "name": "MySqlGeneralLogCollector.java",
       "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
-      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming.",
+      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming. Claims only periods that the log can prove and names every break.",
       "tags": [
         "collector",
         "mysql",
@@ -265,7 +265,7 @@
       "type": "file",
       "name": "IngestionPublisher.java",
       "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/publish/IngestionPublisher.java",
-      "summary": "Verifies enrollment and posts minimized batches over HTTPS for enrolled sources. Reconciles accepted counts and indexed rejections.",
+      "summary": "Verifies enrollment and posts minimized batches over HTTPS for enrolled sources. Reconciles accepted counts and indexed rejections, then records the covered period.",
       "tags": [
         "collector",
         "http",
@@ -317,7 +317,7 @@
       "type": "file",
       "name": "EnrollmentRegistry.java",
       "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/security/EnrollmentRegistry.java",
-      "summary": "Checks each source credential against the writable PostgreSQL primary. During rotation, both valid credentials resolve to the same customer and source for a limited time.",
+      "summary": "Checks each source credential against the writable PostgreSQL primary. During rotation, both valid credentials resolve to the same customer and source for a limited time. Records coverage for that source only.",
       "tags": [
         "ingestion",
         "enrollment",
@@ -488,7 +488,7 @@
       "type": "file",
       "name": "KafkaConsumerAdapter.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/KafkaConsumerAdapter.java",
-      "summary": "Classifies each raw batch and shares prepared evidence across the object and database writes. Offsets can advance before publication.",
+      "summary": "Classifies each raw batch and shares prepared evidence across the object and database writes. Stores its position with the events and leaves a receipt for whatever it sets aside. Offsets can advance before publication.",
       "tags": [
         "enrichment",
         "kafka",
@@ -1152,7 +1152,7 @@
       "type": "file",
       "name": "EvidenceReports.java",
       "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/EvidenceReports.java",
-      "summary": "Uses a consistent database snapshot and a cursor to stream evidence in text or CSV format.",
+      "summary": "Uses a consistent database snapshot and a cursor to stream evidence in text or CSV format, with the coverage of the period.",
       "tags": [
         "gateway",
         "postgres",
@@ -1504,7 +1504,7 @@
       "type": "file",
       "name": "ReportsPage.tsx",
       "filePath": "frontend/src/pages/ReportsPage.tsx",
-      "summary": "Selects a framework and time range and requests a summary or evidence download.",
+      "summary": "Selects a framework and time range and requests a summary with its coverage or an evidence download.",
       "tags": [
         "console",
         "react",
@@ -1814,6 +1814,226 @@
         "publication"
       ],
       "complexity": "moderate"
+    },
+    {
+      "id": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "table",
+      "name": "V19__coverage_and_recovery.sql",
+      "filePath": "shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "summary": "Adds source coverage spans, stored positions, set-aside receipts, interruptions and the retention horizon, each behind row policies.",
+      "tags": [
+        "schema",
+        "coverage",
+        "recovery"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
+      "type": "file",
+      "name": "Coverage.java",
+      "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
+      "summary": "Decides whether a report period is complete, incomplete or unverified from the coverage ledger, in the same snapshot as its events.",
+      "tags": [
+        "reports",
+        "coverage"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/TextLayout.java",
+      "type": "file",
+      "name": "TextLayout.java",
+      "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/TextLayout.java",
+      "summary": "Writes the text report and states its coverage, gaps and reasons in words before the events and again at the end.",
+      "tags": [
+        "reports",
+        "coverage"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportCoverageTest.java",
+      "type": "file",
+      "name": "ReportCoverageTest.java",
+      "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportCoverageTest.java",
+      "summary": "Checks gaps, set-aside records, retention and interruptions per customer, and that nobody sees the gaps of another customer.",
+      "tags": [
+        "test",
+        "coverage"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:frontend/src/pages/ReportCoverage.tsx",
+      "type": "file",
+      "name": "ReportCoverage.tsx",
+      "filePath": "frontend/src/pages/ReportCoverage.tsx",
+      "summary": "Shows the coverage status in words, with sources, gaps and reasons.",
+      "tags": [
+        "reports",
+        "coverage",
+        "react"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
+      "type": "file",
+      "name": "ProcessingProgress.java",
+      "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
+      "summary": "Compares the consumer position with the offset stored next to the events. Goes back when the database is behind.",
+      "tags": [
+        "recovery",
+        "kafka"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
+      "type": "file",
+      "name": "ProcessingConfirmer.java",
+      "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
+      "summary": "Publishes the time through which everything accepted is stored or set aside.",
+      "tags": [
+        "recovery",
+        "coverage"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/Replay.java",
+      "type": "file",
+      "name": "Replay.java",
+      "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/Replay.java",
+      "summary": "Puts the set-aside events of one customer back on the raw topic. It only counts them unless told to execute.",
+      "tags": [
+        "recovery",
+        "dead-letter"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/ProcessingRecoveryIntegrationTest.java",
+      "type": "file",
+      "name": "ProcessingRecoveryIntegrationTest.java",
+      "filePath": "services/enrichment-service/src/test/java/com/auditflow/enrichment/ProcessingRecoveryIntegrationTest.java",
+      "summary": "Exercises a restored database, lost commits, expired records and the replay of one customer.",
+      "tags": [
+        "test",
+        "recovery"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
+      "type": "file",
+      "name": "CoverageClaim.java",
+      "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
+      "summary": "One period that the collector delivered, with the reason for the break before it.",
+      "tags": [
+        "coverage",
+        "contract"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java",
+      "type": "file",
+      "name": "CoverageTest.java",
+      "filePath": "agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java",
+      "summary": "Checks that a claim precedes the checkpoint and that each kind of break leaves a gap.",
+      "tags": [
+        "test",
+        "coverage"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:docker/security/reconcile.mjs",
+      "type": "file",
+      "name": "reconcile.mjs",
+      "filePath": "docker/security/reconcile.mjs",
+      "summary": "Compares evidence objects, receipts, rows, publications and alerts, starting from what senders were told was accepted.",
+      "tags": [
+        "reconciliation",
+        "test"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:docker/security/snapshot.sql",
+      "type": "file",
+      "name": "snapshot.sql",
+      "filePath": "docker/security/snapshot.sql",
+      "summary": "Reads every reference of a disposable project in one snapshot for the reconciliation.",
+      "tags": [
+        "reconciliation",
+        "sql"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:docker/security/stack.sh",
+      "type": "file",
+      "name": "stack.sh",
+      "filePath": "docker/security/stack.sh",
+      "summary": "Builds and starts the isolated synthetic stack that the isolation gate and the recovery drills share.",
+      "tags": [
+        "docker",
+        "test"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:docker/recovery/run.sh",
+      "type": "file",
+      "name": "run.sh",
+      "filePath": "docker/recovery/run.sh",
+      "summary": "Runs the recovery drills in order in one isolated project and removes it.",
+      "tags": [
+        "recovery",
+        "test",
+        "docker"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:docker/recovery/drills.sh",
+      "type": "file",
+      "name": "drills.sh",
+      "filePath": "docker/recovery/drills.sh",
+      "summary": "Breaks and recovers a worker, a checkpoint, a source log, both consumers and the database, and measures each recovery.",
+      "tags": [
+        "recovery",
+        "test"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:docker/recovery/drill.mjs",
+      "type": "file",
+      "name": "drill.mjs",
+      "filePath": "docker/recovery/drill.mjs",
+      "summary": "Sends shared event IDs, keeps the ledger of acknowledgements and reads every report as each customer.",
+      "tags": [
+        "recovery",
+        "isolation",
+        "test"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:docs/RECOVERY.md",
+      "type": "file",
+      "name": "RECOVERY.md",
+      "filePath": "docs/RECOVERY.md",
+      "summary": "Gives the rollout order and a runbook per drill, with what customers notice and what cannot be recovered.",
+      "tags": [
+        "recovery",
+        "runbook"
+      ],
+      "complexity": "complex"
     }
   ],
   "edges": [
@@ -4200,6 +4420,198 @@
       "description": "Restrict enrichment access to required event columns and publication transitions.",
       "direction": "forward",
       "weight": 0.9
+    },
+    {
+      "source": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/EvidenceReports.java",
+      "target": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
+      "type": "calls",
+      "description": "Assess the period in the same database snapshot as its events.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/EvidenceReports.java",
+      "target": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/TextLayout.java",
+      "type": "calls",
+      "description": "Write each event and the coverage of the period as text.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "reads_from",
+      "description": "Read only this customer’s sources, spans and set-aside records, plus deployment-wide interruptions.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
+      "target": "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportCoverageTest.java",
+      "type": "tested_by",
+      "description": "Compare the status with gaps, set-aside records and retention.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:frontend/src/pages/ReportsPage.tsx",
+      "target": "file:frontend/src/pages/ReportCoverage.tsx",
+      "type": "imports",
+      "description": "Show what the report can prove next to its totals.",
+      "direction": "forward",
+      "weight": 0.58
+    },
+    {
+      "source": "file:frontend/src/pages/ReportCoverage.tsx",
+      "target": "file:frontend/src/api/types.ts",
+      "type": "imports",
+      "description": "Use the coverage contract of the gateway.",
+      "direction": "forward",
+      "weight": 0.58
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/KafkaConsumerAdapter.java",
+      "target": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
+      "type": "calls",
+      "description": "Check the stored position before each batch and when idle.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "writes_to",
+      "description": "Commit the position in the transaction that stores the events.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
+      "target": "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/ProcessingRecoveryIntegrationTest.java",
+      "type": "tested_by",
+      "description": "Restore an older position and require every event again.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "writes_to",
+      "description": "Record the time once storage has reached the end of every raw partition.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/Replay.java",
+      "target": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/KafkaConsumerAdapter.java",
+      "type": "publishes",
+      "description": "Republish one customer’s dead letters to the raw topic, byte for byte.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
+      "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
+      "type": "calls",
+      "description": "Describe the period of each page and any break before it.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/publish/IngestionPublisher.java",
+      "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
+      "type": "calls",
+      "description": "Record the claims before the checkpoint moves.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
+      "target": "file:agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java",
+      "type": "tested_by",
+      "description": "Replace the log, lose the checkpoint and restart the server.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/security/EnrollmentRegistry.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "writes_to",
+      "description": "Record coverage for the customer and source of the credential.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V18__evidence_uploads.sql",
+      "type": "migrates",
+      "description": "Add coverage and recovery records without changing existing rows.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:docker/recovery/run.sh",
+      "target": "file:docker/security/stack.sh",
+      "type": "calls",
+      "description": "Start the shared stack and remove it on exit.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:docker/recovery/run.sh",
+      "target": "file:docker/recovery/drills.sh",
+      "type": "calls",
+      "description": "Run the drills one after the other.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:docker/recovery/drills.sh",
+      "target": "file:docker/recovery/drill.mjs",
+      "type": "calls",
+      "description": "Send, reconcile and read reports as each customer.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:docker/recovery/drills.sh",
+      "target": "file:docker/security/snapshot.sql",
+      "type": "calls",
+      "description": "Observe the stored references after each drill.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:docker/recovery/drills.sh",
+      "target": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/Replay.java",
+      "type": "calls",
+      "description": "Replay one customer, first as a dry run.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:docker/recovery/drill.mjs",
+      "target": "file:docker/security/reconcile.mjs",
+      "type": "imports",
+      "description": "Account for every acknowledged event.",
+      "direction": "forward",
+      "weight": 0.58
+    },
+    {
+      "source": "file:docker/security/snapshot.sql",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "reads_from",
+      "description": "Include the receipts of set-aside events.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:docs/RECOVERY.md",
+      "target": "file:docker/recovery/run.sh",
+      "type": "depends_on",
+      "description": "Each runbook follows a drill that was run.",
+      "direction": "forward",
+      "weight": 0.9
     }
   ],
   "layers": [
@@ -4235,7 +4647,9 @@
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/LogInterpreter.java",
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/StatementClassifier.java",
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/publish/IngestionPublisher.java",
-        "file:agent/collector-agent/src/main/java/com/auditflow/agent/publish/Quarantine.java"
+        "file:agent/collector-agent/src/main/java/com/auditflow/agent/publish/Quarantine.java",
+        "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
+        "file:agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java"
       ]
     },
     {
@@ -4283,7 +4697,11 @@
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationQueue.java",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationPublisher.java",
         "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/adapters/S3WriterAdapterIntegrationTest.java",
-        "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/adapters/PublicationQueueIntegrationTest.java"
+        "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/adapters/PublicationQueueIntegrationTest.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/Replay.java",
+        "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/ProcessingRecoveryIntegrationTest.java"
       ]
     },
     {
@@ -4318,7 +4736,8 @@
         "table:shared/common-lib/src/main/resources/db/migration/V8__batch_event_counts.sql",
         "table:shared/common-lib/src/main/resources/db/migration/V16__canonical_events.sql",
         "table:shared/common-lib/src/main/resources/db/migration/V17__alert_evidence.sql",
-        "table:shared/common-lib/src/main/resources/db/migration/V18__evidence_uploads.sql"
+        "table:shared/common-lib/src/main/resources/db/migration/V18__evidence_uploads.sql",
+        "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql"
       ]
     },
     {
@@ -4356,7 +4775,10 @@
         "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/security/CognitoJwtAuthTest.java",
         "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/data/TenantJdbcTest.java",
         "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/data/RuleDryRunTest.java",
-        "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportControllerTest.java"
+        "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportControllerTest.java",
+        "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
+        "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/TextLayout.java",
+        "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportCoverageTest.java"
       ]
     },
     {
@@ -4384,7 +4806,8 @@
         "file:frontend/src/pages/ReportsPage.tsx",
         "file:frontend/src/pages/OperatorPage.tsx",
         "file:frontend/src/pages/AccessLogPage.tsx",
-        "file:frontend/src/test/ConsoleFlows.test.tsx"
+        "file:frontend/src/test/ConsoleFlows.test.tsx",
+        "file:frontend/src/pages/ReportCoverage.tsx"
       ]
     },
     {
@@ -4401,6 +4824,20 @@
         "file:docker/stress/pressure.mjs",
         "file:docker/stress/evidence.mjs",
         "file:docker/stress/verify.sql"
+      ]
+    },
+    {
+      "id": "layer:recovery",
+      "name": "Recovery drills",
+      "description": "Break the assembled system on purpose, recover it by the runbook and account for every accepted event.",
+      "nodeIds": [
+        "file:docker/security/reconcile.mjs",
+        "file:docker/security/snapshot.sql",
+        "file:docker/security/stack.sh",
+        "file:docker/recovery/run.sh",
+        "file:docker/recovery/drills.sh",
+        "file:docker/recovery/drill.mjs",
+        "file:docs/RECOVERY.md"
       ]
     }
   ],
@@ -4573,6 +5010,23 @@
         "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/adapters/KafkaConsumerAdapterTest.java",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationQueue.java",
         "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/adapters/PublicationQueueIntegrationTest.java"
+      ]
+    },
+    {
+      "order": 12,
+      "title": "Prove a period and recover it",
+      "description": "The collector claims what it delivered and enrichment stores how far it got. Coverage turns both into complete, incomplete or unverified. The drills break each part, recover it by the runbook and compare the result with what senders were told.",
+      "nodeIds": [
+        "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
+        "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
+        "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
+        "file:frontend/src/pages/ReportCoverage.tsx",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/Replay.java",
+        "file:docker/recovery/drills.sh",
+        "file:docker/security/reconcile.mjs",
+        "file:docs/RECOVERY.md"
       ]
     }
   ]

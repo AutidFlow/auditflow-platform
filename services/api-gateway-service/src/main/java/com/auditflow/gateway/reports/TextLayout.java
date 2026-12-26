@@ -123,9 +123,9 @@ final class TextLayout implements EvidenceReports.Layout {
         return switch (code) {
             case "CHECKPOINT_LOST" -> "the collector lost its place";
             case "LOG_REPLACED" -> "the database log was replaced";
-            case "RECORDING_OFF" -> "the database was not recording";
+            case "RECORDING_OFF" -> "the database restarted, or its log was off or could not be checked";
             case "EVENTS_REFUSED" -> "events were refused";
-            case "LEDGER_BEHIND" -> "coverage was not recorded";
+            case "LEDGER_BEHIND" -> "the collector's confirmation is missing here, for example after a backup was restored";
             case "RECORDS_EXPIRED" -> "accepted records expired before they were stored";
             case "UNATTRIBUTED_RECORD" -> "a record that nobody could attribute was set aside in this deployment";
             default -> code;

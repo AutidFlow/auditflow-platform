@@ -1,3 +1,4 @@
 *
 !stress/fixture.mjs
 !security/*.mjs
+!recovery/*.mjs

@@ -133,7 +133,8 @@ docker compose -p auditflow-demo --profile demo down
 [Flyway migrations](shared/common-lib/src/main/resources/db/migration/).
 Run the [schema job](docs/DATABASE.md) before services. Compose runs it automatically.
 Provision [identity grants](docs/IDENTITY.md), [source credentials](docs/SOURCES.md)
-and [delivery approvals](docs/DELIVERY.md) outside the synthetic demo.
+and [delivery approvals](docs/DELIVERY.md) outside the synthetic demo. Follow
+[the recovery runbooks](docs/RECOVERY.md) for the rollout order and after a failure.
 The [code tour](docs/CODE-TOUR.md) follows an event through each module.
 
 ### Resistance
@@ -179,7 +180,8 @@ images. Locally, use Docker for builds and tests. With the demo ports free,
 removes that project's volumes on exit. Check Testcontainers skip counts
 separately when running Maven tests.
 
-Run `bash docker/security/run.sh` for the [Phase 1 isolation test](docker/security/README.md).
+Run `bash docker/security/run.sh` for the [Phase 1 isolation test](docker/security/README.md)
+and `bash docker/recovery/run.sh` for the [recovery drills](docs/RECOVERY.md).
 It checks the built console in Chromium, an enrolled MySQL collector, signed
 requests and fake Slack and email receivers in one isolated Docker project.
 

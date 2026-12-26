@@ -12,9 +12,9 @@ const BADGE: Record<CoverageStatus, string> = { COMPLETE: 'badge-low', UNVERIFIE
 const REASONS: Record<string, string> = {
   CHECKPOINT_LOST: 'The collector lost its place',
   LOG_REPLACED: 'The database log was replaced',
-  RECORDING_OFF: 'The database was not recording',
+  RECORDING_OFF: 'The database restarted, or its log was off or could not be checked',
   EVENTS_REFUSED: 'Events were refused',
-  LEDGER_BEHIND: 'Coverage was not recorded',
+  LEDGER_BEHIND: 'The collector’s confirmation is missing here, for example after a backup was restored',
   RECORDS_EXPIRED: 'accepted records expired before they were stored',
   UNATTRIBUTED_RECORD: 'a record that nobody could attribute was set aside in this deployment',
 };

@@ -58,6 +58,8 @@ A session keeps the `sql_log_off` setting it connected with. Once anybody has se
 
 The collector cannot see a session that turns off its own logging with `sql_log_off`. Restrict the privilege for it.
 
+[The runbooks](RECOVERY.md) say what to do about each of these gaps. None of them closes one.
+
 ## Check event attribution
 
 Open the event or its linked alert in the console and compare **Source ID** with the enrollment. The detail APIs return it as `context.sourceId`. A rule such as `sourceId == 'mysql-eu'` uses the recorded source in both previews and live matching. Evidence reports have a `source_id` column in CSV and show `source=` before the evidence pointer in text.

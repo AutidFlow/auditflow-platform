@@ -189,6 +189,8 @@ coverage before the lines and again at the end. In a CSV it is the last
 column, `coverage_status`, and an incomplete or unverified file also says so
 in its name, because a file without rows has no other place for it.
 
+[The recovery runbooks](RECOVERY.md) cover what makes a period incomplete and what can still be recovered.
+
 ## 5. Follow the browser request
 
 Start in [frontend/src](../frontend/src). `auth/AuthContext.tsx` reads public
@@ -236,6 +238,10 @@ runs a separate Compose project and checks the application images end to end.
 The [build workflow](../.github/workflows/build.yml) also runs Maven and console
 tests. Check skipped-test counts. Testcontainers classes can skip when Docker
 is unavailable.
+
+[The recovery drills](RECOVERY.md) stop a worker, lose a checkpoint, replace a
+source log, set events aside and restore the database. They compare what
+senders were told with what is stored after each one.
 
 For a larger test, [run the isolated workload](../docker/stress/README.md).
 Follow one shared ID such as `evt-0` through each customer. Compare the

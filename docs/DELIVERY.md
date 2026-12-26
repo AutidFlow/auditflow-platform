@@ -140,6 +140,8 @@ immutable objects and previously written Kafka records remain unchanged.
 
 ## Replaying one customer
 
+[The runbook](RECOVERY.md#4-events-set-aside) says when to replay and what to check afterwards.
+
 The command is in the enrichment image and runs once. It needs
 `KAFKA_BOOTSTRAP_SERVERS`, and `SPRING_PROFILES_ACTIVE=aws` where Kafka uses
 IAM. Give it an identity of its own that can read `audit-events.DLT` and

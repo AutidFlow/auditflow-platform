@@ -97,6 +97,68 @@ export function reconcile(snapshot, lines) {
   return counts;
 }
 
+const submission = event =>
+  JSON.stringify([event.customerId, event.eventId, event.sourceId, event.type, event.action, event.resource]);
+
+/**
+ * Starts from what senders were told was accepted. The database cannot show an
+ * event that it lost. Unlike reconcile, this must be given the whole ledger.
+ *
+ * @param ledger     one entry per acknowledgement, retries included
+ * @param alertFor   the rule and outcome that an event has to have, or a falsy value for none
+ * @param superseded keys of objects that a restored database did not know. Their events are stored
+ *                   again under other keys. They count as explained if every line has such a copy.
+ */
+export function account(ledger, snapshot, lines, alertFor, superseded = new Set()) {
+  const references = [...snapshot.canonical, ...snapshot.conflicts, ...snapshot.replays];
+  const known = new Set(references.map(pointer));
+  const content = ({customer, id, digest}) => JSON.stringify([customer, id, digest]);
+  const copies = new Set(references.map(content));
+  // Without its receipt it stays an unconfirmed object
+  const received = new Set(snapshot.uploads.map(upload));
+  const receiptOf = line => upload({...line, bucket:'auditflow-events'});
+  const old = new Map([...Map.groupBy(lines, line => line.key)].filter(([key, copy]) => superseded.has(key)
+    && received.has(receiptOf(copy[0])) && copy.every(line => !known.has(pointer(line)) && copies.has(content(line))))
+    .map(([key, copy]) => [key, receiptOf(copy[0])]));
+  const found = reconcile({...snapshot, uploads:snapshot.uploads.filter(row => old.get(row.key) !== upload(row))},
+    lines.filter(line => !old.has(line.key)));
+
+  const events = new Map(lines.map(line => [pointer(line), line.event]));
+  const submitted = row => events.has(pointer(row)) ? submission(events.get(pointer(row))) : null;
+  const accepted = new Map(ledger.map(event => [submission(event), {customer:event.customerId, id:event.eventId}]));
+  const stored = new Map(snapshot.canonical.map(row => [identity(row), submitted(row)]));
+  const canonical = new Set(stored.values());
+  const conflicts = new Set(snapshot.conflicts.map(submitted));
+  const receiptsOf = consumer => new Set(snapshot.setAside.filter(row => row.consumer === consumer).map(identity));
+  const [givenUp, unchecked] = [receiptsOf('enrichment'), receiptsOf('alerting')];
+  const alerts = Map.groupBy(snapshot.alerts, identity);
+  const counts = {...found, acknowledged:ledger.length, submissions:accepted.size, stored:0, inConflict:0, setAside:0, missing:0,
+    unacknowledged:[...canonical].filter(event => !accepted.has(event)).length,
+    falseConflicts:snapshot.conflicts.filter(row => submitted(row) === stored.get(identity(row))).length,
+    missingAlerts:0, wrongAlerts:0, unalerted:0, supersededObjects:old.size,
+    unattributed:snapshot.setAside.filter(row => row.customer === null).length};
+  for (const [event, sender] of accepted) {
+    if (canonical.has(event)) counts.stored++;
+    else if (conflicts.has(event)) counts.inConflict++;
+    else if (givenUp.has(identity(sender)) && !stored.has(identity(sender))) counts.setAside++;
+    else counts.missing++;
+  }
+  for (const row of snapshot.canonical) {
+    const expected = events.has(pointer(row)) && alertFor(events.get(pointer(row)));
+    const raised = alerts.get(identity(row)) ?? [];
+    if (!raised.length && expected) {
+      if (unchecked.has(identity(row))) counts.unalerted++;
+      else counts.missingAlerts++;
+    } else if (raised.length && (!expected || raised.length > 1
+        || raised[0].rule !== expected.rule || raised[0].delivery !== expected.delivery)) {
+      counts.wrongAlerts++;
+    }
+  }
+  counts.complete = found.complete && !counts.missing && !counts.unacknowledged && !counts.falseConflicts
+    && !counts.missingAlerts && !counts.wrongAlerts;
+  return counts;
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const result = reconcile(JSON.parse(readFileSync(0, 'utf8')), readEvidence());

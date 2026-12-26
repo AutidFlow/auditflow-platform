@@ -23,8 +23,10 @@ WITH uploads AS (
           WITH ORDINALITY r(id, key, digest, position)
 ), alerts AS (
     SELECT customer_id customer, event_id id, evidence_key key, evidence_sha256 digest,
-           alert_id alert, rule_id rule
+           alert_id alert, rule_id rule, delivery
       FROM alert_history
+), set_aside AS (
+    SELECT consumer, customer_id customer, event_id id FROM set_aside_events
 )
 SELECT json_build_object(
     'uploads', ARRAY(SELECT u FROM uploads u),
@@ -32,6 +34,7 @@ SELECT json_build_object(
     'conflicts', ARRAY(SELECT d FROM discrepancies d WHERE conflict),
     'replays', ARRAY(SELECT d FROM discrepancies d WHERE NOT conflict),
     'publications', ARRAY(SELECT p FROM publications p ORDER BY batch, position),
-    'alerts', ARRAY(SELECT a FROM alerts a)
+    'alerts', ARRAY(SELECT a FROM alerts a),
+    'setAside', ARRAY(SELECT s FROM set_aside s)
 );
 COMMIT;

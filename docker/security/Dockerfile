@@ -7,6 +7,6 @@ RUN apt-get update -qq \
     && rm -rf /var/lib/apt/lists/*
 RUN npm install --ignore-scripts --no-audit --no-fund --save-exact playwright-core@1.56.1
 ENV CHROME_BIN=/usr/bin/chromium-headless-shell
-COPY stress/fixture.mjs security/*.mjs ./
+COPY stress/fixture.mjs security/*.mjs recovery/*.mjs ./
 USER node
 CMD ["node", "fixture.mjs"]

@@ -133,6 +133,8 @@ docker compose -p auditflow-demo --profile demo down
 A [separate schema job](docs/DATABASE.md) applies the shared
 [Flyway migrations](shared/common-lib/src/main/resources/db/migration/).
 Add the next `V<n>__<name>.sql`. Never edit an applied migration.
+Rehearse a change to positions, coverage or set-aside records with
+`bash docker/recovery/run.sh` and keep [the runbooks](docs/RECOVERY.md) true.
 Check counter triggers, retention deletes, role permissions and row policies
 together. The migration principal must be able to create and grant the tenant
 role. Keep credentials and service-wide permissions out of clients.
