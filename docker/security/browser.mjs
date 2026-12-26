@@ -58,7 +58,9 @@ async function visit(tenant, groups, path, exercise) {
       // Browser navigation can cancel a fetch before it has a body.
       if (await response.finished()) return;
       const body = await response.text();
-      isolated(body, scope);
+      // The second source belongs to load-01. Its report names it and nothing it sent.
+      isolated(scope === 'load-01' && url.pathname === '/api/v1/reports/SOC2/summary'
+        ? body.replace('"sourceId":"source-probe","kind":"api","status":"UNVERIFIED"', '') : body, scope);
       if (!groups.includes('operators')) {
         check(customers.every(id => id === tenant || !body.includes(id)));
       }
@@ -107,8 +109,10 @@ async function download(page, name, tenant) {
   check(file.suggestedFilename().endsWith('.csv') && data.includes('shared-49') && data.includes(marker(tenant)));
   isolated(data, tenant);
   if (name === 'Download CSV') {
-    const [header, ...rows] = data.trimEnd().split('\r\n');
-    check(header.endsWith(',source_id'));
+    const [header, ...covered] = data.trimEnd().split('\r\n');
+    const [, status] = file.suggestedFilename().match(/-(unverified|incomplete)\.csv$/);
+    check(header.endsWith(',source_id,coverage_status') && covered.every(row => row.endsWith(',' + status.toUpperCase())));
+    const rows = covered.map(row => row.slice(0, -status.length - 1));
     check(rows.length && rows.every(row => row.includes('customer_id=' + tenant + '/')));
     check(rows.filter(row => row.includes('shared-49')).length === 1);
     const owned = refs.canonical.filter(row => row.customer === tenant);
@@ -207,6 +211,7 @@ async function home(page, tenant, analyst) {
   stage = tenant + ' report';
   await nav(page, 'Reports').click();
   await page.getByRole('heading', { name: 'Evidence by control' }).waitFor();
+  await page.getByRole('region', { name: 'Coverage' }).getByText(/^(Unverified|Incomplete)$/).first().waitFor();
   if (analyst) {
     await download(page, 'Download CSV', tenant);
     await nav(page, 'Access history').click();

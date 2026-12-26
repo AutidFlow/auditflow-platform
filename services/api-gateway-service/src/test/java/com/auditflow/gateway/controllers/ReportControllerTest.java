@@ -129,11 +129,11 @@ class ReportControllerTest extends DatabaseTest {
                         .param("from", FROM.toString()).param("to", TO.toString()))
                 .andExpect(status().isOk())
                 .andExpect(content().contentType("text/csv;charset=UTF-8"))
-                .andExpect(header().string("Content-Disposition", containsString("soc2-acme-2026-08-01.csv")))
+                .andExpect(header().string("Content-Disposition", containsString("soc2-acme-2026-08-01-unverified.csv")))
                 .andReturn().getResponse().getContentAsString();
-        assertThat(csv).startsWith("occurred_at,event_id,type,action,user_id,resource,ip_address,risk,anomalous,controls,evidence_key,evidence_sha256,source_id\r\n")
+        assertThat(csv).startsWith("occurred_at,event_id,type,action,user_id,resource,ip_address,risk,anomalous,controls,evidence_key,evidence_sha256,source_id,coverage_status\r\n")
                 .contains("2026-08-15T10:20:30.123456Z,e-1,AUTH_EVENT,\"x\n", "\"'=HYPERLINK(\"\"https://evil.example\"\")\"", "\"a,b\"",
-                        ",CC6.1,,,acme+api@east\r\n", ",CC6.1,,,\r\n")
+                        ",CC6.1,,,acme+api@east,UNVERIFIED\r\n", ",CC6.1,,,,UNVERIFIED\r\n")
                 .doesNotContain("other-api");
         assertThat(csv).contains(",'  =5,plain text,\"a \"\"quoted\"\", thing\",");
         assertThat(formulaStarts).allSatisfy(start -> assertThat(csv).contains("'" + start + "1+1").doesNotContain("," + start + "1+1"));

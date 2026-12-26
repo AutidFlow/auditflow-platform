@@ -31,7 +31,7 @@ The token goes in `X-Audit-Token`. MySQL requests also send `X-Audit-Customer`, 
 
 ## Check event attribution
 
-Open the event or its linked alert in the console and compare **Source ID** with the enrollment. The detail APIs return it as `context.sourceId`. A rule such as `sourceId == 'mysql-eu'` uses the recorded source in both previews and live matching. Evidence reports append a `source_id` column to CSV and show `source=` before the evidence pointer in text.
+Open the event or its linked alert in the console and compare **Source ID** with the enrollment. The detail APIs return it as `context.sourceId`. A rule such as `sourceId == 'mysql-eu'` uses the recorded source in both previews and live matching. Evidence reports have a `source_id` column in CSV and show `source=` before the evidence pointer in text.
 
 Older events without attribution keep a null source. The console displays **Not recorded**, the CSV cell is empty and the text report shows `source=-`. Do not infer historical ownership from a current credential.
 

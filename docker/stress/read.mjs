@@ -359,16 +359,17 @@ async function report(tenant) {
   let header = true;
   function consume(line) {
     if (header) {
-      check(line === 'occurred_at,event_id,type,action,user_id,resource,ip_address,risk,anomalous,controls,evidence_key,evidence_sha256,source_id',
+      check(line === 'occurred_at,event_id,type,action,user_id,resource,ip_address,risk,anomalous,controls,evidence_key,evidence_sha256,source_id,coverage_status',
         tenant + ' unexpected CSV header');
       header = false;
       return;
     }
     onlyTenant(tenant, line, 'SOC2 CSV');
     const cells = line.split(',');
-    check(cells.length === 13 && !line.includes('"') && cells[4].startsWith(tenant + '-') &&
+    check(cells.length === 14 && !line.includes('"') && cells[4].startsWith(tenant + '-') &&
       cells[5].startsWith(tenant + '-') && cells[10].startsWith('customer_id=' + tenant + '/') &&
-      /^[0-9a-f]{64}$/.test(cells[11]) && cells[12] === 'source-' + tenant,
+      /^[0-9a-f]{64}$/.test(cells[11]) && cells[12] === 'source-' + tenant &&
+      ['UNVERIFIED', 'INCOMPLETE'].includes(cells[13]), // API sources cannot prove continuity
       tenant + ' unexpected CSV data, source or evidence pointer');
     const index = indexFor(tenant, cells[1]);
     check(!seen[index], tenant + ' duplicate CSV event');

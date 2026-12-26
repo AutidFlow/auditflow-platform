@@ -158,6 +158,13 @@
     The server streams a database snapshot without the previous 10,000-event
     cap. The browser handles a completed file as a Blob.
 
+- **2026-12-26 · Report coverage.** The summary has a `coverage` object with
+  the status, `confirmedThrough`, `expiredBefore`, set-aside counts,
+  deployment interruptions and each source with its gaps. The console shows
+  the status in words above the numbers and lists gaps with UTC times. CSV
+  has a trailing `coverage_status` column and a `-incomplete` or `-unverified`
+  file name. See [the rules](../CODE-TOUR.md#what-a-report-can-prove).
+
 ## Context
 
 AuditFlow is API-only: five services, a collector agent, and a gateway whose REST

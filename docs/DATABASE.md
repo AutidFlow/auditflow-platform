@@ -160,7 +160,8 @@ for any occupied key without proof.
 
 V19 adds the records that let a report say what it can prove. It changes no
 existing row and makes no claim about earlier periods. With no coverage
-recorded, they are unverified.
+recorded, they are unverified. The code tour lists
+[how a report uses them](CODE-TOUR.md#what-a-report-can-prove).
 
 - `source_coverage` holds spans per database source. A hole between two spans
   is a gap, and `opened_because` on the later span says why. Two spans can

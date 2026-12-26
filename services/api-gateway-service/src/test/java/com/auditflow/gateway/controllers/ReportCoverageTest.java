@@ -1,0 +1,498 @@
+package com.auditflow.gateway.controllers;
+
+import com.auditflow.gateway.DatabaseTest;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hamcrest.Matchers.containsString;
+import static org.hamcrest.Matchers.equalTo;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/** What a report may claim about its own period, from the ledger to the last byte. */
+class ReportCoverageTest extends DatabaseTest {
+
+    private static final Instant FROM = Instant.parse("2026-08-01T00:00:00Z");
+    private static final Instant TO = Instant.parse("2026-09-01T00:00:00Z");
+    private static final Instant BEFORE = day(-10);
+    private static final Instant AFTER = day(40);
+
+    /** Midnight UTC, so many days into the period. */
+    private static Instant day(int days) {
+        return FROM.plusSeconds(days * 86_400L);
+    }
+
+    private ResultActions summary(String customer) throws Exception {
+        return mockMvc.perform(as(customer, get("/api/v1/reports/soc2/summary"))
+                .param("from", FROM.toString()).param("to", TO.toString())).andExpect(status().isOk());
+    }
+
+    private void source(String id, String customer, String kind, Instant enrolled, Instant retired) {
+        boolean mysql = kind.equals("mysql");
+        insert("ingestion_sources", "source_id", id, "customer_id", customer, "kind", kind, "approval_ref", "A",
+                "mysql_instance", mysql ? UUID.randomUUID() : null, "dedicated", mysql,
+                "enrolled_at", enrolled, "retired_at", retired);
+    }
+
+    /** Confirmed at the moment it ends. */
+    private void span(String source, String customer, int number, Instant from, Instant to, String reason, Object... more) {
+        Map<String, Object> row = new LinkedHashMap<>(Map.of("customer_id", customer, "source_id", source, "span", number,
+                "claimed_from", from, "covered_from", from, "covered_to", to, "opened_because", reason, "confirmed_at", to));
+        for (int i = 0; i < more.length; i += 2) {
+            row.put((String) more[i], more[i + 1]);
+        }
+        insert("source_coverage", row.entrySet().stream()
+                .flatMap(column -> Stream.of(column.getKey(), column.getValue())).toArray());
+    }
+
+    private void processed(Instant through) {
+        insert("processing_confirmed", "through", through);
+    }
+
+    /** One database that covers the whole period and more, all of it stored. */
+    private void covered(String customer) {
+        source(customer + "-db", customer, "mysql", BEFORE, null);
+        span(customer + "-db", customer, 1, BEFORE, AFTER, "FIRST_ENROLLMENT");
+    }
+
+    @Test
+    void aPeriodThatEverySourceCoveredAndThatIsStoredIsComplete() throws Exception {
+        covered("acme");
+        processed(AFTER);
+
+        summary("acme")
+                .andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").value(TO.toString()))
+                .andExpect(jsonPath("$.coverage.sources[0].sourceId").value("acme-db"))
+                .andExpect(jsonPath("$.coverage.sources[0].kind").value("mysql"));
+        // the same database says nothing about a customer without a source
+        summary("other-co").andExpect(jsonPath("$.coverage.status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty())
+                .andExpect(jsonPath("$.coverage.sourceCount").value(0));
+    }
+
+    @Test
+    void aBreakBetweenTwoSpansIsAGapWithItsReason() throws Exception {
+        source("acme-db", "acme", "mysql", BEFORE, null);
+        span("acme-db", "acme", 1, BEFORE, day(10), "FIRST_ENROLLMENT");
+        span("acme-db", "acme", 2, day(12), day(20), "CHECKPOINT_LOST");
+        // dated inside the span before it, and one that nobody can date
+        span("acme-db", "acme", 3, day(20), day(25), "EVENTS_REFUSED", "claimed_from", day(18));
+        span("acme-db", "acme", 4, day(25), AFTER, "LOG_REPLACED");
+        // before and after the period
+        source("acme-old", "acme", "mysql", BEFORE, null);
+        span("acme-old", "acme", 1, BEFORE.minusSeconds(60), BEFORE, "FIRST_ENROLLMENT");
+        span("acme-old", "acme", 2, day(-1), AFTER, "RECORDING_OFF");
+        span("acme-old", "acme", 3, AFTER.plusSeconds(60), AFTER.plusSeconds(120), "LEDGER_BEHIND");
+        covered("other-co");
+        processed(AFTER.plusSeconds(600));
+
+        summary("acme")
+                .andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").value(day(10).toString()))
+                .andExpect(jsonPath("$.coverage.sources[0].sourceId").value("acme-db"))
+                .andExpect(jsonPath("$.coverage.sources[0].status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.sources[0].gapCount").value(3))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[*].from").value(equalTo(
+                        List.of(day(10).toString(), day(18).toString(), day(25).toString()))))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[*].to").value(equalTo(
+                        List.of(day(12).toString(), day(20).toString(), day(25).toString()))))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[*].reason").value(equalTo(
+                        List.of("CHECKPOINT_LOST", "EVENTS_REFUSED", "LOG_REPLACED"))))
+                .andExpect(jsonPath("$.coverage.sources[1].status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.sources[1].gapCount").value(0));
+        summary("other-co").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.sources[*].sourceId").value(equalTo(List.of("other-co-db"))));
+    }
+
+    /** Both ends of a gap belong to it, and a first page can already begin with a loss. */
+    @ParameterizedTest
+    @CsvSource({"31,33", "-3,0", "0,0"})
+    void aGapThatOnlyTouchesThePeriodCounts(int gapFrom, int gapTo) throws Exception {
+        source("acme-db", "acme", "mysql", BEFORE, null);
+        span("acme-db", "acme", 1, BEFORE, day(gapFrom), "FIRST_ENROLLMENT");
+        span("acme-db", "acme", 2, day(gapTo), AFTER, "CHECKPOINT_LOST");
+        processed(AFTER);
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"));
+    }
+
+    @Test
+    void aFirstSpanThatBeginsWithALossIsAKnownBreak() throws Exception {
+        source("acme-db", "acme", "mysql", BEFORE, null);
+        span("acme-db", "acme", 1, day(3), AFTER, "EVENTS_REFUSED");
+        processed(AFTER);
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[0].from").value(day(3).toString()))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[0].to").value(day(3).toString()));
+    }
+
+    /** A source that no longer runs still has to answer for the period it broke in. */
+    @Test
+    void aGapCountsWhenItsSourceWasNotActiveInThePeriod() throws Exception {
+        covered("acme");
+        source("acme-late", "acme", "mysql", day(33), null);
+        span("acme-late", "acme", 1, day(33), day(34), "FIRST_ENROLLMENT");
+        span("acme-late", "acme", 2, day(34), AFTER, "EVENTS_REFUSED", "claimed_from", day(30));
+        processed(AFTER);
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.sources[0].sourceId").value("acme-late"));
+    }
+
+    /** None of these is known to have lost anything, and none can prove that it did not. */
+    @ParameterizedTest
+    @ValueSource(strings = {"api", "never started", "enrolled later", "retired", "not stored", "stored in part"})
+    void whatCannotBeProvenIsUnverified(String situation) throws Exception {
+        covered("acme"); // one good source does not vouch for another
+        Instant proven = switch (situation) {
+            case "api" -> {
+                source("acme-x", "acme", "api", BEFORE, null);
+                yield null;
+            }
+            case "never started" -> {
+                source("acme-x", "acme", "mysql", BEFORE, null);
+                yield null;
+            }
+            case "enrolled later" -> {
+                source("acme-x", "acme", "mysql", day(5), null);
+                span("acme-x", "acme", 1, day(5), AFTER, "FIRST_ENROLLMENT");
+                yield null;
+            }
+            case "retired" -> {
+                source("acme-x", "acme", "mysql", BEFORE, day(8));
+                span("acme-x", "acme", 1, BEFORE, day(7), "FIRST_ENROLLMENT");
+                yield day(7);
+            }
+            case "not stored" -> {
+                source("acme-x", "acme", "mysql", BEFORE, null);
+                span("acme-x", "acme", 1, BEFORE, AFTER, "FIRST_ENROLLMENT", "confirmed_at", AFTER.plusSeconds(60));
+                yield null;
+            }
+            default -> { // a live source is always a little ahead of processing
+                source("acme-x", "acme", "mysql", BEFORE, null);
+                span("acme-x", "acme", 1, BEFORE, AFTER, "FIRST_ENROLLMENT", "confirmed_at", AFTER.plusSeconds(60),
+                        "processed_to", day(2), "checking_to", day(9), "checking_at", AFTER);
+                yield day(9);
+            }
+        };
+        processed(AFTER);
+
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").value(proven == null ? null : proven.toString()))
+                .andExpect(jsonPath("$.coverage.sources[0].sourceId").value("acme-x"))
+                .andExpect(jsonPath("$.coverage.sources[0].status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.sources[1].status").value("COMPLETE"));
+    }
+
+    /** The period that nobody chose ends now, and collection is always a little behind. */
+    @Test
+    void aPeriodThatEndsNowSaysHowFarItIsConfirmed() throws Exception {
+        Instant recent = Instant.now().minusSeconds(30).truncatedTo(ChronoUnit.MILLIS);
+        source("acme-db", "acme", "mysql", BEFORE, null);
+        span("acme-db", "acme", 1, BEFORE, recent, "FIRST_ENROLLMENT");
+        processed(recent);
+        mockMvc.perform(as("acme", get("/api/v1/reports/soc2/summary"))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.coverage.status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").value(recent.toString()));
+    }
+
+    @Test
+    void whatTheDeploymentLostOrCouldNotAttributeAffectsEveryEarlierPeriod() throws Exception {
+        covered("acme");
+        processed(AFTER);
+        insert("processing_interruptions", "to_at", FROM.minusSeconds(1), "reason", "RECORDS_EXPIRED");
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.interruptionCount").value(0));
+
+        insert("processing_interruptions", "to_at", AFTER, "reason", "UNATTRIBUTED_RECORD");
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty())
+                .andExpect(jsonPath("$.coverage.interruptions[0].to").value(AFTER.toString()))
+                .andExpect(jsonPath("$.coverage.interruptions[0].reason").value("UNATTRIBUTED_RECORD"));
+
+        insert("processing_interruptions", "to_at", FROM, "reason", "RECORDS_EXPIRED");
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.interruptionCount").value(2))
+                .andExpect(jsonPath("$.coverage.interruptions[0].reason").value("RECORDS_EXPIRED"));
+    }
+
+    @Test
+    void aPeriodThatReachesPastRetentionSaysSo() throws Exception {
+        covered("acme");
+        processed(AFTER);
+        insert("retention_horizon", "purged_before", FROM);
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.expiredBefore").isEmpty());
+        jdbc.update("UPDATE retention_horizon SET purged_before = purged_before + interval '4 days'");
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.expiredBefore").value(day(4).toString()))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty());
+    }
+
+    private void setAside(String consumer, int offset, String customer, String event, Instant at, Instant broker) {
+        insert("set_aside_events", "consumer", consumer, "topic", "audit-events", "partition", 0, "record_offset", offset,
+                "customer_id", customer, "event_id", event, "occurred_at", at, "broker_at", broker);
+    }
+
+    @Test
+    void aRecordThatWasSetAsideCountsUntilItsEventIsStored() throws Exception {
+        for (String customer : List.of("acme", "other-co")) {
+            covered(customer);
+        }
+        processed(AFTER);
+        setAside("enrichment", 1, "acme", "e-1", day(9), day(9));
+        setAside("enrichment", 2, "acme", "e-1", day(9), day(9)); // sent twice
+        setAside("enrichment", 3, "acme", null, null, day(6)); // nothing readable but whose it is
+        setAside("enrichment", 4, "acme", "e-later", TO, day(3));
+        setAside("enrichment", 5, "acme", "e-stored", day(2), day(2));
+        setAside("alerting", 5, "acme", "e-retired", day(2), day(2));
+        event("e-stored", "acme", day(2));
+        jdbc.update("INSERT INTO retired_events (customer_id, event_id) VALUES ('acme', 'e-retired')");
+        event("e-1", "other-co", day(9)); // the same ID is another customer's event
+
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.setAside").value(2))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty());
+        summary("other-co").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.setAside").value(0));
+
+        jdbc.update("DELETE FROM set_aside_events WHERE event_id IS NULL");
+        summary("acme").andExpect(jsonPath("$.coverage.setAside").value(1))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").value(day(9).toString()));
+        event("e-1", "acme", day(9)); // replayed
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.setAside").value(0));
+    }
+
+    /** A late delivery carries events of any age. */
+    @Test
+    void aRecordWithoutATimeThatArrivedLaterLeavesThePeriodUnverified() throws Exception {
+        covered("acme");
+        processed(AFTER);
+        setAside("enrichment", 1, "acme", "e-old", null, day(-2));
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("COMPLETE"));
+        setAside("enrichment", 2, "acme", "e-late", null, day(35));
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.setAside").value(0))
+                .andExpect(jsonPath("$.coverage.setAsideUndated").value(1))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty());
+    }
+
+    /** Intake accepts a time up to five minutes ahead, so a record can arrive before the period it belongs to. */
+    @Test
+    void aRecordWithoutATimeThatArrivedJustBeforeThePeriodLeavesItUnverified() throws Exception {
+        covered("acme");
+        processed(AFTER);
+        setAside("enrichment", 1, "acme", "e-ahead", null, FROM.minusSeconds(120));
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.setAside").value(0))
+                .andExpect(jsonPath("$.coverage.setAsideUndated").value(1))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty());
+    }
+
+    /** A cut list says how much it leaves out, and what it leaves out still decides the status. */
+    @Test
+    void longListsAreCutButNeverForgotten() throws Exception {
+        for (int i = 10; i < 70; i++) {
+            source("db-" + i, "acme", "mysql", BEFORE, null);
+            span("db-" + i, "acme", 1, BEFORE, i < 69 ? AFTER : day(1), "FIRST_ENROLLMENT");
+        }
+        for (int i = 2; i < 27; i++) {
+            span("db-69", "acme", i, day(1).plusSeconds(i), day(1).plusSeconds(i), "LEDGER_BEHIND");
+        }
+        for (int i = 0; i < 25; i++) {
+            insert("processing_interruptions", "to_at", AFTER.plusSeconds(i), "reason", "UNATTRIBUTED_RECORD");
+        }
+        processed(AFTER);
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.sourceCount").value(60))
+                .andExpect(jsonPath("$.coverage.sources.length()").value(50))
+                .andExpect(jsonPath("$.coverage.sources[0].sourceId").value("db-69"))
+                .andExpect(jsonPath("$.coverage.sources[0].gapCount").value(25))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps.length()").value(20))
+                .andExpect(jsonPath("$.coverage.interruptionCount").value(25))
+                .andExpect(jsonPath("$.coverage.interruptions.length()").value(20));
+    }
+
+    private ResultActions download(String customer, String format) throws Exception {
+        return mockMvc.perform(as(customer, "analyst", get("/api/v1/reports/soc2")).param("format", format)
+                .param("from", FROM.toString()).param("to", TO.toString()));
+    }
+
+    @Test
+    void theTextReportStatesItsCoverageBeforeTheLinesAndAgainAtTheEnd() throws Exception {
+        source("acme-api", "acme", "api", BEFORE, null);
+        source("acme-db", "acme", "mysql", BEFORE, null);
+        span("acme-db", "acme", 1, BEFORE, day(10), "FIRST_ENROLLMENT");
+        span("acme-db", "acme", 2, day(12), AFTER, "CHECKPOINT_LOST");
+        for (int i = 3; i < 24; i++) {
+            span("acme-db", "acme", i, AFTER, AFTER, "LEDGER_BEHIND", "claimed_from", day(20));
+        }
+        setAside("enrichment", 1, "acme", "e-lost", day(9), day(9));
+        insert("processing_interruptions", "to_at", AFTER, "reason", "UNATTRIBUTED_RECORD");
+        insert("retention_horizon", "purged_before", day(1));
+        processed(AFTER);
+        event("e-1", "acme", day(15), "controls", "SOC2:CC6.1");
+
+        String report = download("acme", "text").andExpect(status().isOk())
+                .andExpect(header().string("Content-Disposition", containsString("\"soc2-acme-2026-08-01.txt\"")))
+                .andReturn().getResponse().getContentAsString();
+        assertThat(report).contains("""
+
+                Coverage: INCOMPLETE
+                Activity is known to be missing from this period.
+                Confirmed through: no part of this period
+                Set aside and not stored: 1
+                Past retention: evidence from before 2026-08-02T00:00:00Z may have been removed
+                Any time up to 2026-09-10T00:00:00Z: a record that nobody could attribute was set aside in this deployment
+
+                Source acme-db (mysql): INCOMPLETE, covered from 2026-08-01T00:00:00Z through 2026-09-01T00:00:00Z
+                  Gap 2026-08-11T00:00:00Z - 2026-08-13T00:00:00Z: the collector lost its place
+                  Gap 2026-08-21T00:00:00Z - 2026-09-10T00:00:00Z: coverage was not recorded
+                """)
+                .contains("\n  2 more gaps are not listed\nSource acme-api (api): UNVERIFIED, no part of this period is proven\n")
+                .endsWith("\nCoverage: INCOMPLETE\nEND OF REPORT, 1 events\n");
+        assertThat(report.indexOf("Coverage: INCOMPLETE")).isLessThan(report.indexOf(" | e-1 | "));
+    }
+
+    /** A spreadsheet of nothing looks the same whether nothing happened or nothing was collected. */
+    @Test
+    void theCsvStatesItsCoverageInEveryRowAndInItsName() throws Exception {
+        covered("acme");
+        processed(AFTER);
+        event("e-1", "acme", day(15), "controls", "SOC2:CC6.1");
+        assertThat(download("acme", "csv").andExpect(status().isOk())
+                .andExpect(header().string("Content-Disposition", containsString("\"soc2-acme-2026-08-01.csv\"")))
+                .andReturn().getResponse().getContentAsString().lines())
+                .hasSize(2).first().asString().endsWith(",source_id,coverage_status");
+        assertThat(download("acme", "csv").andReturn().getResponse().getContentAsString()).endsWith(",COMPLETE\r\n");
+
+        setAside("enrichment", 1, "acme", "e-lost", day(9), day(9));
+        assertThat(download("acme", "csv")
+                .andExpect(header().string("Content-Disposition", containsString("\"soc2-acme-2026-08-01-incomplete.csv\"")))
+                .andReturn().getResponse().getContentAsString()).endsWith(",INCOMPLETE\r\n");
+        assertThat(download("other-co", "csv").andExpect(status().isOk())
+                .andExpect(header().string("Content-Disposition", containsString("\"soc2-other-co-2026-08-01-unverified.csv\"")))
+                .andReturn().getResponse().getContentAsString().lines()).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"text", "csv"})
+    void aReportWhoseLinesDisagreeWithItsTotalsFails(String format) throws Exception {
+        try {
+            event("e-1", "acme", day(15), "controls", "SOC2:CC6.1");
+            jdbc.update("UPDATE audit_event_counts SET n = n + 1");
+            download("acme", format).andExpect(status().isInternalServerError())
+                    .andExpect(header().doesNotExist("Content-Disposition"))
+                    .andExpect(jsonPath("$.error").value("internal"));
+
+            // long enough that the first lines have left before the last one is counted
+            jdbc.update("""
+                    INSERT INTO audit_events (event_id, customer_id, occurred_at, event_type, resource, controls)
+                    SELECT 'e-' || i, 'acme', ?::timestamptz + i * interval '1 second', 'AUTH_EVENT', repeat('x', 500), 'SOC2:CC6.1'
+                    FROM generate_series(2, 2000) i""", FROM.toString());
+            HttpResponse<InputStream> response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(
+                            "http://127.0.0.1:" + port + "/api/v1/reports/soc2?format=" + format + "&from=" + FROM + "&to=" + TO))
+                    .header("X-Customer-Id", "acme").header("X-Roles", "analyst").build(), HttpResponse.BodyHandlers.ofInputStream());
+            assertThat(response.statusCode()).isEqualTo(200);
+            ByteArrayOutputStream received = new ByteArrayOutputStream();
+            assertThatThrownBy(() -> response.body().transferTo(received)).isInstanceOf(IOException.class);
+            assertThat(received.toString(StandardCharsets.UTF_8)).contains("e-2").doesNotContain("END OF REPORT");
+        } finally {
+            jdbc.update("DELETE FROM audit_events");
+            jdbc.update("DELETE FROM audit_event_counts"); // which the events did not take with them
+        }
+    }
+
+    /** The right number of events does not excuse a wrong number above them. */
+    @ParameterizedTest
+    @ValueSource(strings = {"text", "csv"})
+    void aReportWhoseLinesDisagreeWithOneControlFails(String format) throws Exception {
+        try {
+            // a repeated or malformed reference counts as the counter counts it, and is no disagreement
+            event("e-1", "acme", day(15), "controls", "SOC2:CC6.1,SOC2:CC6.1,SOC2:,GDPR:Art-30");
+            event("e-2", "acme", day(15), "controls", "SOC2:AC-2"); // from before the catalogue
+            download("acme", format).andExpect(status().isOk());
+
+            for (String control : List.of("CC6.1", "CC7.2", "AC-2")) {
+                jdbc.update("""
+                        INSERT INTO audit_event_counts AS c (customer_id, dimension, bucket, value, n)
+                        VALUES ('acme', 'control', ?::timestamptz, ?, 6)
+                        ON CONFLICT (customer_id, dimension, bucket, value) DO UPDATE SET n = c.n + 6""",
+                        day(15).toString(), "SOC2:" + control);
+                download("acme", format).andExpect(status().isInternalServerError())
+                        .andExpect(header().doesNotExist("Content-Disposition"))
+                        .andExpect(jsonPath("$.error").value("internal"));
+                jdbc.update("UPDATE audit_event_counts SET n = n - 6 WHERE dimension = 'control' AND value = ?", "SOC2:" + control);
+            }
+            download("acme", format).andExpect(status().isOk());
+        } finally {
+            jdbc.update("DELETE FROM audit_events");
+            jdbc.update("DELETE FROM audit_event_counts");
+        }
+    }
+
+    private CompletableFuture<HttpResponse<String>> request(String path) {
+        return HttpClient.newHttpClient().sendAsync(HttpRequest.newBuilder(URI.create(
+                        "http://127.0.0.1:" + port + "/api/v1/reports/" + path + "from=" + FROM + "&to=" + TO))
+                .header("X-Customer-Id", "acme").header("X-Roles", "analyst").build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * An event and a loss are committed while a report waits for its numbers,
+     * or for the last of its coverage. All of the report is from before.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"audit_event_counts", "set_aside_events"})
+    void theNumbersTheLinesAndTheCoverageAreFromOneMoment(String table) throws Exception {
+        covered("acme");
+        processed(AFTER);
+        event("e-1", "acme", day(15), "controls", "SOC2:CC6.1");
+        var waiting = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource())).execute(tx -> {
+            jdbc.execute("LOCK TABLE " + table + " IN ACCESS EXCLUSIVE MODE");
+            var requests = List.of(request("soc2/summary?"), request("soc2?format=text&"));
+            Instant deadline = Instant.now().plusSeconds(8);
+            while (jdbc.queryForObject("SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = ?::regclass",
+                    Integer.class, table) < requests.size()) {
+                assertThat(Instant.now()).as("both reports wait for " + table).isBefore(deadline);
+            }
+            event("e-2", "acme", day(16), "controls", "SOC2:CC6.1");
+            setAside("enrichment", 1, "acme", "e-lost", day(9), day(9));
+            return requests;
+        });
+
+        assertThat(waiting.get(0).get(20, TimeUnit.SECONDS).body())
+                .contains("\"events\":1,", "\"status\":\"COMPLETE\"").doesNotContain("INCOMPLETE");
+        assertThat(waiting.get(1).get(20, TimeUnit.SECONDS).body())
+                .contains("\nEvents: 1\n", "\nCoverage: COMPLETE\n", " | e-1 | ").doesNotContain("INCOMPLETE", "e-2")
+                .endsWith("\nEND OF REPORT, 1 events\n");
+        summary("acme").andExpect(jsonPath("$.events").value(2))
+                .andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"));
+    }
+}

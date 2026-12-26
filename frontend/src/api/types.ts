@@ -217,6 +217,31 @@ export interface ReportSummary {
   controls: { id: string; title: string | null; events: number }[];
   byRisk: Record<string, number>;
   byType: Record<string, number>;
+  coverage: ReportCoverage;
+}
+
+export type CoverageStatus = 'COMPLETE' | 'UNVERIFIED' | 'INCOMPLETE';
+
+/** Lists can be cut. The counts next to them say how many there are. */
+export interface ReportCoverage {
+  status: CoverageStatus;
+  /** null when no part of the period is confirmed */
+  confirmedThrough: string | null;
+  expiredBefore: string | null;
+  setAside: number;
+  setAsideUndated: number;
+  interruptions: { to: string; reason: string }[];
+  interruptionCount: number;
+  sources: {
+    sourceId: string;
+    kind: string;
+    status: CoverageStatus;
+    coveredFrom: string | null;
+    coveredThrough: string | null;
+    gaps: { from: string; to: string; reason: string }[];
+    gapCount: number;
+  }[];
+  sourceCount: number;
 }
 
 export interface AccessLogEntry {
