@@ -20,8 +20,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import java.net.URI;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -215,7 +217,24 @@ class AlertDispatcherTest {
             TestDatabase.approve(customer, "slack", slack.url("/shared"));
             webhooks.add(customer + "=" + slack.url("/shared"));
         }
-        Map<String, Notifier> channels = Map.of("slack", slackNotifier(String.join(",", webhooks)));
+        // A machine that stands still for five seconds loses the answer to a
+        // request that did arrive. The sender then has to ask again, so what
+        // it was told decides how often an alert may be sent.
+        Notifier slackItself = slackNotifier(String.join(",", webhooks));
+        List<String> told = new CopyOnWriteArrayList<>();
+        List<String> unanswered = new CopyOnWriteArrayList<>();
+        Map<String, Notifier> channels = Map.of("slack", (customerId, message) -> {
+            List<String> result = unanswered;
+            try {
+                Outcome outcome = slackItself.send(customerId, message);
+                if (outcome.result() == Outcome.Result.SENT) {
+                    result = told;
+                }
+                return outcome;
+            } finally {
+                result.add(alertId(message.link()));
+            }
+        });
         for (int i = 0; i < 2; i++) {
             AlertDispatcher one = new AlertDispatcher(outbox(), channels, FAST, false, CONSOLE, meters);
             dispatchers.add(one);
@@ -224,10 +243,14 @@ class AlertDispatcherTest {
 
         await().atMost(ofSeconds(30)).until(() -> outbox.pending() == 0);
 
-        assertThat(slack.bodies("/shared").stream().map(AlertDispatcherTest::alertId))
-                .hasSize(300).doesNotHaveDuplicates();
-        assertThat(jdbc().queryForList("SELECT DISTINCT delivery || attempts FROM alert_history", String.class))
-                .containsExactly("SENT1");
+        assertThat(told).hasSize(300).doesNotHaveDuplicates();
+        List<String> arrived = slack.bodies("/shared").stream().map(AlertDispatcherTest::alertId).toList();
+        assertThat(jdbc().queryForList("SELECT * FROM alert_history")).hasSize(300).allSatisfy(alert -> {
+            String alertId = (String) alert.get("alert_id");
+            int sends = 1 + Collections.frequency(unanswered, alertId);
+            assertThat(alert).containsEntry("delivery", "SENT").containsEntry("attempts", sends);
+            assertThat(Collections.frequency(arrived, alertId)).isBetween(1, sends);
+        });
     }
 
     private static String alertId(String body) {

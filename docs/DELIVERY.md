@@ -100,7 +100,9 @@ only outstanding channels. V14 prevents the runtime from erasing completed
 channels or reopening `SENT`, `PARTIAL`, `FAILED` and `SUPPRESSED` rows.
 After a worker failure, release its failed database session and let its lease
 expire. A crash or lost database session after remote acceptance and before
-the channel commit can still produce a duplicate. Reconcile uncertain sends
+the channel commit can still produce a duplicate. So can an answer that is
+lost or takes longer than the timeout, because the channel is then tried
+again. Reconcile uncertain sends
 with receiver records before any manual recovery.
 
 ## Dead letters and legacy evidence
