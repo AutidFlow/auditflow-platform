@@ -103,7 +103,7 @@ Never install the barrier or run the fixture in an existing environment.
    CSV and text reports must agree with the stored key and line digest.
 
 The [read-only snapshot](snapshot.sql) and [verifier](reconcile.mjs) are
-reusable during a **fresh synthetic V18 run** with the functions from
+reusable during a **fresh synthetic V19 run** with the functions from
 `run.sh`. After traffic stops and the workers drain, repeat this pipeline
 inside the harness before teardown.
 
@@ -168,7 +168,7 @@ verification.
 1. Pause intake and collectors. Save checkpoints, backups, evidence
    references and delivery receipts. Drain old workers and stop them.
    Rehearse the [forward migrations](../../docs/DATABASE.md) on a populated
-   synthetic copy. Verify history through V18 and compare legacy receipts.
+   synthetic copy. Verify history through V19 and compare legacy receipts.
    Keep unverified alerts closed. Never infer their evidence from reused IDs.
 2. Check restricted logins, source bindings, identity grants, rules and
    destination approvals. Start alerting, enrichment and the signed gateway

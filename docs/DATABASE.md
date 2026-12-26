@@ -20,7 +20,7 @@
    neither cleans nor baselines existing databases. Stop on a checksum
    mismatch, an unversioned schema or any failed migration. Never edit an
    applied version.
-4. Verify the complete migration history through V18 or later. Check counts
+4. Verify the complete migration history through V19 or later. Check counts
    by customer, historical alert ownership and snapshots, stored evidence
    references, prior access receipts and rule history. A pre-enrollment
    event has no asserted source. Preserve that fact. V13 invalidates prior
@@ -40,7 +40,7 @@
    delivery approvals. Keep TLS verification enabled outside disposable
    local tests. Use the public schema and a separate trusted database
    for each environment. The services check their fixed runtime capability,
-   active schema and successful migration history through V18 on each new
+   active schema and successful migration history through V19 on each new
    physical connection and force a first connection before readiness.
    This includes ingestion's private enrollment pool. Only the owner can
    read the migration history. The runtime check returns no migration data.
@@ -55,10 +55,10 @@
 | Capability | Runtime authority |
 | --- | --- |
 | `auditflow_gateway` | Membership check, scoped tenant transactions, platform summaries and support receipts |
-| `auditflow_ingestion` | Resolve a presented source credential |
-| `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications and run retention batches |
-| `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references and publication receipts |
-| `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, read limited event fields |
+| `auditflow_ingestion` | Resolve a presented source credential. Read and extend the coverage of the source it proves |
+| `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications, record processing progress, record set-aside events and run retention batches |
+| `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references, publication receipts, coverage and set-aside records |
+| `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, record set-aside events, read limited event fields |
 | `auditflow_guest` | Isolated synthetic snapshot only, pinned customer, no platform functions or rule changes |
 
 The gateway enters `auditflow_tenant` for the lifetime of a customer
@@ -155,6 +155,38 @@ historical reference is backfilled. Compare previous receipts, references
 and counts before restarting. Include the new receipts in backups and
 retention planning. Follow [upload recovery](PUBLICATION.md#interruptions)
 for any occupied key without proof.
+
+## Coverage and recovery records
+
+V19 adds the records that let a report say what it can prove. It changes no
+existing row and makes no claim about earlier periods. With no coverage
+recorded, they are unverified.
+
+- `source_coverage` holds spans per database source. A hole between two spans
+  is a gap, and `opened_because` on the later span says why. Two spans can
+  touch when the lost period cannot be dated. That is still a gap.
+  `record_source_coverage` takes the customer and source from the credential
+  and never from the caller. It decides whether a fresh start is really a
+  lost checkpoint. Only an active MySQL source can call it.
+- `processing_progress` and `processing_confirmed` say how far the raw topic
+  is stored. They only move forward. If the broker was recreated and now
+  ends before the stored position, stop and reconcile. Only the owner can
+  correct the position.
+- `processing_interruptions` and `retention_horizon` record accepted records
+  that expired unprocessed and how far retention has reached. They describe
+  the deployment and name no customer.
+- `set_aside_events` holds one receipt per record a consumer gave up on, with
+  no payload. A record that proves no customer has a null `customer_id`.
+  Only the owner can see it. Check for these after an incident:
+  `SELECT count(*) FROM set_aside_events WHERE customer_id IS NULL`.
+
+Row policies now apply to `ingestion_sources`, so that customers can read
+their own source IDs, kinds and enrollment dates. If the provisioning login
+does not own that table, give it a policy of its own before the upgrade
+reopens provisioning. Without one it sees no sources and cannot enroll any.
+
+Include these tables in backups with the events they describe. Never restore
+them separately. A newer position would hide events that the older copy lost.
 
 ## Local Docker
 

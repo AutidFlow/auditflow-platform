@@ -43,11 +43,19 @@ class TenantJdbcTest extends DatabaseTest {
             insert("alert_history", "alert_id", "alert-" + customer, "customer_id", customer, "event_id", "evt-1");
             insert("access_log", "entry_id", UUID.randomUUID(), "customer_id", customer, "at", NOW, "last_at", NOW,
                     "actor", "someone", "operator", true, "action", "VIEWED", "target", "stats");
+            insert("ingestion_sources", "source_id", "shop-" + customer, "customer_id", customer, "kind", "api",
+                    "approval_ref", "A");
+            insert("source_coverage", "customer_id", customer, "source_id", "shop-" + customer, "span", 1,
+                    "covered_from", NOW, "covered_to", NOW, "opened_because", "FIRST_ENROLLMENT", "confirmed_at", NOW);
+            insert("retired_events", "customer_id", customer, "event_id", "evt-0");
+            insert("set_aside_events", "topic", "audit-events", "partition", 0, "record_offset", customer.length(),
+                    "customer_id", customer, "broker_at", NOW);
         }
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"customers", "audit_events", "audit_event_counts", "alert_rules", "alert_history", "access_log"})
+    @ValueSource(strings = {"customers", "audit_events", "audit_event_counts", "alert_rules", "alert_history", "access_log",
+            "ingestion_sources", "source_coverage", "retired_events", "set_aside_events"})
     void aQueryThatForgetsTheCustomerStillReturnsOnlyTheirs(String table) {
         String everyone = "SELECT DISTINCT customer_id FROM " + table;
 
@@ -76,7 +84,12 @@ class TenantJdbcTest extends DatabaseTest {
             "DELETE FROM audit_events", "UPDATE audit_events SET risk_level = 'LOW'",
             "UPDATE audit_event_counts SET n = 0", "DELETE FROM alert_history",
             "UPDATE access_log SET reason = 'nothing to see'", "DELETE FROM access_log",
-            "UPDATE customers SET name = 'x'", "SELECT * FROM users", "SELECT * FROM flyway_schema_history"})
+            "UPDATE customers SET name = 'x'", "UPDATE source_coverage SET covered_to = now()",
+            "DELETE FROM source_coverage", "SELECT approval_ref FROM ingestion_sources",
+            "SELECT mysql_instance FROM ingestion_sources", "UPDATE ingestion_sources SET retired_at = now()",
+            "SELECT * FROM ingestion_credentials", "SELECT evidence_key FROM retired_events",
+            "SELECT record_offset FROM set_aside_events", "DELETE FROM set_aside_events",
+            "SELECT * FROM users", "SELECT * FROM flyway_schema_history"})
     void aCustomersScopeOnlyWritesWhereTheApiDoes(String sql) {
         assertThatThrownBy(() -> tenant.write("acme", scope -> {
             scope.execute(sql);

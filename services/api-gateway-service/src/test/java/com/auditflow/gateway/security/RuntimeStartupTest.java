@@ -59,7 +59,7 @@ class RuntimeStartupTest extends DatabaseTest {
                 "audit.auth.issuer-uri=" + TestJwks.ISSUER, "audit.auth.client-id=" + TestJwks.CLIENT_ID,
                 "audit.auth.jwk-set-uri=" + TestJwks.JWKS_URI, "audit.auth.hosted-ui-domain=https://fixture.invalid",
                 "spring.datasource.url=" + url);
-        for (String version : new String[]{"12", "13", "14", "15", "16", "17"}) {
+        for (String version : new String[]{"12", "13", "14", "15", "16", "17", "18"}) {
             Flyway.configure().dataSource(owner).target(version).load().migrate();
             signed.run(context -> {
                 assertThat(context).hasFailed();

@@ -5,10 +5,12 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
@@ -40,6 +42,10 @@ class RuntimePrivilegesTest extends DatabaseTest {
                 "UPDATE evidence_uploads SET object_sha256=repeat('a', 64)",
                 "SELECT * FROM flyway_schema_history"}) {
             denied(db, sql);
+        }
+        if (!workload.equals("ingestion")) {
+            denied(db, "SELECT source_coverage_state('')");
+            denied(db, "SELECT record_source_coverage('', now(), now(), NULL)");
         }
         if (!workload.equals("enrichment")) {
             denied(db, "SELECT evidence_upload_confirmed('bucket', 'key', repeat('a', 64))");
@@ -137,6 +143,163 @@ class RuntimePrivilegesTest extends DatabaseTest {
         assertThat(jdbc.queryForList("SELECT customer_id FROM audit_events", String.class)).containsExactly("first");
         assertThat(jdbc.queryForList("SELECT DISTINCT customer_id FROM audit_event_counts", String.class))
                 .containsExactly("first");
+    }
+
+    /** What a report needs. The first reader is pinned to one customer, the second serves whichever is verified. */
+    @ParameterizedTest
+    @ValueSource(strings = {"guest", "reconciliation"})
+    void recoveryRecordsAreReadOneCustomerAtATime(String workload) {
+        for (String customer : new String[]{"helios-payments", "foreign"}) {
+            insert("ingestion_sources", "source_id", "shop-" + customer, "customer_id", customer, "kind", "api",
+                    "approval_ref", "A");
+            insert("source_coverage", "customer_id", customer, "source_id", "shop-" + customer, "span", 1,
+                    "covered_from", Instant.now(), "covered_to", Instant.now(), "opened_because", "FIRST_ENROLLMENT",
+                    "confirmed_at", Instant.now());
+            insert("retired_events", "customer_id", customer, "event_id", "same");
+        }
+        String[] reads = {"SELECT customer_id FROM (SELECT source_id, customer_id, kind, enrolled_at, retired_at"
+                + " FROM ingestion_sources) s", "SELECT customer_id FROM source_coverage",
+                "SELECT customer_id FROM (SELECT customer_id, event_id FROM retired_events) e"};
+        var db = onOneConnection(login(workload));
+        for (String sql : reads) {
+            assertThat(db.queryForList(sql, String.class)).as("no customer was ever set: " + sql).isEmpty();
+            scoped(db, "helios-payments", () -> assertThat(db.queryForList(sql, String.class)).as(sql)
+                    .containsExactly("helios-payments"));
+            scoped(db, "foreign", () -> assertThat(db.queryForList(sql, String.class)).as(sql)
+                    .containsExactly(workload.equals("guest") ? new String[0] : new String[]{"foreign"}));
+            assertThat(db.queryForList(sql, String.class)).as("the last customer is gone: " + sql).isEmpty();
+        }
+        for (String sql : new String[]{"SELECT approval_ref FROM ingestion_sources", "SELECT mysql_instance FROM ingestion_sources",
+                "INSERT INTO source_coverage DEFAULT VALUES", "UPDATE source_coverage SET covered_to = now()",
+                "DELETE FROM source_coverage", "UPDATE ingestion_sources SET retired_at = now()"}) {
+            denied(db, sql);
+        }
+    }
+
+    private static final String SET_ASIDE = """
+            INSERT INTO set_aside_events (topic, partition, record_offset, customer_id, event_id, source_id, occurred_at, broker_at)
+            VALUES (?, 0, ?, ?, ?, NULL, NULL, now()) ON CONFLICT DO NOTHING""";
+
+    @ParameterizedTest
+    @ValueSource(strings = {"enrichment", "alerting"})
+    void aConsumerRecordsWhatItSetsAsideOnceAndCannotTakeItBack(String workload) {
+        var db = login(workload);
+        assertThat(db.update(SET_ASIDE, "audit-events", 7, "first", "same")).isOne();
+        assertThat(db.update(SET_ASIDE, "audit-events", 7, "second", "same")).as("the same record again").isZero();
+        assertThat(db.update(SET_ASIDE, "audit-events", 8, null, null)).as("nobody can be named").isOne();
+        // A finished transaction leaves '' as the customer. It must never match a row.
+        assertThatThrownBy(() -> db.update(SET_ASIDE, "audit-events", 9, "", "same"))
+                .isInstanceOf(DataIntegrityViolationException.class);
+
+        assertThat(jdbc.queryForList("SELECT customer_id FROM set_aside_events ORDER BY record_offset", String.class))
+                .containsExactly("first", null);
+        for (String sql : new String[]{"SELECT * FROM set_aside_events", "UPDATE set_aside_events SET customer_id = 'second'",
+                "DELETE FROM set_aside_events", "INSERT INTO set_aside_events (recorded_at) VALUES (now())"}) {
+            denied(db, sql);
+        }
+    }
+
+    @Test
+    void anUnattributableRecordIsInvisibleToEveryCustomer() {
+        var writer = login("enrichment");
+        writer.update(SET_ASIDE, "audit-events", 1, "helios-payments", "same");
+        writer.update(SET_ASIDE, "audit-events", 2, "foreign", "same");
+        writer.update(SET_ASIDE, "audit-events", 3, null, "same");
+        String sql = "SELECT customer_id FROM (SELECT customer_id, event_id, source_id, occurred_at, broker_at, recorded_at"
+                + " FROM set_aside_events) s";
+        for (String workload : new String[]{"guest", "reconciliation"}) {
+            var db = onOneConnection(login(workload));
+            assertThat(db.queryForList(sql, String.class)).isEmpty();
+            scoped(db, "helios-payments", () -> assertThat(db.queryForList(sql, String.class)).containsExactly("helios-payments"));
+            scoped(db, "foreign", () -> assertThat(db.queryForList(sql, String.class))
+                    .containsExactly(workload.equals("guest") ? new String[0] : new String[]{"foreign"}));
+            assertThat(db.queryForList(sql, String.class)).isEmpty();
+        }
+        denied(login("guest"), "SELECT record_offset FROM set_aside_events");
+        var verifier = login("reconciliation");
+        scoped(verifier, "foreign", () -> assertThat(verifier.queryForObject(
+                "SELECT topic || '/' || partition || '/' || record_offset FROM set_aside_events", String.class))
+                .as("replay needs to find it").isEqualTo("audit-events/0/2"));
+        for (String workload : new String[]{"gateway", "guest", "ingestion", "reconciliation"}) {
+            denied(login(workload), "INSERT INTO set_aside_events (topic, partition, record_offset) VALUES ('t', 0, 0)");
+        }
+    }
+
+    @Test
+    void storedProgressAndTheConfirmedTimeOnlyMoveForward() {
+        var writer = login("enrichment");
+        String progress = "SELECT record_processing_progress('audit-events', 3, ?)";
+        assertThat(writer.queryForObject(progress, Long.class, 10L)).isEqualTo(10);
+        assertThat(writer.queryForObject(progress, Long.class, 4L)).as("a worker that lost the partition").isEqualTo(10);
+        assertThat(writer.queryForObject("SELECT next_offset FROM processing_progress WHERE topic = 'audit-events'"
+                + " AND partition = 3", Long.class)).isEqualTo(10);
+
+        String confirm = "SELECT confirm_processing(now() - ? * interval '1 minute') = now() - ? * interval '1 minute'";
+        assertThat(writer.queryForObject(confirm, Boolean.class, 5, 5)).isTrue();
+        assertThat(jdbc.queryForObject("SELECT through < now() - interval '4 minutes' FROM processing_confirmed", Boolean.class)).isTrue();
+        writer.execute("SELECT confirm_processing(now() - interval '1 hour')");
+        assertThat(jdbc.queryForObject("SELECT through > now() - interval '6 minutes' FROM processing_confirmed", Boolean.class)).isTrue();
+
+        for (String sql : new String[]{"SELECT confirm_processing(now() + interval '1 minute')", "SELECT confirm_processing(NULL)",
+                "SELECT confirm_processing('-infinity')", "SELECT record_processing_progress('audit-events', 3, -1)",
+                "SELECT record_processing_interruption(now(), now() - interval '1 minute', 'RECORDS_EXPIRED')",
+                "SELECT record_processing_interruption(now(), NULL, 'RECORDS_EXPIRED')",
+                "SELECT record_processing_interruption(now(), now() + interval '1 hour', 'RECORDS_EXPIRED')",
+                "SELECT record_processing_interruption(now(), now(), 'BORED')"}) {
+            assertThatThrownBy(() -> writer.execute(sql)).as(sql).isInstanceOf(DataAccessException.class);
+        }
+        for (String sql : new String[]{"UPDATE processing_progress SET next_offset = 0", "DELETE FROM processing_progress",
+                "INSERT INTO processing_progress VALUES ('t', 0, 0)", "UPDATE processing_confirmed SET through = now()",
+                "DELETE FROM processing_interruptions"}) {
+            denied(writer, sql);
+        }
+    }
+
+    /** These describe the deployment, not a customer, and still need a verified customer to be read. */
+    @Test
+    void deploymentTimesAreReadWithinACustomersScope() {
+        var writer = login("enrichment");
+        writer.execute("SELECT confirm_processing(now())");
+        writer.execute("SELECT purge_expired_events(now() - interval '2 days', 10)");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            writer.execute("SELECT record_processing_interruption('2026-09-01T00:00:00Z', '2026-09-02T00:00:00Z', 'RECORDS_EXPIRED')");
+            writer.execute("SELECT record_processing_interruption(NULL, '2026-09-01T00:00:00Z', 'RECORDS_EXPIRED')");
+        }
+        for (String workload : new String[]{"guest", "reconciliation"}) {
+            var db = onOneConnection(login(workload));
+            String confirmed = "SELECT count(through) FROM processing_confirmed";
+            String interrupted = "SELECT count(to_at) FROM processing_interruptions WHERE reason = 'RECORDS_EXPIRED'";
+            String purged = "SELECT count(purged_before) FROM retention_horizon";
+            assertThat(db.queryForObject(confirmed, Long.class)).isZero();
+            assertThat(db.queryForObject(purged, Long.class)).isZero();
+            scoped(db, "helios-payments", () -> {
+                assertThat(db.queryForObject(purged, Long.class)).isOne();
+                assertThat(db.queryForObject(confirmed, Long.class)).isOne();
+                assertThat(db.queryForObject(interrupted, Long.class)).as("repeating one adds nothing").isEqualTo(2);
+            });
+            assertThat(db.queryForObject(confirmed, Long.class)).isZero();
+            assertThat(db.queryForObject(interrupted, Long.class)).isZero();
+        }
+        for (String workload : new String[]{"gateway", "guest", "ingestion", "alerting", "reconciliation"}) {
+            var db = login(workload);
+            denied(db, "SELECT * FROM processing_progress");
+            denied(db, "SELECT record_processing_progress('t', 0, 1)");
+            denied(db, "SELECT confirm_processing(now())");
+            denied(db, "SELECT record_processing_interruption(now(), now(), 'RECORDS_EXPIRED')");
+        }
+    }
+
+    private static void scoped(JdbcTemplate db, String customer, Runnable work) {
+        new TransactionTemplate(new DataSourceTransactionManager(db.getDataSource())).executeWithoutResult(tx -> {
+            db.queryForObject("SELECT set_config('auditflow.customer_id', ?, true)", String.class, customer);
+            work.run();
+        });
+    }
+
+    /** As a pool hands it out: a customer setting that ended leaves an empty string, not null. */
+    private static JdbcTemplate onOneConnection(JdbcTemplate db) {
+        return new JdbcTemplate(new SingleConnectionDataSource(db.execute((ConnectionCallback<String>) c ->
+                c.getMetaData().getURL()), ((DriverManagerDataSource) db.getDataSource()).getUsername(), "runtime", true));
     }
 
     private static void denied(JdbcTemplate db, String sql) {

@@ -84,6 +84,9 @@ public abstract class DatabaseTest {
         for (String table : List.of("alert_history", "alert_rules", "audit_events", "customers", "access_log")) {
             jdbc.update("DELETE FROM " + table);
         }
+        // enrollments refuse to be deleted
+        jdbc.execute("TRUNCATE ingestion_sources, ingestion_credentials, source_coverage, retired_events, set_aside_events, "
+                + "processing_progress, processing_confirmed, processing_interruptions, retention_horizon");
     }
 
     /** The request as this customer sends it when nobody has to sign in, as in local development. */

@@ -79,6 +79,30 @@ class RetentionPurgeJobIntegrationTest {
                 .containsExactly("cust-2");
     }
 
+    /** A report that reaches further back than this must say so, even where nobody had an event to delete. */
+    @Test
+    void thePurgeRecordsHowFarItReached() {
+        jdbc.update("DELETE FROM retention_horizon");
+        job(false).scheduledPurge();
+        assertThat(jdbc.queryForList("SELECT * FROM retention_horizon")).isEmpty();
+
+        insert("kept", Instant.now().minus(Duration.ofDays(20)));
+        job(true).purge();
+        Instant reached = horizon();
+        assertThat(reached).isBetween(Instant.now().minus(Duration.ofDays(30)).minusSeconds(60),
+                Instant.now().minus(Duration.ofDays(30)));
+
+        var writer = new JdbcTemplate(runtime);
+        writer.queryForObject("SELECT purge_expired_events(now() - interval '60 days', 10)", Integer.class);
+        assertThat(horizon()).as("what is gone stays gone").isEqualTo(reached);
+        assertThatThrownBy(() -> writer.update("UPDATE retention_horizon SET purged_before = now()"))
+                .rootCause().hasMessageContaining("permission denied");
+    }
+
+    private static Instant horizon() {
+        return jdbc.queryForObject("SELECT purged_before FROM retention_horizon", Timestamp.class).toInstant();
+    }
+
     @Test
     void whileOneInstancePurgesAnotherStopsInsteadOfWaiting() {
         for (int day = 40; day < 45; day++) {

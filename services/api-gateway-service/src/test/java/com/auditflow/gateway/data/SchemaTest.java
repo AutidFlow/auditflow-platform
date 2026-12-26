@@ -123,6 +123,47 @@ class SchemaTest extends DatabaseTest {
                 .isInstanceOf(DataAccessException.class).rootCause().hasMessageContaining("incomplete application migrations");
     }
 
+    /** Nothing before the ledger existed can be proven, so the upgrade adds no claim about it. */
+    @Test
+    void upgradeFromV18KeepsEveryRowAndClaimsNoCoverageForThePast() {
+        JdbcTemplate old = newDatabase("upgrade_v18");
+        flyway(old).target("18").load().migrate();
+        old.update("""
+                INSERT INTO ingestion_sources (source_id, customer_id, kind, mysql_instance, dedicated, approval_ref)
+                VALUES ('shop', 'first', 'mysql', gen_random_uuid(), true, 'A')
+                """);
+        old.queryForList("SELECT * FROM issue_ingestion_credential('shop')");
+        old.update("""
+                INSERT INTO audit_events (event_id, customer_id, source_id, occurred_at, event_type, evidence_key, evidence_sha256)
+                VALUES ('same', 'first', 'shop', now(), 'API_CALL', 'customer_id=first/event.jsonl', repeat('a', 64)),
+                       ('same', 'second', NULL, now(), 'API_CALL', NULL, NULL)
+                """);
+        old.update("""
+                INSERT INTO evidence_uploads (bucket, evidence_key, object_sha256)
+                VALUES ('b', 'customer_id=first/day=2026-09-01/' || repeat('a', 64) || '.jsonl', repeat('a', 64))
+                """);
+        old.update("INSERT INTO retired_events (customer_id, event_id) VALUES ('second', 'gone')");
+        List<String> existing = List.of("ingestion_sources", "ingestion_credentials", "audit_events",
+                "audit_event_counts", "evidence_uploads", "retired_events");
+        var before = existing.stream().map(table -> contents(old, table)).toList();
+
+        flyway(old).load().migrate();
+
+        assertThat(existing.stream().map(table -> contents(old, table)).toList()).isEqualTo(before);
+        for (String table : List.of("source_coverage", "set_aside_events", "processing_progress", "processing_confirmed",
+                "processing_interruptions", "retention_horizon")) {
+            assertThat(contents(old, table)).as(table).isEmpty();
+        }
+        old.execute("SELECT auditflow_require_schema_19(current_schema)");
+        old.execute("DELETE FROM flyway_schema_history WHERE version='19'");
+        assertThatThrownBy(() -> old.execute("SELECT auditflow_require_schema_19(current_schema)"))
+                .isInstanceOf(DataAccessException.class).rootCause().hasMessageContaining("incomplete application migrations");
+    }
+
+    private static List<String> contents(JdbcTemplate database, String table) {
+        return database.queryForList("SELECT to_jsonb(t)::text FROM " + table + " t ORDER BY 1", String.class);
+    }
+
     @Test
     void populatedV8KeepsOwnershipAndHistoryWhileClosingRuntimeAccess() {
         JdbcTemplate old = newDatabase("upgrade_v8");
