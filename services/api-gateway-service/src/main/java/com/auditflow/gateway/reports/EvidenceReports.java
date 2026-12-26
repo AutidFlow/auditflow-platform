@@ -28,9 +28,11 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * What a customer hands their auditor: every event in a period that is
@@ -89,10 +91,13 @@ public class EvidenceReports {
                                 destination.open(summary.coverage().status()), StandardCharsets.UTF_8), 32 * 1024);
                         Layout layout = format == Format.CSV ? new CsvLayout(writer) : new TextLayout(writer);
                         layout.start(customerId, framework, summary);
-                        long events = lines(jdbc, customerId, framework, from, to, layout);
-                        if (events != summary.events()) {
-                            log.error("{} report for {} from {} to {}: {} events, but the counts say {}",
-                                    framework.id(), customerId, from, to, events, summary.events());
+                        Map<String, Long> byControl = new HashMap<>();
+                        long events = lines(jdbc, customerId, framework, from, to, layout, byControl);
+                        Map<String, Long> counted = summary.controls().stream().filter(control -> control.events() != 0)
+                                .collect(Collectors.toMap(ControlCount::id, ControlCount::events));
+                        if (events != summary.events() || !byControl.equals(counted)) {
+                            log.error("{} report for {} from {} to {}: {} events {}, but the counts say {} {}",
+                                    framework.id(), customerId, from, to, events, byControl, summary.events(), counted);
                             throw new IllegalStateException("a report's lines disagree with its totals");
                         }
                         layout.end(events);
@@ -108,8 +113,9 @@ public class EvidenceReports {
         }
     }
 
+    /** Adds what it writes to {@code byControl}, the way {@code audit_event_dimensions()} counts it. */
     private static long lines(JdbcOperations jdbc, String customerId, Framework framework, Instant from, Instant to,
-                              Layout layout) {
+                              Layout layout, Map<String, Long> byControl) {
         // "SOC2:CC6.1,HIPAA:164.312(d)": a framework is at the start or after a comma
         Long events = jdbc.query(TenantJdbc.cursor("""
                         SELECT occurred_at, event_id, event_type, action, user_id, resource, ip_address,
@@ -122,7 +128,15 @@ public class EvidenceReports {
                         framework.id() + ":%", "%," + framework.id() + ":%"),
                 (ResultSetExtractor<Long>) rs -> {
                     long n = 0;
+                    String prefix = framework.id() + ":";
                     while (rs.next()) {
+                        // unlike the line, the counter takes repeated and malformed references as they are
+                        for (String reference : rs.getString("controls").split(",")) {
+                            String control = reference.trim();
+                            if (control.startsWith(prefix)) {
+                                byControl.merge(control.substring(prefix.length()), 1L, Long::sum);
+                            }
+                        }
                         List<String> controls = ComplianceControl.split(rs.getString("controls")).stream()
                                 .filter(control -> control.framework().equals(framework.id()))
                                 .map(ComplianceControl::controlId).distinct().toList();

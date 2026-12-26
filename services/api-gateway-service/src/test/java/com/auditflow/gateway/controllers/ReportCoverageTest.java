@@ -5,7 +5,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -21,6 +23,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -300,6 +304,18 @@ class ReportCoverageTest extends DatabaseTest {
                 .andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty());
     }
 
+    /** Intake accepts a time up to five minutes ahead, so a record can arrive before the period it belongs to. */
+    @Test
+    void aRecordWithoutATimeThatArrivedJustBeforeThePeriodLeavesItUnverified() throws Exception {
+        covered("acme");
+        processed(AFTER);
+        setAside("enrichment", 1, "acme", "e-ahead", null, FROM.minusSeconds(120));
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.setAside").value(0))
+                .andExpect(jsonPath("$.coverage.setAsideUndated").value(1))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty());
+    }
+
     /** A cut list says how much it leaves out, and what it leaves out still decides the status. */
     @Test
     void longListsAreCutButNeverForgotten() throws Exception {
@@ -412,5 +428,71 @@ class ReportCoverageTest extends DatabaseTest {
             jdbc.update("DELETE FROM audit_events");
             jdbc.update("DELETE FROM audit_event_counts"); // which the events did not take with them
         }
+    }
+
+    /** The right number of events does not excuse a wrong number above them. */
+    @ParameterizedTest
+    @ValueSource(strings = {"text", "csv"})
+    void aReportWhoseLinesDisagreeWithOneControlFails(String format) throws Exception {
+        try {
+            // a repeated or malformed reference counts as the counter counts it, and is no disagreement
+            event("e-1", "acme", day(15), "controls", "SOC2:CC6.1,SOC2:CC6.1,SOC2:,GDPR:Art-30");
+            event("e-2", "acme", day(15), "controls", "SOC2:AC-2"); // from before the catalogue
+            download("acme", format).andExpect(status().isOk());
+
+            for (String control : List.of("CC6.1", "CC7.2", "AC-2")) {
+                jdbc.update("""
+                        INSERT INTO audit_event_counts AS c (customer_id, dimension, bucket, value, n)
+                        VALUES ('acme', 'control', ?::timestamptz, ?, 6)
+                        ON CONFLICT (customer_id, dimension, bucket, value) DO UPDATE SET n = c.n + 6""",
+                        day(15).toString(), "SOC2:" + control);
+                download("acme", format).andExpect(status().isInternalServerError())
+                        .andExpect(header().doesNotExist("Content-Disposition"))
+                        .andExpect(jsonPath("$.error").value("internal"));
+                jdbc.update("UPDATE audit_event_counts SET n = n - 6 WHERE dimension = 'control' AND value = ?", "SOC2:" + control);
+            }
+            download("acme", format).andExpect(status().isOk());
+        } finally {
+            jdbc.update("DELETE FROM audit_events");
+            jdbc.update("DELETE FROM audit_event_counts");
+        }
+    }
+
+    private CompletableFuture<HttpResponse<String>> request(String path) {
+        return HttpClient.newHttpClient().sendAsync(HttpRequest.newBuilder(URI.create(
+                        "http://127.0.0.1:" + port + "/api/v1/reports/" + path + "from=" + FROM + "&to=" + TO))
+                .header("X-Customer-Id", "acme").header("X-Roles", "analyst").build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    /**
+     * An event and a loss are committed while a report waits for its numbers,
+     * or for the last of its coverage. All of the report is from before.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"audit_event_counts", "set_aside_events"})
+    void theNumbersTheLinesAndTheCoverageAreFromOneMoment(String table) throws Exception {
+        covered("acme");
+        processed(AFTER);
+        event("e-1", "acme", day(15), "controls", "SOC2:CC6.1");
+        var waiting = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource())).execute(tx -> {
+            jdbc.execute("LOCK TABLE " + table + " IN ACCESS EXCLUSIVE MODE");
+            var requests = List.of(request("soc2/summary?"), request("soc2?format=text&"));
+            Instant deadline = Instant.now().plusSeconds(8);
+            while (jdbc.queryForObject("SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = ?::regclass",
+                    Integer.class, table) < requests.size()) {
+                assertThat(Instant.now()).as("both reports wait for " + table).isBefore(deadline);
+            }
+            event("e-2", "acme", day(16), "controls", "SOC2:CC6.1");
+            setAside("enrichment", 1, "acme", "e-lost", day(9), day(9));
+            return requests;
+        });
+
+        assertThat(waiting.get(0).get(20, TimeUnit.SECONDS).body())
+                .contains("\"events\":1,", "\"status\":\"COMPLETE\"").doesNotContain("INCOMPLETE");
+        assertThat(waiting.get(1).get(20, TimeUnit.SECONDS).body())
+                .contains("\nEvents: 1\n", "\nCoverage: COMPLETE\n", " | e-1 | ").doesNotContain("INCOMPLETE", "e-2")
+                .endsWith("\nEND OF REPORT, 1 events\n");
+        summary("acme").andExpect(jsonPath("$.events").value(2))
+                .andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"));
     }
 }
