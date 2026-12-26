@@ -164,7 +164,9 @@ recorded, they are unverified.
 
 - `source_coverage` holds spans per database source. A hole between two spans
   is a gap, and `opened_because` on the later span says why. Two spans can
-  touch when the lost period cannot be dated. That is still a gap.
+  touch when the lost period cannot be dated. That is still a gap. When a
+  break is dated inside the span before it, `claimed_from` keeps that date and
+  the gap starts there.
   `record_source_coverage` takes the customer and source from the credential
   and never from the caller. It decides whether a fresh start is really a
   lost checkpoint. Only an active MySQL source can call it.
@@ -173,12 +175,18 @@ recorded, they are unverified.
   ends before the stored position, stop and reconcile. Only the owner can
   correct the position.
 - `processing_interruptions` and `retention_horizon` record accepted records
-  that expired unprocessed and how far retention has reached. They describe
-  the deployment and name no customer.
-- `set_aside_events` holds one receipt per record a consumer gave up on, with
-  no payload. A record that proves no customer has a null `customer_id`.
-  Only the owner can see it. Check for these after an incident:
+  that may be missing from storage and how far retention has reached. They
+  describe the deployment and name no customer. An interruption has an end and
+  no start. A late delivery can carry events of any age, so no period that
+  begins before the end is complete.
+- `set_aside_events` holds one receipt per record and consumer that gave up on
+  it, with no payload. A record that proves no customer has a null
+  `customer_id`. Only the owner can see it. Check for these after an incident:
   `SELECT count(*) FROM set_aside_events WHERE customer_id IS NULL`.
+  When enrichment sets one aside, the database also adds an
+  `UNATTRIBUTED_RECORD` interruption for that UTC day. Every customer sees it
+  alike, because the event could have been anybody's. It stays until the owner
+  has traced the records of that day and removes it under review.
 
 Row policies now apply to `ingestion_sources`, so that customers can read
 their own source IDs, kinds and enrollment dates. If the provisioning login

@@ -46,10 +46,11 @@ class TenantJdbcTest extends DatabaseTest {
             insert("ingestion_sources", "source_id", "shop-" + customer, "customer_id", customer, "kind", "api",
                     "approval_ref", "A");
             insert("source_coverage", "customer_id", customer, "source_id", "shop-" + customer, "span", 1,
-                    "covered_from", NOW, "covered_to", NOW, "opened_because", "FIRST_ENROLLMENT", "confirmed_at", NOW);
+                    "claimed_from", NOW, "covered_from", NOW, "covered_to", NOW,
+                    "opened_because", "FIRST_ENROLLMENT", "confirmed_at", NOW);
             insert("retired_events", "customer_id", customer, "event_id", "evt-0");
-            insert("set_aside_events", "topic", "audit-events", "partition", 0, "record_offset", customer.length(),
-                    "customer_id", customer, "broker_at", NOW);
+            insert("set_aside_events", "consumer", "enrichment", "topic", "audit-events", "partition", 0,
+                    "record_offset", customer.length(), "customer_id", customer, "broker_at", NOW);
         }
     }
 
@@ -88,7 +89,7 @@ class TenantJdbcTest extends DatabaseTest {
             "DELETE FROM source_coverage", "SELECT approval_ref FROM ingestion_sources",
             "SELECT mysql_instance FROM ingestion_sources", "UPDATE ingestion_sources SET retired_at = now()",
             "SELECT * FROM ingestion_credentials", "SELECT evidence_key FROM retired_events",
-            "SELECT record_offset FROM set_aside_events", "DELETE FROM set_aside_events",
+            "SELECT record_offset FROM set_aside_events", "SELECT consumer FROM set_aside_events", "DELETE FROM set_aside_events",
             "SELECT * FROM users", "SELECT * FROM flyway_schema_history"})
     void aCustomersScopeOnlyWritesWhereTheApiDoes(String sql) {
         assertThatThrownBy(() -> tenant.write("acme", scope -> {

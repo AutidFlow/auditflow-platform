@@ -1,10 +1,14 @@
--- What each database source has proven it delivered. A hole between two spans
--- is the gap, and the later span says why. Number spans per source. A shared
--- sequence would show one customer how often the others break.
+-- What each database source has proven it delivered. The gap before a span
+-- runs from the end of the previous one, or from claimed_from if that is
+-- earlier, to covered_from. The later span says why. Number spans per source.
+-- A shared sequence would show one customer how often the others break.
 CREATE TABLE ${flyway:defaultSchema}.source_coverage (
     customer_id varchar(64) NOT NULL,
     source_id varchar(64) NOT NULL REFERENCES ${flyway:defaultSchema}.ingestion_sources(source_id),
     span integer NOT NULL CHECK (span > 0),
+    -- Where the source said this span begins. Spans never overlap, so a break
+    -- dated inside the previous span shows only here.
+    claimed_from timestamptz NOT NULL,
     covered_from timestamptz NOT NULL,
     covered_to timestamptz NOT NULL,
     opened_because text NOT NULL CHECK (opened_because IN ('FIRST_ENROLLMENT', 'CHECKPOINT_LOST', 'LOG_REPLACED',
@@ -17,6 +21,8 @@ CREATE TABLE ${flyway:defaultSchema}.source_coverage (
     checking_to timestamptz,
     checking_at timestamptz,
     PRIMARY KEY (customer_id, source_id, span),
+    CHECK (span = 1 OR opened_because <> 'FIRST_ENROLLMENT'),
+    CHECK (claimed_from <= covered_from),
     CHECK (covered_to >= covered_from),
     CHECK ((checking_to IS NULL) = (checking_at IS NULL))
 );
@@ -46,8 +52,8 @@ DECLARE
     tenant text;
     source text;
     latest ${flyway:defaultSchema}.source_coverage%ROWTYPE;
-    earlier timestamptz;
     processed timestamptz;
+    confirmed timestamptz;
 BEGIN
     -- The source's clock may run a little ahead of ours
     IF proven_from IS NULL OR proven_to IS NULL OR NOT isfinite(proven_from) OR proven_to < proven_from
@@ -58,37 +64,37 @@ BEGIN
     END IF;
     SELECT r.customer_id, r.source_id INTO tenant, source
         FROM ${flyway:defaultSchema}.resolve_ingestion_source(presented) r WHERE r.mysql_instance IS NOT NULL;
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'source cannot confirm coverage' USING ERRCODE = '42501';
-    END IF;
-    -- One claim at a time per source. A retirement that got here first wins.
-    PERFORM FROM ${flyway:defaultSchema}.ingestion_sources s
-        WHERE s.source_id = source AND s.retired_at IS NULL FOR NO KEY UPDATE;
+    -- One claim at a time per source. Prove it again after the wait. A
+    -- retirement or rotation that got here first wins.
+    PERFORM FROM ${flyway:defaultSchema}.ingestion_sources s WHERE s.source_id = source FOR NO KEY UPDATE;
+    PERFORM FROM ${flyway:defaultSchema}.resolve_ingestion_source(presented) r WHERE r.source_id = source;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'source cannot confirm coverage' USING ERRCODE = '42501';
     END IF;
     SELECT * INTO latest FROM ${flyway:defaultSchema}.source_coverage c
         WHERE c.customer_id = tenant AND c.source_id = source ORDER BY c.span DESC LIMIT 1;
-    IF NOT FOUND THEN
+    -- Our clock can step back, after a failover for one. A new claim must still
+    -- come after everything already confirmed, or it would count as processed.
+    SELECT p.through INTO processed FROM ${flyway:defaultSchema}.processing_confirmed p;
+    confirmed := greatest(clock_timestamp(), latest.confirmed_at, processed + interval '1 microsecond');
+    IF latest.span IS NULL THEN
         INSERT INTO ${flyway:defaultSchema}.source_coverage
-            VALUES (tenant, source, 1, proven_from, proven_to, coalesce(reason, 'FIRST_ENROLLMENT'), clock_timestamp());
+            VALUES (tenant, source, 1, proven_from, proven_from, proven_to, coalesce(reason, 'FIRST_ENROLLMENT'), confirmed);
         RETURN proven_to;
     END IF;
 
     -- We decide whether this is a fresh start, whatever the collector believes
-    IF reason = 'FIRST_ENROLLMENT' AND (latest.span > 1 OR proven_from <> latest.covered_from) THEN
+    IF reason = 'FIRST_ENROLLMENT' AND (latest.opened_because <> reason OR proven_from <> latest.claimed_from) THEN
         reason := 'CHECKPOINT_LOST';
     ELSIF reason IS NULL AND proven_from > latest.covered_to THEN
         reason := 'LEDGER_BEHIND';
     END IF;
 
-    -- A claim repeated after a lost answer or an unsaved checkpoint has the
-    -- same reason and start. Spans never overlap, so compare where it began.
-    SELECT c.covered_to INTO earlier FROM ${flyway:defaultSchema}.source_coverage c
-        WHERE c.customer_id = tenant AND c.source_id = source AND c.span = latest.span - 1;
-    IF reason IS NULL OR (reason = latest.opened_because
-                          AND greatest(proven_from, earlier) = latest.covered_from) THEN
-        SELECT p.through INTO processed FROM ${flyway:defaultSchema}.processing_confirmed p;
+    -- A claim repeated after a lost answer or an unsaved checkpoint has the same
+    -- reason and start. A page can hold several breaks, so look at every span.
+    IF reason IS NULL OR EXISTS (SELECT FROM ${flyway:defaultSchema}.source_coverage c
+            WHERE c.customer_id = tenant AND c.source_id = source
+              AND c.opened_because = reason AND c.claimed_from = proven_from) THEN
         IF processed >= latest.confirmed_at THEN
             latest.processed_to := latest.covered_to;
             latest.checking_at := NULL;
@@ -101,13 +107,13 @@ BEGIN
             latest.checking_at := latest.confirmed_at;
         END IF;
         UPDATE ${flyway:defaultSchema}.source_coverage c
-           SET covered_to = greatest(c.covered_to, proven_to), confirmed_at = clock_timestamp(),
+           SET covered_to = greatest(c.covered_to, proven_to), confirmed_at = confirmed,
                processed_to = latest.processed_to, checking_to = latest.checking_to, checking_at = latest.checking_at
          WHERE c.customer_id = tenant AND c.source_id = source AND c.span = latest.span;
     ELSE
         INSERT INTO ${flyway:defaultSchema}.source_coverage
-            VALUES (tenant, source, latest.span + 1, greatest(proven_from, latest.covered_to),
-                    greatest(proven_to, latest.covered_to), reason, clock_timestamp());
+            VALUES (tenant, source, latest.span + 1, proven_from, greatest(proven_from, latest.covered_to),
+                    greatest(proven_to, latest.covered_to), reason, confirmed);
     END IF;
     RETURN greatest(latest.covered_to, proven_to);
 END $$;
@@ -119,7 +125,10 @@ GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.source_coverage_state(bytea),
 -- One receipt per record that a consumer gave up on, written before its offset
 -- passes. No payload and no error text. Leave the customer empty unless the
 -- record proves it. An empty string would match a session that has none.
+-- Each consumer has positions of its own. Otherwise one could occupy a position
+-- and the other's receipt would vanish as a repetition.
 CREATE TABLE ${flyway:defaultSchema}.set_aside_events (
+    consumer text NOT NULL CHECK (consumer IN ('enrichment', 'alerting')),
     topic varchar(249) NOT NULL,
     partition integer NOT NULL CHECK (partition >= 0),
     record_offset bigint NOT NULL CHECK (record_offset >= 0),
@@ -129,15 +138,17 @@ CREATE TABLE ${flyway:defaultSchema}.set_aside_events (
     occurred_at timestamptz,
     broker_at timestamptz NOT NULL,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (topic, partition, record_offset)
+    PRIMARY KEY (consumer, topic, partition, record_offset)
 );
 CREATE INDEX set_aside_events_customer ON ${flyway:defaultSchema}.set_aside_events (customer_id)
     WHERE customer_id IS NOT NULL;
 REVOKE ALL ON ${flyway:defaultSchema}.set_aside_events FROM PUBLIC;
-GRANT INSERT (topic, partition, record_offset, customer_id, event_id, source_id, occurred_at, broker_at)
+GRANT INSERT (consumer, topic, partition, record_offset, customer_id, event_id, source_id, occurred_at, broker_at)
     ON ${flyway:defaultSchema}.set_aside_events TO auditflow_enrichment, auditflow_alerting;
-CREATE POLICY capture ON ${flyway:defaultSchema}.set_aside_events FOR INSERT
-    TO auditflow_enrichment, auditflow_alerting WITH CHECK (true);
+CREATE POLICY enrichment_capture ON ${flyway:defaultSchema}.set_aside_events FOR INSERT
+    TO auditflow_enrichment WITH CHECK (consumer = 'enrichment');
+CREATE POLICY alerting_capture ON ${flyway:defaultSchema}.set_aside_events FOR INSERT
+    TO auditflow_alerting WITH CHECK (consumer = 'alerting');
 
 -- How far this database holds the raw topic. After a restore it is behind the
 -- broker's committed position, and the worker goes back to it.
@@ -155,14 +166,13 @@ CREATE TABLE ${flyway:defaultSchema}.processing_confirmed (
     through timestamptz NOT NULL
 );
 
--- When accepted records were lost, for the whole deployment. No start means
--- that nobody knows how far back the loss reaches.
+-- Accepted events that may be missing from storage, for the whole deployment.
+-- They can be dated any time up to to_at. There is no start, because a source
+-- that was offline delivers old events and the broker's times cannot date them.
 CREATE TABLE ${flyway:defaultSchema}.processing_interruptions (
-    from_at timestamptz,
     to_at timestamptz NOT NULL,
-    reason text NOT NULL CHECK (reason IN ('RECORDS_EXPIRED')),
-    UNIQUE NULLS NOT DISTINCT (from_at, to_at, reason),
-    CHECK (to_at >= from_at)
+    reason text NOT NULL CHECK (reason IN ('RECORDS_EXPIRED', 'UNATTRIBUTED_RECORD')),
+    PRIMARY KEY (to_at, reason)
 );
 REVOKE ALL ON ${flyway:defaultSchema}.processing_progress, ${flyway:defaultSchema}.processing_confirmed,
     ${flyway:defaultSchema}.processing_interruptions FROM PUBLIC;
@@ -191,24 +201,40 @@ BEGIN
     RETURN latest;
 END $$;
 
--- The end can come from the broker's clock, which may run a little ahead
-CREATE FUNCTION ${flyway:defaultSchema}.record_processing_interruption(
-    lost_from timestamptz, lost_to timestamptz, lost_because text
-) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+-- The end can come from the broker's clock, which may run a little ahead. Intake
+-- lets a source date an event up to five minutes ahead of its arrival.
+CREATE FUNCTION ${flyway:defaultSchema}.record_processing_interruption(lost_to timestamptz, lost_because text)
+RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    IF lost_to IS NULL OR NOT isfinite(lost_to) OR NOT isfinite(coalesce(lost_from, lost_to))
-       OR lost_to > clock_timestamp() + interval '5 minutes' THEN
+    IF lost_to IS NULL OR NOT isfinite(lost_to) OR lost_to > clock_timestamp() + interval '5 minutes'
+       OR lost_because IS DISTINCT FROM 'RECORDS_EXPIRED' THEN
         RAISE EXCEPTION 'invalid interruption' USING ERRCODE = '22023';
     END IF;
     INSERT INTO ${flyway:defaultSchema}.processing_interruptions
-        VALUES (lost_from, lost_to, lost_because) ON CONFLICT DO NOTHING;
+        VALUES (lost_to + interval '5 minutes', lost_because) ON CONFLICT DO NOTHING;
 END $$;
+
+-- An unattributable record may be anybody's event, so no customer's earlier
+-- period is proven. Say so to all of them alike. One entry per UTC day keeps
+-- the number of records and their times private. What alerting sets aside is
+-- stored already.
+CREATE FUNCTION ${flyway:defaultSchema}.note_unattributed_record()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    INSERT INTO ${flyway:defaultSchema}.processing_interruptions
+        VALUES (date_trunc('day', clock_timestamp() + interval '5 minutes', 'UTC') + interval '24 hours',
+                'UNATTRIBUTED_RECORD') ON CONFLICT DO NOTHING;
+    RETURN NULL;
+END $$;
+CREATE TRIGGER unattributed AFTER INSERT ON ${flyway:defaultSchema}.set_aside_events
+    FOR EACH ROW WHEN (NEW.customer_id IS NULL AND NEW.consumer = 'enrichment')
+    EXECUTE FUNCTION ${flyway:defaultSchema}.note_unattributed_record();
 REVOKE ALL ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, integer, bigint),
     ${flyway:defaultSchema}.confirm_processing(timestamptz),
-    ${flyway:defaultSchema}.record_processing_interruption(timestamptz, timestamptz, text) FROM PUBLIC;
+    ${flyway:defaultSchema}.record_processing_interruption(timestamptz, text), ${flyway:defaultSchema}.note_unattributed_record() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, integer, bigint),
     ${flyway:defaultSchema}.confirm_processing(timestamptz),
-    ${flyway:defaultSchema}.record_processing_interruption(timestamptz, timestamptz, text) TO auditflow_enrichment;
+    ${flyway:defaultSchema}.record_processing_interruption(timestamptz, text) TO auditflow_enrichment;
 GRANT SELECT ON ${flyway:defaultSchema}.processing_progress TO auditflow_enrichment;
 
 -- Events before this time may be gone. The purge writes it even when it finds

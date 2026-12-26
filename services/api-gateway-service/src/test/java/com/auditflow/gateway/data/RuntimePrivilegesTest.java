@@ -153,8 +153,8 @@ class RuntimePrivilegesTest extends DatabaseTest {
             insert("ingestion_sources", "source_id", "shop-" + customer, "customer_id", customer, "kind", "api",
                     "approval_ref", "A");
             insert("source_coverage", "customer_id", customer, "source_id", "shop-" + customer, "span", 1,
-                    "covered_from", Instant.now(), "covered_to", Instant.now(), "opened_because", "FIRST_ENROLLMENT",
-                    "confirmed_at", Instant.now());
+                    "claimed_from", Instant.now().minusSeconds(60), "covered_from", Instant.now(), "covered_to", Instant.now(),
+                    "opened_because", "FIRST_ENROLLMENT", "confirmed_at", Instant.now());
             insert("retired_events", "customer_id", customer, "event_id", "same");
         }
         String[] reads = {"SELECT customer_id FROM (SELECT source_id, customer_id, kind, enrolled_at, retired_at"
@@ -177,18 +177,18 @@ class RuntimePrivilegesTest extends DatabaseTest {
     }
 
     private static final String SET_ASIDE = """
-            INSERT INTO set_aside_events (topic, partition, record_offset, customer_id, event_id, source_id, occurred_at, broker_at)
-            VALUES (?, 0, ?, ?, ?, NULL, NULL, now()) ON CONFLICT DO NOTHING""";
+            INSERT INTO set_aside_events (consumer, topic, partition, record_offset, customer_id, event_id, source_id, occurred_at, broker_at)
+            VALUES (?, ?, 0, ?, ?, ?, NULL, NULL, now()) ON CONFLICT DO NOTHING""";
 
     @ParameterizedTest
     @ValueSource(strings = {"enrichment", "alerting"})
     void aConsumerRecordsWhatItSetsAsideOnceAndCannotTakeItBack(String workload) {
         var db = login(workload);
-        assertThat(db.update(SET_ASIDE, "audit-events", 7, "first", "same")).isOne();
-        assertThat(db.update(SET_ASIDE, "audit-events", 7, "second", "same")).as("the same record again").isZero();
-        assertThat(db.update(SET_ASIDE, "audit-events", 8, null, null)).as("nobody can be named").isOne();
+        assertThat(db.update(SET_ASIDE, workload, "audit-events", 7, "first", "same")).isOne();
+        assertThat(db.update(SET_ASIDE, workload, "audit-events", 7, "second", "same")).as("the same record again").isZero();
+        assertThat(db.update(SET_ASIDE, workload, "audit-events", 8, null, null)).as("nobody can be named").isOne();
         // A finished transaction leaves '' as the customer. It must never match a row.
-        assertThatThrownBy(() -> db.update(SET_ASIDE, "audit-events", 9, "", "same"))
+        assertThatThrownBy(() -> db.update(SET_ASIDE, workload, "audit-events", 9, "", "same"))
                 .isInstanceOf(DataIntegrityViolationException.class);
 
         assertThat(jdbc.queryForList("SELECT customer_id FROM set_aside_events ORDER BY record_offset", String.class))
@@ -199,12 +199,53 @@ class RuntimePrivilegesTest extends DatabaseTest {
         }
     }
 
+    /** The other consumer's receipt at the same position would otherwise pass for this one's. */
+    @Test
+    void neitherConsumerCanOccupyTheOthersPositions() {
+        for (String workload : new String[]{"enrichment", "alerting"}) {
+            String other = workload.equals("enrichment") ? "alerting" : "enrichment";
+            var db = login(workload);
+            assertThatThrownBy(() -> db.update(SET_ASIDE, other, "audit-events", 105, null, null))
+                    .rootCause().hasMessageContaining("row-level security");
+            assertThat(db.update(SET_ASIDE, workload, "audit-events", 105, null, null)).isOne();
+        }
+        jdbc.execute("TRUNCATE set_aside_events");
+        login("alerting").update(SET_ASIDE, "alerting", "audit-events", 105, null, null);
+        assertThat(login("enrichment").update(SET_ASIDE, "enrichment", "audit-events", 105, "helios-payments", "lost")).isOne();
+        var customer = login("guest");
+        scoped(customer, "helios-payments", () -> assertThat(customer.queryForList(
+                "SELECT event_id FROM set_aside_events", String.class)).containsExactly("lost"));
+    }
+
+    /**
+     * It may be anybody's event, so nobody's period is proven. Every customer
+     * reads the same coarse time, without a count or a position.
+     */
+    @Test
+    void anUnattributableEventLeavesNoPeriodProven() {
+        String sql = "SELECT count(*) FROM processing_interruptions WHERE reason = 'UNATTRIBUTED_RECORD'"
+                + " AND to_at > now() AND to_at = date_trunc('day', to_at, 'UTC')";
+        login("enrichment").update(SET_ASIDE, "enrichment", "audit-events", 1, "helios-payments", "same");
+        login("alerting").update(SET_ASIDE, "alerting", "audit-events-enriched", 2, null, null);
+        assertThat(jdbc.queryForList("SELECT * FROM processing_interruptions"))
+                .as("what alerting reads is stored already").isEmpty();
+
+        for (int offset = 3; offset < 6; offset++) {
+            login("enrichment").update(SET_ASIDE, "enrichment", "audit-events", offset, null, "same");
+        }
+        for (String workload : new String[]{"guest", "reconciliation"}) {
+            var db = login(workload);
+            scoped(db, "helios-payments", () -> assertThat(db.queryForObject(sql, Long.class)).isOne());
+        }
+        denied(login("enrichment"), "SELECT note_unattributed_record()");
+    }
+
     @Test
     void anUnattributableRecordIsInvisibleToEveryCustomer() {
         var writer = login("enrichment");
-        writer.update(SET_ASIDE, "audit-events", 1, "helios-payments", "same");
-        writer.update(SET_ASIDE, "audit-events", 2, "foreign", "same");
-        writer.update(SET_ASIDE, "audit-events", 3, null, "same");
+        writer.update(SET_ASIDE, "enrichment", "audit-events", 1, "helios-payments", "same");
+        writer.update(SET_ASIDE, "enrichment", "audit-events", 2, "foreign", "same");
+        writer.update(SET_ASIDE, "enrichment", "audit-events", 3, null, "same");
         String sql = "SELECT customer_id FROM (SELECT customer_id, event_id, source_id, occurred_at, broker_at, recorded_at"
                 + " FROM set_aside_events) s";
         for (String workload : new String[]{"guest", "reconciliation"}) {
@@ -216,12 +257,14 @@ class RuntimePrivilegesTest extends DatabaseTest {
             assertThat(db.queryForList(sql, String.class)).isEmpty();
         }
         denied(login("guest"), "SELECT record_offset FROM set_aside_events");
+        denied(login("guest"), "SELECT consumer FROM set_aside_events");
         var verifier = login("reconciliation");
         scoped(verifier, "foreign", () -> assertThat(verifier.queryForObject(
                 "SELECT topic || '/' || partition || '/' || record_offset FROM set_aside_events", String.class))
                 .as("replay needs to find it").isEqualTo("audit-events/0/2"));
         for (String workload : new String[]{"gateway", "guest", "ingestion", "reconciliation"}) {
-            denied(login(workload), "INSERT INTO set_aside_events (topic, partition, record_offset) VALUES ('t', 0, 0)");
+            denied(login(workload), "INSERT INTO set_aside_events (consumer, topic, partition, record_offset)"
+                    + " VALUES ('enrichment', 't', 0, 0)");
         }
     }
 
@@ -242,10 +285,11 @@ class RuntimePrivilegesTest extends DatabaseTest {
 
         for (String sql : new String[]{"SELECT confirm_processing(now() + interval '1 minute')", "SELECT confirm_processing(NULL)",
                 "SELECT confirm_processing('-infinity')", "SELECT record_processing_progress('audit-events', 3, -1)",
-                "SELECT record_processing_interruption(now(), now() - interval '1 minute', 'RECORDS_EXPIRED')",
-                "SELECT record_processing_interruption(now(), NULL, 'RECORDS_EXPIRED')",
-                "SELECT record_processing_interruption(now(), now() + interval '1 hour', 'RECORDS_EXPIRED')",
-                "SELECT record_processing_interruption(now(), now(), 'BORED')"}) {
+                "SELECT record_processing_interruption(NULL, 'RECORDS_EXPIRED')",
+                "SELECT record_processing_interruption('-infinity', 'RECORDS_EXPIRED')",
+                "SELECT record_processing_interruption(now() + interval '1 hour', 'RECORDS_EXPIRED')",
+                "SELECT record_processing_interruption(now(), 'UNATTRIBUTED_RECORD')",
+                "SELECT record_processing_interruption(now(), 'BORED')", "SELECT record_processing_interruption(now(), NULL)"}) {
             assertThatThrownBy(() -> writer.execute(sql)).as(sql).isInstanceOf(DataAccessException.class);
         }
         for (String sql : new String[]{"UPDATE processing_progress SET next_offset = 0", "DELETE FROM processing_progress",
@@ -262,9 +306,10 @@ class RuntimePrivilegesTest extends DatabaseTest {
         writer.execute("SELECT confirm_processing(now())");
         writer.execute("SELECT purge_expired_events(now() - interval '2 days', 10)");
         for (int attempt = 0; attempt < 2; attempt++) {
-            writer.execute("SELECT record_processing_interruption('2026-09-01T00:00:00Z', '2026-09-02T00:00:00Z', 'RECORDS_EXPIRED')");
-            writer.execute("SELECT record_processing_interruption(NULL, '2026-09-01T00:00:00Z', 'RECORDS_EXPIRED')");
+            writer.execute("SELECT record_processing_interruption('2026-09-01T00:00:00Z', 'RECORDS_EXPIRED')");
         }
+        assertThat(jdbc.queryForObject("SELECT to_at = '2026-09-01T00:05:00Z' FROM processing_interruptions", Boolean.class))
+                .as("a source clock may run five minutes ahead of the broker").isTrue();
         for (String workload : new String[]{"guest", "reconciliation"}) {
             var db = onOneConnection(login(workload));
             String confirmed = "SELECT count(through) FROM processing_confirmed";
@@ -275,7 +320,7 @@ class RuntimePrivilegesTest extends DatabaseTest {
             scoped(db, "helios-payments", () -> {
                 assertThat(db.queryForObject(purged, Long.class)).isOne();
                 assertThat(db.queryForObject(confirmed, Long.class)).isOne();
-                assertThat(db.queryForObject(interrupted, Long.class)).as("repeating one adds nothing").isEqualTo(2);
+                assertThat(db.queryForObject(interrupted, Long.class)).as("repeating one adds nothing").isOne();
             });
             assertThat(db.queryForObject(confirmed, Long.class)).isZero();
             assertThat(db.queryForObject(interrupted, Long.class)).isZero();
@@ -285,7 +330,7 @@ class RuntimePrivilegesTest extends DatabaseTest {
             denied(db, "SELECT * FROM processing_progress");
             denied(db, "SELECT record_processing_progress('t', 0, 1)");
             denied(db, "SELECT confirm_processing(now())");
-            denied(db, "SELECT record_processing_interruption(now(), now(), 'RECORDS_EXPIRED')");
+            denied(db, "SELECT record_processing_interruption(now(), 'RECORDS_EXPIRED')");
         }
     }
 

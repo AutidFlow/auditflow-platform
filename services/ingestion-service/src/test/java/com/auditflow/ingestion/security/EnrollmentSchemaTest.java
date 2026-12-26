@@ -103,6 +103,41 @@ class EnrollmentSchemaTest {
                 "acme 20-30 CHECKPOINT_LOST", "acme 30-40 RECORDING_OFF");
     }
 
+    /** A refused event can be dated long before the last claim. The period it belongs to must not look whole. */
+    @Test
+    void aBreakInsideAnEarlierSpanKeepsItsOwnDate() throws SQLException {
+        byte[] credential = mysqlSource("backdated", "acme");
+        record(credential, T, T.plusSeconds(60), "FIRST_ENROLLMENT");
+        record(credential, T.plusSeconds(20), T.plusSeconds(70), "EVENTS_REFUSED");
+        record(credential, T.plusSeconds(80), T.plusSeconds(90), null);
+
+        assertThat(spans("backdated")).as("spans still never overlap").containsExactly("acme 0-60 FIRST_ENROLLMENT",
+                "acme 60-70 EVENTS_REFUSED", "acme 80-90 LEDGER_BEHIND");
+        assertThat(gaps("backdated")).containsExactly("20-60 EVENTS_REFUSED", "70-80 LEDGER_BEHIND");
+    }
+
+    /** Several refusals can share a page, and a page can be repeated. Each loss counts once. */
+    @Test
+    void breaksWithOneReasonAreToldApartByWhereTheyStart() throws SQLException {
+        byte[] credential = mysqlSource("refuses-often", "acme");
+        record(credential, T, T.plusSeconds(60), "FIRST_ENROLLMENT");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            record(credential, T.plusSeconds(20), T.plusSeconds(20), "EVENTS_REFUSED");
+            record(credential, T.plusSeconds(40), T.plusSeconds(75), "EVENTS_REFUSED");
+        }
+        assertThat(spans("refuses-often")).containsExactly("acme 0-60 FIRST_ENROLLMENT",
+                "acme 60-60 EVENTS_REFUSED", "acme 60-75 EVENTS_REFUSED");
+        assertThat(gaps("refuses-often")).containsExactly("20-60 EVENTS_REFUSED", "40-60 EVENTS_REFUSED");
+    }
+
+    @Test
+    void onlyTheFirstSpanCanBeAFirstEnrollment() throws SQLException {
+        byte[] credential = mysqlSource("mislabelled", "acme");
+        record(credential, T, T.plusSeconds(10), "EVENTS_REFUSED");
+        record(credential, T, T.plusSeconds(20), "FIRST_ENROLLMENT");
+        assertThat(spans("mislabelled")).containsExactly("acme 0-10 EVENTS_REFUSED", "acme 10-20 CHECKPOINT_LOST");
+    }
+
     @Test
     void aBreakOnTheFirstClaimKeepsItsReason() throws SQLException {
         byte[] credential = mysqlSource("refused-first", "acme");
@@ -183,6 +218,18 @@ class EnrollmentSchemaTest {
         assertThat(spans("retiring")).isEmpty();
     }
 
+    @Test
+    void aCredentialWithdrawnWhileItsClaimWaitsRecordsNothing() throws Exception {
+        byte[] credential = mysqlSource("rotating", "acme");
+        assertThat(afterWaitingFor(owner -> {
+            try (var statement = owner.createStatement()) {
+                statement.execute("SELECT issue_ingestion_credential('rotating', 0)");
+            }
+        }, () -> record(credential, T, T.plusSeconds(10), null)))
+                .failsWithin(Duration.ofSeconds(10)).withThrowableThat().withMessageContaining("source cannot confirm coverage");
+        assertThat(spans("rotating")).isEmpty();
+    }
+
     /** Start the second while the first is uncommitted and blocks it, then commit the first. */
     private static CompletableFuture<Instant> afterWaitingFor(Change first, Callable<Instant> second) throws Exception {
         try (var holder = owner(); var watcher = owner(); var locks = watcher.createStatement()) {
@@ -234,6 +281,34 @@ class EnrollmentSchemaTest {
         assertThat(ask(processed)).as("it moved, but never catches the newest claim").isEqualTo(T.plusSeconds(20));
     }
 
+    /** After a failover our clock can be behind the time already confirmed. */
+    @Test
+    void aClockThatStepsBackMarksNothingAsProcessed() throws SQLException {
+        byte[] credential = mysqlSource("stepped", "acme");
+        String processed = "SELECT processed_to FROM source_coverage WHERE source_id = 'stepped' ORDER BY span DESC LIMIT 1";
+        String confirmedAt = "SELECT min(confirmed_at) FROM source_coverage WHERE source_id = 'stepped'";
+        owner("DELETE FROM processing_confirmed");
+        owner("INSERT INTO processing_confirmed (through) VALUES (now() + interval '1 hour')");
+        try {
+            Instant through = ask("SELECT through FROM processing_confirmed");
+            record(credential, T, T.plusSeconds(10), "FIRST_ENROLLMENT");
+            assertThat(ask(confirmedAt)).isAfter(through);
+            record(credential, T, T.plusSeconds(20), null);
+            record(credential, T, T.plusSeconds(30), null);
+            assertThat(ask(processed)).isNull();
+            record(credential, T.plusSeconds(40), T.plusSeconds(50), "LOG_REPLACED");
+            assertThat(ask(confirmedAt)).isAfter(through);
+            record(credential, T.plusSeconds(40), T.plusSeconds(60), "LOG_REPLACED");
+            assertThat(ask(processed)).isNull();
+
+            owner("UPDATE processing_confirmed SET through = now() + interval '2 hours'");
+            record(credential, T.plusSeconds(60), T.plusSeconds(70), null);
+            assertThat(ask(processed)).as("processing did catch up").isEqualTo(T.plusSeconds(60));
+        } finally {
+            owner("DELETE FROM processing_confirmed");
+        }
+    }
+
     private static @Nullable Instant ask(String sql) throws SQLException {
         try (var owner = owner(); var query = owner.prepareStatement(sql)) {
             return only(query);
@@ -251,6 +326,23 @@ class EnrollmentSchemaTest {
                 while (rows.next()) {
                     found.add(rows.getString(1) + " " + seconds(rows.getObject(2, OffsetDateTime.class)) + "-"
                             + seconds(rows.getObject(3, OffsetDateTime.class)) + " " + rows.getString(4));
+                }
+            }
+        }
+        return found;
+    }
+
+    /** What a report discloses between spans, worked out as the contract tells it to. */
+    private static List<String> gaps(String source) throws SQLException {
+        List<String> found = new ArrayList<>();
+        try (var owner = owner(); var query = owner.prepareStatement("""
+                SELECT * FROM (SELECT least(claimed_from, lag(covered_to) OVER (ORDER BY span)), covered_from, opened_because, span
+                               FROM source_coverage WHERE source_id = ?) s WHERE span > 1 ORDER BY span""")) {
+            query.setString(1, source);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    found.add(seconds(rows.getObject(1, OffsetDateTime.class)) + "-"
+                            + seconds(rows.getObject(2, OffsetDateTime.class)) + " " + rows.getString(3));
                 }
             }
         }
