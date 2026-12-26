@@ -5,6 +5,7 @@ import com.auditflow.common.interfaces.DataSink;
 import com.auditflow.common.interfaces.EventProcessor;
 import com.auditflow.common.model.AuditEvent;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.junit.jupiter.api.Test;
 import org.springframework.core.Ordered;
@@ -16,6 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.UnaryOperator;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
@@ -25,7 +27,8 @@ class KafkaConsumerAdapterTest {
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
     private final List<String> writes = new ArrayList<>();
     private final Sink first = new Sink("first", 10);
-    private final Sink second = new Sink("second", 20);
+    private final Storage second = new Storage("second", 20);
+    private final Progress progress = new Progress();
 
     @Test
     void everySinkGetsTheWholeBatchAtOnceAndInItsDeclaredOrder() {
@@ -40,7 +43,7 @@ class KafkaConsumerAdapterTest {
         List<EvidenceBatch> rows = new ArrayList<>();
         second.failures = 1;
         KafkaConsumerAdapter consumer = new KafkaConsumerAdapter(List.of(), List.of(
-                second, new Recorder("objects", objects), new Recorder("rows", rows)), registry);
+                second, new Recorder("objects", objects), new Recorder("rows", rows)), progress, registry);
 
         consumer.onBatch(records(3));
 
@@ -71,7 +74,7 @@ class KafkaConsumerAdapterTest {
     void processorsRunInTheirDeclaredOrderBeforeAnySink() {
         KafkaConsumerAdapter consumer = new KafkaConsumerAdapter(
                 List.of(processor(20, action -> action + "-late"), processor(10, action -> action + "-early")),
-                List.of(first), registry);
+                List.of(first), progress, registry);
 
         consumer.onBatch(records(1));
 
@@ -86,6 +89,7 @@ class KafkaConsumerAdapterTest {
 
         assertThat(failure.getIndex()).isEqualTo(37);
         assertThat(second.stored).extracting(AuditEvent::getEventId).containsExactlyElementsOf(ids(37));
+        assertThat(progress.offsets).containsExactlyElementsOf(LongStream.range(0, 37).boxed().toList());
     }
 
     @Test
@@ -127,6 +131,7 @@ class KafkaConsumerAdapterTest {
         assertThat(failure.getIndex()).isEqualTo(2);
         assertThat(failure).hasCauseInstanceOf(DeserializationException.class);
         assertThat(second.stored).extracting(AuditEvent::getEventId).containsExactly("0", "1");
+        assertThat(progress.offsets).containsExactly(0L, 1L);
     }
 
     @Test
@@ -159,7 +164,7 @@ class KafkaConsumerAdapterTest {
 
     /** Hands the sinks over in the wrong order: sorting them is the consumer's job. */
     private KafkaConsumerAdapter consumer() {
-        return new KafkaConsumerAdapter(List.of(), List.of(second, first), registry);
+        return new KafkaConsumerAdapter(List.of(), List.of(second, first), progress, registry);
     }
 
     private BatchListenerFailedException failureOf(List<ConsumerRecord<String, AuditEvent>> records) {
@@ -190,6 +195,25 @@ class KafkaConsumerAdapterTest {
         };
     }
 
+    /** Fails the test when a record passes that storage does not have. */
+    private final class Progress implements KafkaConsumerAdapter.Progress {
+
+        private final List<Long> offsets = new ArrayList<>();
+
+        @Override
+        public boolean continues(List<? extends ConsumerRecord<?, ?>> records, Consumer<?, ?> consumer) {
+            return true;
+        }
+
+        @Override
+        public void passed(List<? extends ConsumerRecord<?, ?>> records) {
+            records.forEach(record -> {
+                assertThat(second.stored).contains((AuditEvent) record.value());
+                offsets.add(record.offset());
+            });
+        }
+    }
+
     private record Recorder(String sinkName, List<EvidenceBatch> batches) implements EvidenceSink, Ordered {
         @Override
         public void writeEvidence(EvidenceBatch evidence) {
@@ -203,13 +227,13 @@ class KafkaConsumerAdapterTest {
     }
 
     /** Takes a batch or refuses all of it, like a statement or a transaction does. */
-    private final class Sink implements DataSink, Ordered {
+    private class Sink implements DataSink, Ordered {
 
         private final String name;
         private final int order;
-        private final List<AuditEvent> stored = new ArrayList<>();
-        private String refused;
-        private int failures;
+        final List<AuditEvent> stored = new ArrayList<>();
+        String refused;
+        int failures;
 
         private Sink(String name, int order) {
             this.name = name;
@@ -233,6 +257,20 @@ class KafkaConsumerAdapterTest {
         @Override
         public int getOrder() {
             return order;
+        }
+    }
+
+    /** The rows and the position, both or neither. */
+    private final class Storage extends Sink implements StorageSink {
+
+        private Storage(String name, int order) {
+            super(name, order);
+        }
+
+        @Override
+        public void writeEvidence(EvidenceBatch evidence, Runnable position) {
+            write(evidence.lines().stream().map(EvidenceBatch.Line::event).toList());
+            position.run();
         }
     }
 }

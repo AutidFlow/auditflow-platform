@@ -14,6 +14,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -21,6 +22,7 @@ import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -40,7 +42,9 @@ import java.util.Map;
  * restart or a short outage while staying well inside the five-minute
  * {@code max.poll.interval.ms} that would otherwise trigger a rebalance.
  * Then publish whatever still cannot be handled to a dead-letter topic,
- * where it can be inspected and replayed. Nothing is silently discarded.
+ * where it can be inspected and replayed, with a receipt in the database.
+ * Nothing is silently discarded. When the database is what failed, no
+ * record is given up on: the offset stays until there is one again.
  *
  * <p>All of that is about one event. {@link KafkaConsumerAdapter} says
  * which one of the batch it was.
@@ -51,6 +55,7 @@ public class KafkaConsumerConfig {
     private static final Logger log = LoggerFactory.getLogger(KafkaConsumerConfig.class);
 
     private static final int FETCH_AT_LEAST_BYTES = 64 * 1024;
+    private static final Duration IDLE_CHECK = Duration.ofSeconds(5);
 
     @Bean
     public ConsumerFactory<String, AuditEvent> auditEventConsumerFactory(
@@ -95,6 +100,7 @@ public class KafkaConsumerConfig {
     @Bean
     public DefaultErrorHandler auditEventErrorHandler(
             KafkaTemplate<Object, Object> deadLetterKafkaTemplate,
+            JdbcTemplate jdbc, ProcessingProgress progress,
             MeterRegistry meterRegistry,
             @Value("${audit.enrichment.dead-letter-topic:audit-events.DLT}") String deadLetterTopic,
             @Value("${audit.enrichment.delivery-timeout:10s}") Duration deliveryTimeout,
@@ -105,7 +111,8 @@ public class KafkaConsumerConfig {
 
         // Same partition on the DLT as on the source topic, so per-key
         // ordering survives the trip and an operator can find the record.
-        AuditDeadLetters publisher = new AuditDeadLetters(deadLetterKafkaTemplate, deadLetterTopic, deliveryTimeout);
+        AuditDeadLetters deadLetters = new AuditDeadLetters(deadLetterKafkaTemplate, deadLetterTopic, deliveryTimeout,
+                jdbc, "enrichment", record -> progress.passed(List.of(record)));
 
         // The data-loss alarm in the infra repo reads this counter: any
         // non-zero minute means an event the pipeline could not store is
@@ -122,7 +129,7 @@ public class KafkaConsumerConfig {
                     // the record, before the recoverer publishes it.
                     log.error("Dead-lettering {}-{}@{} to {}: {}",
                             record.topic(), record.partition(), record.offset(), deadLetterTopic, KafkaRetries.cause(exception));
-                    publisher.publish(record);
+                    deadLetters.setAside(record);
                     deadLettered.increment();
                 });
         // A value Postgres has no room for, or a customer id that cannot be a
@@ -145,6 +152,9 @@ public class KafkaConsumerConfig {
         // A customer's events share a partition and a partition has one
         // consumer, so they stay in order whatever this is.
         factory.setConcurrency(concurrency);
+        // Without traffic nothing else compares the position with storage
+        factory.getContainerProperties().setIdleEventInterval(IDLE_CHECK.toMillis());
+        factory.getContainerProperties().setIdleBeforeDataMultiplier(1);
         return factory;
     }
 }

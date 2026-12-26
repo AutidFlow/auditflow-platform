@@ -83,7 +83,7 @@ public final class TestDatabase {
     }
 
     public static void empty() {
-        JDBC.execute("TRUNCATE alert_history, alert_rules, audit_events, retired_events, alert_destination_approvals");
+        JDBC.execute("TRUNCATE alert_history, alert_rules, audit_events, retired_events, alert_destination_approvals, set_aside_events");
     }
 
     /** A rule that every event of its customer trips. */
