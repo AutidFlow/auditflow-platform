@@ -87,6 +87,9 @@ audit:
       multiplier: 2.0
       max-interval: 8s
       max-retries: 8
+    # How often to publish the time through which everything accepted is
+    # stored or set aside. Reports call nothing after it covered.
+    confirm-interval: 5s
   storage:
     s3:
       bucket: ${AUDIT_S3_BUCKET:auditflow-events}

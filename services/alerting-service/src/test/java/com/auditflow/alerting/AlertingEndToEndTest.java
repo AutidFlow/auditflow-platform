@@ -70,7 +70,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
         // two seconds of patience with the database, instead of forty
         "audit.alerting.retry.initial-interval=200ms",
         "audit.alerting.retry.max-interval=200ms",
-        "audit.alerting.retry.max-retries=10"
+        "audit.alerting.retry.max-retries=10",
+        "spring.datasource.hikari.connection-timeout=1000"
 })
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
@@ -306,6 +307,34 @@ class AlertingEndToEndTest {
         assertThat(alertsFor("second")).hasSize(1);
         assertThat(events("dropped")).isEqualTo(droppedBefore + 4);
         assertThat(deadLetters("acme", 4)).hasSize(4).containsOnly("{\"replayable\":false}");
+        // Only the event with the long ID proves whose it is. No receipt names the other tenant.
+        assertThat(jdbc().queryForList("""
+                SELECT concat_ws('/', consumer, topic, coalesce(customer_id, '-'), coalesce(event_id, '-'))
+                FROM set_aside_events ORDER BY record_offset
+                """, String.class)).containsExactly("alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/acme/-",
+                "alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/-/-");
+    }
+
+    @Test
+    void anUnavailableDatabaseHoldsTheOffsetHoweverLongItTakes() throws Exception {
+        save(rule("everything", "globex", "slack"));
+        awaitRule("globex", "everything");
+        double droppedBefore = events("dropped");
+        AuditEvent event = savedEvent("held", "globex");
+
+        jdbc().execute("ALTER ROLE sender NOLOGIN");
+        try {
+            jdbc().queryForList("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'sender'");
+            publish(event);
+            // Several times all the retries of an event
+            Thread.sleep(40_000);
+        } finally {
+            jdbc().execute("ALTER ROLE sender LOGIN");
+        }
+
+        await().atMost(Duration.ofSeconds(20)).until(() -> alertsFor("held").size() == 1);
+        assertThat(events("dropped")).isEqualTo(droppedBefore);
+        assertThat(jdbc().queryForObject("SELECT count(*) FROM set_aside_events", Integer.class)).isZero();
     }
 
     @Test

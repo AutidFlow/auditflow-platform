@@ -83,7 +83,14 @@ hour before expanding dimensions. User and resource counts remain daily.
 A failed batch can be retried in smaller groups to isolate one bad event.
 A partial success can leave the same event in two evidence objects. The
 database row points to one. After retries, the listener's error handler
-routes failed records to `audit-events.DLT`. Monitor that topic separately.
+sets a failed record aside: a dead letter on `audit-events.DLT` and a receipt
+in `set_aside_events`. During a database outage it holds the offset instead.
+`Replay` puts one customer's dead letters back.
+
+`ProcessingProgress` stores how far each raw partition is complete and
+resumes from there. `ProcessingConfirmer` publishes the time through which
+everything accepted is accounted for. See [resuming from storage](PUBLICATION.md#resuming-from-storage)
+and `ProcessingRecoveryIntegrationTest`.
 
 Read `RiskTableTest`, `ControlCatalogueTest`, `EvidenceBatchTest`,
 `AuroraWriterAdapterIntegrationTest` and `EnrichmentPipelineIntegrationTest`.
