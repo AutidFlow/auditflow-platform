@@ -1,7 +1,7 @@
 import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import { OPERATOR, STATS, jsonResponse, renderApp } from './helpers';
+import { ANALYST, OPERATOR, RESISTANCE, STATS, jsonResponse, renderApp } from './helpers';
 
 describe('settings and shortcuts', () => {
   it('shows who you are, the sign-in mode and the rate budget from the last response', async () => {
@@ -15,10 +15,25 @@ describe('settings and shortcuts', () => {
 
     expect(await screen.findByRole('heading', { name: 'Settings' })).toBeInTheDocument();
     expect(screen.getByText('AuditFlow', { selector: 'dd' })).toBeInTheDocument();
-    expect(screen.getByText('User, Operator')).toBeInTheDocument();
+    expect(screen.getByText('Auditor', { selector: 'dd' })).toBeInTheDocument();
+    expect(screen.getByText('Operator', { selector: 'dd' })).toBeInTheDocument();
+    expect(screen.getByText('Read-only', { selector: 'dd' })).toBeInTheDocument();
+    expect(screen.getByText('Summaries only')).toBeInTheDocument();
     expect(screen.getByText(/local development headers/)).toBeInTheDocument();
     expect(screen.getByText('37 requests left in the current burst')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Console plan' })).toHaveAttribute('href', expect.stringContaining('CONSOLE.md'));
+  });
+
+  it.each([
+    { me: ANALYST, role: 'Analyst', access: 'Preview without saving' },
+    { me: RESISTANCE, role: 'Admin', access: 'Manage and preview rules' },
+  ])('shows $role and the actions available for this customer', async ({ me, role, access }) => {
+    renderApp('/settings', {}, { me });
+    await screen.findByRole('heading', { name: 'Settings' });
+    expect(screen.getByText(role, { selector: 'dd' })).toBeVisible();
+    expect(screen.getByText(access)).toBeVisible();
+    expect(screen.getByText('View summaries and export evidence')).toBeVisible();
+    expect(screen.queryByRole('combobox', { name: 'Customer role' })).toBeNull();
   });
 
   it('"?" shows the shortcuts and "g d" jumps to the dashboard with the range', async () => {

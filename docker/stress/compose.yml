@@ -1,0 +1,64 @@
+# Overlay only. Use a fresh project with the app profile, never the demo or production.
+services:
+  postgres:
+    ports: !reset []
+  kafka:
+    ports: !reset []
+    environment:
+      # Signed enrollment only. Do not accept local intake on this broker.
+      CLUSTER_ID: QXVkaXRGbG93U2lnblYwMQ
+  s3:
+    ports: !reset []
+  local-logins:
+    environment:
+      AUDITFLOW_SIGNED_FIXTURE: "true"
+  ingestion-service:
+    ports: !reset []
+    environment:
+      AUDIT_INGESTION_ALLOW_OPEN: "false"
+      SPRING_PROFILES_ACTIVE: default
+      AUDIT_INGESTION_TOKENS: ""
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/auditflow
+      SPRING_DATASOURCE_USERNAME: demo_ingestion
+      SPRING_DATASOURCE_PASSWORD: synthetic-ingestion
+    depends_on:
+      local-logins: {condition: service_completed_successfully}
+  enrichment-service:
+    ports: !reset []
+  alerting-service:
+    ports: !reset []
+    environment:
+      ALERT_RULES_FILE: ""
+      ALERT_EMAILS: ""
+      ALERT_EMAIL_TO: ""
+  api-gateway-service:
+    ports: !reset []
+    environment:
+      SPRING_PROFILES_ACTIVE: test
+      AUDIT_AUTH_ENABLED: "true"
+      COGNITO_ISSUER_URI: https://issuer.invalid/local
+      COGNITO_CLIENT_ID: local-stress
+      COGNITO_HOSTED_UI_DOMAIN: https://login.invalid
+      COGNITO_JWK_SET_URI: http://loader:7777/jwks
+  loader:
+    build: ./docker/stress
+    user: node
+    command: ["node", "fixture.mjs"]
+    working_dir: /stress
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - auditflow-evidence:/data:ro
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 512m
+    environment:
+      TENANTS: ${TENANTS:-16}
+      EXTRA_EVENTS: ${EXTRA_EVENTS:-0}
+      PER_TENANT: ${PER_TENANT:-125000}
+
+networks:
+  sources:
+    internal: true
+  default:
+    internal: true

@@ -1,0 +1,110 @@
+[
+  {
+    "id": "SOC2",
+    "title": "SOC 2",
+    "source": "AICPA Trust Services Criteria (2017), common criteria",
+    "controls": [
+      {
+        "id": "CC6.1",
+        "title": "Logical access to information is controlled",
+        "events": ["AUTH_EVENT", "DATABASE_QUERY", "API_CALL", "FILE_ACCESS"]
+      },
+      {
+        "id": "CC6.3",
+        "title": "Access is granted, changed and removed by role and least privilege",
+        "events": ["PERMISSION_CHANGE"]
+      },
+      {
+        "id": "CC6.7",
+        "title": "Movement and removal of information is restricted",
+        "events": ["DATA_EXPORT"]
+      },
+      {
+        "id": "CC7.2",
+        "title": "Systems are monitored for anomalies",
+        "when": "anomalous"
+      }
+    ]
+  },
+  {
+    "id": "HIPAA",
+    "title": "HIPAA",
+    "source": "Security Rule, 45 CFR Part 164 Subpart C",
+    "controls": [
+      {
+        "id": "164.312(d)",
+        "title": "Person or entity authentication",
+        "events": ["AUTH_EVENT"]
+      },
+      {
+        "id": "164.308(a)(5)(ii)(C)",
+        "title": "Log-in monitoring",
+        "events": ["AUTH_EVENT"]
+      },
+      {
+        "id": "164.308(a)(4)",
+        "title": "Information access management",
+        "events": ["PERMISSION_CHANGE"]
+      },
+      {
+        "id": "164.312(b)",
+        "title": "Audit controls",
+        "events": ["DATABASE_QUERY", "API_CALL", "FILE_ACCESS", "DATA_EXPORT"]
+      },
+      {
+        "id": "164.308(a)(1)(ii)(D)",
+        "title": "Information system activity review",
+        "when": "anomalous"
+      }
+    ]
+  },
+  {
+    "id": "GDPR",
+    "title": "GDPR",
+    "source": "Regulation (EU) 2016/679",
+    "controls": [
+      {
+        "id": "Art-30",
+        "title": "Records of processing activities",
+        "events": ["DATA_EXPORT"]
+      },
+      {
+        "id": "Art-32",
+        "title": "Security of processing",
+        "events": ["AUTH_EVENT", "PERMISSION_CHANGE", "DATABASE_QUERY", "API_CALL", "FILE_ACCESS", "DATA_EXPORT"]
+      }
+    ]
+  },
+  {
+    "id": "NIST-800-53",
+    "title": "NIST 800-53",
+    "source": "NIST SP 800-53 Revision 5",
+    "controls": [
+      {
+        "id": "IA-2",
+        "title": "Identification and Authentication (Organizational Users)",
+        "events": ["AUTH_EVENT"]
+      },
+      {
+        "id": "AC-2",
+        "title": "Account Management",
+        "events": ["PERMISSION_CHANGE"]
+      },
+      {
+        "id": "AC-6",
+        "title": "Least Privilege",
+        "events": ["PERMISSION_CHANGE"]
+      },
+      {
+        "id": "AU-12",
+        "title": "Audit Record Generation",
+        "events": ["DATABASE_QUERY", "API_CALL", "FILE_ACCESS", "DATA_EXPORT"]
+      },
+      {
+        "id": "SI-4",
+        "title": "System Monitoring",
+        "when": "anomalous"
+      }
+    ]
+  }
+]

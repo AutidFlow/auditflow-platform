@@ -2,6 +2,7 @@ package com.auditflow.gateway.controllers;
 
 import com.auditflow.gateway.data.CustomerRepository;
 import com.auditflow.gateway.security.CurrentCustomer;
+import com.auditflow.gateway.security.Roles.Permission;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -25,12 +26,13 @@ public class MeController {
      * @param customerId   the caller's own tenant
      * @param customerName its display name from {@code customers}, null when unknown
      * @param subject      the token subject (null in dev)
-     * @param roles        {@code USER}, plus {@code OPERATOR} for platform operators
+     * @param roles        identity roles, including the caller's home customer role
+     * @param permissions  elevated actions available in this view, empty when acting as another customer
      * @param actingAs     the tenant an operator is currently acting as, when different
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     public record Me(String customerId, String customerName, String subject, Set<String> roles,
-                     String actingAs, String actingAsName) {
+                     Set<Permission> permissions, String actingAs, String actingAsName, String grantVersion) {
     }
 
     private final CurrentCustomer currentCustomer;
@@ -46,13 +48,15 @@ public class MeController {
     @GetMapping
     public Me me(HttpServletRequest request) {
         String own = scope.ownCustomerId();
-        String acting = scope.actingAs(request).filter(id -> !id.equals(own)).orElse(null);
+        String acting = scope.actingAs(request).orElse(null);
         return new Me(
                 own,
-                customers.findName(own).orElse(null),
+                currentCustomer.hasHomeAccess() ? customers.findName(own).orElse(null) : null,
                 currentCustomer.subject().orElse(null),
                 currentCustomer.roles(),
+                acting == null ? currentCustomer.permissions() : Set.of(),
                 acting,
-                acting == null ? null : customers.findName(acting).orElse(null));
+                acting == null ? null : customers.findName(acting).orElse(null),
+                currentCustomer.grantVersion());
     }
 }

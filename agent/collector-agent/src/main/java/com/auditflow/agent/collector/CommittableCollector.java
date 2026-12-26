@@ -11,4 +11,9 @@ public interface CommittableCollector extends EventCollector {
 
     /** Called by the runner after the last collected batch was published. */
     void commit();
+
+    /** Another bounded page is waiting, even if the last one held only driver chatter. */
+    default boolean isBehind() {
+        return false;
+    }
 }

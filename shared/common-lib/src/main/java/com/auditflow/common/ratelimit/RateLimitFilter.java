@@ -1,11 +1,12 @@
 package com.auditflow.common.ratelimit;
 
+import com.auditflow.common.web.ApiError;
+import com.auditflow.common.web.RequestPaths;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.web.filter.OncePerRequestFilter;
-import org.springframework.web.util.UrlPathHelper;
 
 import java.io.IOException;
 
@@ -39,16 +40,10 @@ public class RateLimitFilter extends OncePerRequestFilter {
                 settings.burst(), settings.requestsPerSecond(), settings.maxClients());
     }
 
-    /**
-     * The prefix is compared against the <em>decoded</em> path, the one the
-     * controllers are routed on. The raw URI would let {@code /%61pi/...}
-     * reach the API unlimited: it decodes to {@code /api/...} downstream but
-     * does not start with the prefix as typed.
-     */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
         return !settings.enabled()
-                || !UrlPathHelper.defaultInstance.getPathWithinApplication(request).startsWith(settings.pathPrefix());
+                || !RequestPaths.decoded(request).startsWith(settings.pathPrefix());
     }
 
     @Override
@@ -57,11 +52,9 @@ public class RateLimitFilter extends OncePerRequestFilter {
         TokenBucketLimiter.Decision decision = limiter.tryAcquire(clientKey(request));
         response.setHeader("X-RateLimit-Remaining", String.valueOf(decision.remaining()));
         if (!decision.allowed()) {
-            response.setStatus(429);
             response.setHeader("Retry-After", String.valueOf(decision.retryAfterSeconds()));
-            response.setContentType("application/json");
-            response.getWriter().write("{\"error\":\"rate limit exceeded\",\"retryAfterSeconds\":"
-                    + decision.retryAfterSeconds() + "}");
+            ApiError.of("rate_limited", "too many requests; try again in " + decision.retryAfterSeconds() + " s")
+                    .send(response, 429);
             return;
         }
         chain.doFilter(request, response);

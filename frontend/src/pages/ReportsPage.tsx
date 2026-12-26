@@ -1,166 +1,163 @@
 import { useState } from 'react';
-import { fetchFrameworks, fetchReport, fetchReportSummary } from '../api/client';
-import type { ReportSummary } from '../api/types';
+import { useSearchParams } from 'react-router-dom';
+import { ApiError, downloadReport, fetchFrameworks, fetchReportSummary } from '../api/client';
+import type { ReportFramework, ReportSummary } from '../api/types';
+import { useAuth } from '../auth/AuthContext';
+import { customerAccess } from '../auth/access';
 import EmptyState from '../components/EmptyState';
 import ErrorBanner from '../components/ErrorBanner';
 import Skeleton from '../components/Skeleton';
-import { useToast } from '../components/Toast';
+import StatCard from '../components/StatCard';
 import { useAsync } from '../hooks/useAsync';
 import { useTimeRange } from '../hooks/useTimeRange';
-import { downloadText } from '../util/csv';
-import { formatCount, frameworkLabel, humanize } from '../util/format';
+import { formatCount, humanize } from '../util/format';
 
-const PREVIEW_LINES = 12;
-
-const BLURB: Record<string, string> = {
-  SOC2: 'Access, identity and change evidence for the Trust Services Criteria.',
-  GDPR: 'Processing records and access to personal data, by article.',
-  HIPAA: 'Access to protected health information and the safeguards around it.',
-};
-
-/**
- * One card per framework over the window at the top of the page: the
- * report as numbers first (events, by control, by risk, by type), a
- * preview of the first lines, and the download. A window with too many
- * events is a 413 from the gateway, explained rather than retried:
- * narrow the range.
- */
+/** Fetch one summary at a time. Only explicit downloads request the underlying events. */
 export default function ReportsPage() {
   const { range, fromIso, toIso } = useTimeRange();
-  const frameworks = useAsync<string[]>(fetchFrameworks, []);
+  const [params, setParams] = useSearchParams();
+  const frameworks = useAsync(fetchFrameworks);
+  const selected = frameworks.data?.find((fw) => fw.id === params.get('framework')) ?? frameworks.data?.[0];
+
+  function choose(id: string) {
+    const next = new URLSearchParams(params);
+    next.set('framework', id);
+    setParams(next);
+  }
 
   return (
     <>
       <div className="page-title">
         <div>
           <h1>Reports</h1>
-          <p className="muted">Evidence reports over {range.label.toLowerCase()}, all times UTC.</p>
+          <p className="muted">Review evidence by framework for {range.label.toLowerCase()}.</p>
         </div>
       </div>
-
       {frameworks.error && <ErrorBanner message={frameworks.error} onRetry={frameworks.reload} />}
-      {!frameworks.error && frameworks.loading && <Skeleton rows={3} />}
-
-      {frameworks.data && frameworks.data.map((fw) => <ReportCard key={`${fw}|${fromIso}|${toIso}`} framework={fw} fromIso={fromIso} toIso={toIso} />)}
+      {frameworks.loading && <Skeleton rows={3} />}
+      {frameworks.data?.length === 0 && <EmptyState title="No report frameworks available" />}
+      {selected && (
+        <>
+          <div className="chips-inline report-frameworks" role="group" aria-label="Framework">
+            {frameworks.data?.map((fw) => (
+              <button key={fw.id} type="button" className={`chip${fw === selected ? ' active' : ''}`}
+                aria-pressed={fw === selected} onClick={() => choose(fw.id)}>
+                {fw.title}
+              </button>
+            ))}
+          </div>
+          <ReportCard key={`${selected.id}|${fromIso}|${toIso}`} framework={selected} from={fromIso} to={toIso} />
+        </>
+      )}
     </>
   );
 }
 
-function ReportCard({ framework, fromIso, toIso }: { framework: string; fromIso: string; toIso: string }) {
-  const { notify } = useToast();
-  const summary = useAsync<ReportSummary>(() => fetchReportSummary(framework, fromIso, toIso), [framework, fromIso, toIso]);
-  // the report text, fetched once: the preview shows its first lines and
-  // the download hands the same bytes to the browser
-  const [report, setReport] = useState<{ text: string; filename: string | null } | null>(null);
-  const [showingPreview, setShowingPreview] = useState(false);
-  const [previewing, setPreviewing] = useState(false);
-  const [downloading, setDownloading] = useState(false);
-  const label = frameworkLabel(framework);
+function ReportCard({ framework, from, to }: { framework: ReportFramework; from: string; to: string }) {
+  const { canExport } = customerAccess(useAuth().me);
+  const summary = useAsync(() => fetchReportSummary(framework.id, from, to), [framework.id, from, to]);
+  const [pending, setPending] = useState<'csv' | 'text' | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
-  async function loadReport(): Promise<{ text: string; filename: string | null }> {
-    if (report) return report;
-    const fetched = await fetchReport(framework, fromIso, toIso);
-    setReport(fetched);
-    return fetched;
-  }
-
-  async function showPreview() {
-    setPreviewing(true);
+  async function download(format: 'csv' | 'text') {
+    if (!canExport || pending || !summary.data) return;
+    setPending(format);
+    setError(null);
     try {
-      await loadReport();
-      setShowingPreview(true);
+      await downloadReport(framework.id, from, to, format);
     } catch (e) {
-      notify(e instanceof Error ? e.message : 'Could not load the preview.', 'error');
+      setError(e instanceof ApiError ? e.message : 'The report could not be downloaded. Try again.');
     } finally {
-      setPreviewing(false);
+      setPending(null);
     }
   }
-
-  async function download() {
-    setDownloading(true);
-    try {
-      const { text, filename } = await loadReport();
-      downloadText(filename ?? `${framework.toLowerCase()}-${fromIso.slice(0, 10)}.txt`, text, 'text/plain');
-    } catch (e) {
-      notify(e instanceof Error ? e.message : 'Could not download the report.', 'error');
-    } finally {
-      setDownloading(false);
-    }
-  }
-
-  const preview = showingPreview && report ? previewOf(report.text) : null;
-
-  const tooLarge = summary.status === 413;
 
   return (
-    <section className="card report-card" aria-labelledby={`report-${framework}`}>
+    <section className="card report-card" aria-labelledby="report-title">
       <div className="card-title">
         <div>
-          <h2 id={`report-${framework}`}>{label}</h2>
-          <p className="muted small">{BLURB[framework.toUpperCase()] ?? 'Evidence report.'}</p>
+          <h2 id="report-title">{framework.title}</h2>
+          <p className="muted small">{framework.source}</p>
         </div>
-        <div className="report-actions">
-          <button type="button" className="btn" onClick={showPreview} disabled={previewing || tooLarge || !summary.data}>
-            {previewing ? 'Loading…' : 'Preview'}
+        {canExport ? <div className="report-actions">
+          <button type="button" className="btn" onClick={() => download('text')} disabled={!!pending || !summary.data}>
+            {pending === 'text' ? 'Preparing…' : 'Download .txt'}
           </button>
-          <button type="button" className="btn btn-primary" onClick={download} disabled={downloading || tooLarge || !summary.data}>
-            {downloading ? 'Preparing…' : 'Download .txt'}
+          <button type="button" className="btn btn-primary" onClick={() => download('csv')} disabled={!!pending || !summary.data}>
+            {pending === 'csv' ? 'Preparing…' : 'Download CSV'}
           </button>
-        </div>
+        </div> : <span className="badge">Summary only</span>}
       </div>
-
-      {summary.loading && <Skeleton rows={1} />}
-      {summary.error && !tooLarge && <ErrorBanner message={summary.error} onRetry={summary.reload} />}
-      {tooLarge && (
-        <div className="banner banner-error" role="alert">
-          <span>This window holds more {label} events than one report covers (10,000). Narrow the time range at the top of the page.</span>
-        </div>
-      )}
-
-      {summary.data && summary.data.events === 0 && <EmptyState title={`No ${label} evidence in this window`}>No event was classified for a {label} control. Widen the range, or it may simply be quiet.</EmptyState>}
-
-      {summary.data && summary.data.events > 0 && (
-        <div className="report-body">
-          <div className="report-total">
-            <div className="stat-value">{formatCount(summary.data.events)}</div>
-            <div className="muted small">events in the report</div>
-          </div>
-          <Breakdown title="By control" entries={summary.data.byControl} />
-          <Breakdown title="By risk" entries={summary.data.byRisk} labels={humanize} />
-          <Breakdown title="By type" entries={summary.data.byType} labels={humanize} />
-        </div>
-      )}
-
-      {preview !== null && (
-        <pre className="report-preview" aria-label={`${label} report preview`}>
-          {preview}
-        </pre>
-      )}
+      {error && <ErrorBanner message={error} />}
+      {summary.loading && <Skeleton tiles={3} rows={4} />}
+      {summary.error && <ErrorBanner message={summary.error} onRetry={summary.reload} />}
+      {summary.data && <EvidenceSheet summary={summary.data} canExport={canExport} />}
     </section>
   );
 }
 
-function previewOf(text: string): string {
-  const lines = text.split('\n');
-  return lines.slice(0, PREVIEW_LINES).join('\n') + (lines.length > PREVIEW_LINES ? `\n… ${formatCount(lines.length - PREVIEW_LINES)} more lines` : '');
+function EvidenceSheet({ summary, canExport }: { summary: ReportSummary; canExport: boolean }) {
+  // Older events may reference controls outside the current catalogue.
+  const current = summary.controls.filter((control) => control.title !== null);
+  const gaps = current.filter((control) => control.events === 0).length;
+  const [onlyGaps, setOnlyGaps] = useState(false);
+  const controls = onlyGaps ? current.filter((control) => control.events === 0) : summary.controls;
+  return (
+    <>
+      <div className="stats stats-3">
+        <StatCard label="Evidence events" value={formatCount(summary.events)} hint="Distinct events in this period" />
+        <StatCard label="Controls with evidence" value={`${current.length - gaps} / ${current.length}`} hint="Current framework controls" />
+        <StatCard label="Evidence gaps" value={formatCount(gaps)} hint="Controls with no matching events" />
+      </div>
+      {summary.events === 0 && <EmptyState title={`No ${summary.title} evidence in this window`}>Try a wider date range to check earlier activity.</EmptyState>}
+      <div className="report-preview">
+        <div className="card-title">
+          <div>
+            <h3>Evidence by control</h3>
+            <p className="muted small">One event can support multiple controls.{canExport && ' Downloads include event details and appear in the access log.'}</p>
+          </div>
+          {gaps > 0 && (
+            <button type="button" className={`chip${onlyGaps ? ' active' : ''}`} aria-pressed={onlyGaps} onClick={() => setOnlyGaps(!onlyGaps)}>
+              Gaps only
+            </button>
+          )}
+        </div>
+        <table aria-label="By control">
+          <thead>
+            <tr><th scope="col">Control</th><th scope="col">Description</th><th scope="col" className="num">Events</th></tr>
+          </thead>
+          <tbody>
+            {controls.map((control) => (
+              <tr key={control.id}>
+                <th scope="row"><code>{control.id}</code></th>
+                <td>{control.title ?? 'Historical control'}</td>
+                <td className="num">{control.events === 0
+                  ? <span className="badge badge-warn">No evidence</span>
+                  : control.events.toLocaleString()}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {summary.events > 0 && (
+        <div className="grid-2">
+          <Breakdown title="By risk" entries={summary.byRisk} />
+          <Breakdown title="By type" entries={summary.byType} />
+        </div>
+      )}
+    </>
+  );
 }
 
-function Breakdown({ title, entries, labels = (k: string) => k }: { title: string; entries: Record<string, number>; labels?: (key: string) => string }) {
-  const rows = Object.entries(entries);
+function Breakdown({ title, entries }: { title: string; entries: Record<string, number> }) {
   return (
     <table className="breakdown">
       <caption>{title}</caption>
       <tbody>
-        {rows.length === 0 && (
-          <tr>
-            <td className="muted">—</td>
-            <td className="num">0</td>
-          </tr>
-        )}
-        {rows.map(([k, v]) => (
-          <tr key={k}>
-            <td>{labels(k)}</td>
-            <td className="num">{formatCount(v)}</td>
+        {Object.entries(entries).map(([name, count]) => (
+          <tr key={name}>
+            <th scope="row">{humanize(name)}</th>
+            <td className="num">{count.toLocaleString()}</td>
           </tr>
         ))}
       </tbody>

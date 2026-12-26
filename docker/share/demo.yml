@@ -1,0 +1,119 @@
+# Start with a new Compose project. This snapshot has its own database.
+# Only the authenticated proxy joins the gateway network from outside.
+name: auditflow-guest
+
+x-confined: &confined
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  postgres:
+    <<: *confined
+    image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    user: postgres
+    networks: [storage]
+    mem_limit: 384m
+    environment:
+      POSTGRES_DB: guest_snapshot
+      POSTGRES_USER: guest_owner
+      # Disposable database credential on the internal storage network only.
+      POSTGRES_PASSWORD: &synthetic synthetic-snapshot-only
+    volumes:
+      - snapshot:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "guest_owner", "-d", "guest_snapshot"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+      start_interval: 1s
+
+  migrate:
+    <<: *confined
+    networks: [storage]
+    build:
+      context: ../..
+      args: {MODULE: api-gateway-service}
+    restart: "no"
+    read_only: true
+    tmpfs: /tmp
+    mem_limit: 384m
+    entrypoint: ["java", "-cp", "/app/app.jar", "com.auditflow.common.schema.Migrate"]
+    environment:
+      MIGRATION_JDBC_URL: jdbc:postgresql://postgres:5432/guest_snapshot
+      MIGRATION_USERNAME: guest_owner
+      MIGRATION_PASSWORD: *synthetic
+    depends_on:
+      postgres: {condition: service_healthy}
+
+  local-logins:
+    <<: *confined
+    networks: [storage]
+    build: ../demo
+    restart: "no"
+    read_only: true
+    tmpfs: /var/lib/postgresql/data
+    mem_limit: 64m
+    command: ["-ec", "exec psql -X -q -v ON_ERROR_STOP=1 -f runtime.sql"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: guest_snapshot
+      PGUSER: guest_owner
+      PGPASSWORD: *synthetic
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  api-gateway-service:
+    <<: *confined
+    build:
+      context: ../..
+      args: {MODULE: api-gateway-service}
+    networks: [storage, gateway]
+    read_only: true
+    tmpfs: /tmp
+    mem_limit: 512m
+    environment:
+      SERVER_PORT: 8080
+      AURORA_JDBC_URL: jdbc:postgresql://postgres:5432/guest_snapshot
+      AURORA_USERNAME: demo_guest
+      AURORA_PASSWORD: synthetic-guest
+      # Never publish this port. Only the password gate selects a demo view.
+      SPRING_PROFILES_ACTIVE: guest
+      AUDIT_AUTH_ENABLED: "false"
+    depends_on:
+      local-logins: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 2s
+
+  demo-seed:
+    <<: *confined
+    build: ../demo
+    networks: [storage]
+    restart: "no"
+    read_only: true
+    tmpfs: /var/lib/postgresql/data
+    mem_limit: 64m
+    depends_on:
+      api-gateway-service: {condition: service_healthy}
+    environment:
+      PGHOST: postgres
+      PGDATABASE: guest_snapshot
+      PGUSER: guest_owner
+      PGPASSWORD: *synthetic
+    # The restrictive guest policies are installed before the gateway starts.
+    command: ["-ec", "exec psql -X -q -v ON_ERROR_STOP=1 -f seed.sql"]
+
+networks:
+  storage:
+    internal: true
+  gateway:
+    internal: true
+
+volumes:
+  snapshot:

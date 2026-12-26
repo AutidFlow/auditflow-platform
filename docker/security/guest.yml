@@ -1,0 +1,21 @@
+# Overlay for share/demo.yml and share/compose.yml. No Funnel or host port.
+services:
+  gate:
+    ports: !reset []
+  browser:
+    build:
+      context: ..
+      dockerfile: security/Dockerfile
+    networks: [web]
+    init: true
+    environment:
+      HOME: /tmp
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 480m
+    entrypoint: ["node","guest.mjs"]
+networks:
+  web:
+    internal: true

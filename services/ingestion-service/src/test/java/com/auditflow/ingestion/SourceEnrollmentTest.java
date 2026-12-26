@@ -1,0 +1,239 @@
+package com.auditflow.ingestion;
+
+import com.auditflow.common.json.AuditJson;
+import com.auditflow.common.model.AuditEvent;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
+import org.apache.kafka.clients.consumer.KafkaConsumer;
+import org.apache.kafka.common.TopicPartition;
+import org.apache.kafka.common.serialization.StringDeserializer;
+import org.flywaydb.core.Flyway;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.kafka.KafkaContainer;
+import org.testcontainers.postgresql.PostgreSQLContainer;
+
+import java.net.http.HttpRequest;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+
+import static com.auditflow.ingestion.TestEvents.event;
+import static com.auditflow.ingestion.TestEvents.json;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+
+/** Two independent servers, one authoritative registry, no client-side grant cache. */
+@Testcontainers(disabledWithoutDocker = true)
+class SourceEnrollmentTest {
+    @Container
+    private static final PostgreSQLContainer POSTGRES = new PostgreSQLContainer("postgres:16-alpine");
+    @Container
+    private static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.1")
+            .withEnv("KAFKA_HEAP_OPTS", "-Xms128m -Xmx256m")
+            .withStartupTimeout(Duration.ofMinutes(2));
+
+    private static final String EVENTS = "/api/v1/events";
+    private static final String CHECK = "/api/v1/source/verify";
+    private static final String INSTANCE = "00000000-0000-0000-0000-000000000001";
+
+    @BeforeAll
+    static void migrate() throws SQLException {
+        Flyway.configure().dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
+                .locations("classpath:db/migration").load().migrate();
+        try (var owner = owner(); var stmt = owner.createStatement()) {
+            stmt.execute("CREATE ROLE source_reader LOGIN PASSWORD 'synthetic' IN ROLE auditflow_ingestion");
+            stmt.execute("""
+                    INSERT INTO ingestion_sources(source_id, customer_id, kind, approval_ref)
+                    VALUES ('orders', 'acme', 'api', 'A'), ('other', 'beta', 'api', 'B')
+                    """);
+            stmt.execute("""
+                    INSERT INTO ingestion_sources(source_id, customer_id, kind, mysql_instance, dedicated, approval_ref)
+                    VALUES ('shop', 'acme', 'mysql', '00000000-0000-0000-0000-000000000001', true, 'C')
+                    """);
+        }
+    }
+
+    private static Connection owner() throws SQLException {
+        return DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private static String issue(String source, int overlap) throws SQLException {
+        try (var owner = owner(); var stmt = owner.prepareStatement("SELECT token FROM issue_ingestion_credential(?, ?)")) {
+            stmt.setString(1, source);
+            stmt.setInt(2, overlap);
+            try (var row = stmt.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                return row.getString(1);
+            }
+        }
+    }
+
+    @Test
+    void onlyApprovedDedicatedSourcesAndRestrictedCredentials() throws SQLException {
+        try (var owner = owner(); var stmt = owner.createStatement()) {
+            for (String sql : List.of(
+                    "INSERT INTO ingestion_sources(source_id,customer_id,kind,approval_ref) VALUES ('shared','beta','mysql','D')",
+                    "INSERT INTO ingestion_sources(source_id,customer_id,kind,mysql_instance,dedicated,approval_ref) "
+                            + "VALUES ('copy','beta','mysql','" + INSTANCE + "',true,'E')",
+                    "UPDATE ingestion_sources SET customer_id='beta' WHERE source_id='shop'",
+                    "SELECT * FROM issue_ingestion_credential('orders',86401)")) {
+                assertThatExceptionOfType(SQLException.class).isThrownBy(() -> stmt.execute(sql));
+            }
+        }
+        try (var reader = DriverManager.getConnection(POSTGRES.getJdbcUrl(), "source_reader", "synthetic");
+             var stmt = reader.createStatement()) {
+            for (String sql : List.of("SELECT * FROM ingestion_credentials", "SELECT * FROM ingestion_sources",
+                    "SELECT * FROM issue_ingestion_credential('orders')", "UPDATE ingestion_sources SET retired_at=now()")) {
+                assertThatExceptionOfType(SQLException.class).isThrownBy(() -> stmt.execute(sql))
+                        .satisfies(e -> assertThat(e.getSQLState()).isEqualTo("42501"));
+            }
+        }
+    }
+
+    private static ConfigurableApplicationContext replica() {
+        return SpringApplication.run(IngestionServiceApplication.class,
+                "--server.port=0", "--spring.kafka.bootstrap-servers=" + KAFKA.getBootstrapServers(),
+                "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
+                "--spring.datasource.username=source_reader", "--spring.datasource.password=synthetic",
+                "--audit.ingestion.tenant-rate-limit.burst=5",
+                "--audit.ingestion.tenant-rate-limit.events-per-second=0.001");
+    }
+
+    private static int port(ConfigurableApplicationContext app) {
+        return ((WebServerApplicationContext) app).getWebServer().getPort();
+    }
+
+    @Test
+    void grantsAreReadFromThePrimaryOnEveryReplicaAndOnlyApprovedRecordsReachKafka() throws SQLException {
+        String old = issue("orders", 0);
+        String beta = issue("other", 0);
+        String mysql = issue("shop", 0);
+        String query = "SELECT doc #>> '{key,\nexcluded-secret}'";
+        String good = json(event("common", "acme", "query", query));
+        String renewed = json(event("renewed", "acme", "query", query));
+        String independent = json(event("common", "beta"));
+        try (var first = replica(); var second = replica(); var db = owner(); var sql = db.createStatement()) {
+            List<Integer> ports = List.of(port(first), port(second));
+            for (int port : ports) {
+                HttpSource original = new HttpSource(port, old);
+                assertThat(original.post(EVENTS, good).statusCode()).isEqualTo(202);
+                assertThat(original.send(original.request(EVENTS).header("X-Audit-Token", old)
+                        .POST(HttpRequest.BodyPublishers.ofString(good))).join().statusCode()).isEqualTo(401);
+                assertThat(new HttpSource(port, "short").post(EVENTS, good).statusCode()).isEqualTo(401);
+                assertThat(original.post(EVENTS, independent).statusCode()).isEqualTo(403);
+                assertThat(original.post(EVENTS + "/batch", "[" + good + ","
+                        + json(event("mixed", "acme", "sourceId", "shop")) + "]").statusCode()).isEqualTo(403);
+                assertThat(original.post(EVENTS, json(event("raw", "acme", "rawLog", "excluded-secret"))).body())
+                        .contains("raw logs are not accepted").doesNotContain("excluded-secret");
+                assertThat(original.get(CHECK).statusCode()).isEqualTo(403);
+                HttpSource collector = new HttpSource(port, mysql);
+                assertThat(collector.get(CHECK).statusCode()).isEqualTo(403);
+                assertThat(collector.send(headers(collector.request(CHECK), INSTANCE).GET()).join().statusCode()).isEqualTo(204);
+                String accepted = json(event("approved", "acme", "sourceId", "shop"));
+                assertThat(collector.send(headers(collector.request(EVENTS), INSTANCE)
+                        .POST(HttpRequest.BodyPublishers.ofString(accepted))).join().statusCode()).isEqualTo(202);
+                assertThat(collector.send(headers(collector.request(EVENTS), "changed")
+                        .POST(HttpRequest.BodyPublishers.ofString(good))).join().statusCode()).isEqualTo(403);
+            }
+            String replacement = issue("orders", 3600);
+            Instant rotated = Instant.now();
+            for (int port : ports) {
+                firstDecision(ports.indexOf(port), "rotation", rotated,
+                        new HttpSource(port, replacement).post(EVENTS, good).statusCode(), 202);
+                assertThat(new HttpSource(port, old).post(EVENTS, good).statusCode()).isEqualTo(202);
+                // Both credentials spend the same allowance. One event remains, too few for two.
+                assertThat(new HttpSource(port, old).post(EVENTS + "/batch", "[" + good + "," + renewed + "]")
+                        .statusCode()).isEqualTo(429);
+            }
+            assertThat(sql.executeUpdate("""
+                    UPDATE ingestion_credentials SET revoked_at=clock_timestamp()
+                    WHERE source_id='orders' AND expires_at < now() + interval '2 hours'
+                    """)).isEqualTo(1);
+            Instant withdrawn = Instant.now();
+            for (int port : ports) {
+                firstDecision(ports.indexOf(port), "withdrawal", withdrawn,
+                        new HttpSource(port, old).post(EVENTS, good).statusCode(), 401);
+                firstDecision(ports.indexOf(port), "replacement", withdrawn,
+                        new HttpSource(port, replacement).post(EVENTS, renewed).statusCode(), 202);
+                assertThat(new HttpSource(port, replacement).post(EVENTS, good).statusCode()).isEqualTo(429);
+                assertThat(new HttpSource(port, beta).post(EVENTS, independent).statusCode()).isEqualTo(202);
+            }
+            assertThat(sql.executeUpdate("UPDATE ingestion_sources SET retired_at=now() WHERE source_id='shop'")).isOne();
+            Instant retired = Instant.now();
+            for (int port : ports) {
+                HttpSource collector = new HttpSource(port, mysql);
+                firstDecision(ports.indexOf(port), "retirement", retired,
+                        collector.send(headers(collector.request(CHECK), INSTANCE).GET()).join().statusCode(), 401);
+            }
+            sql.execute("REVOKE EXECUTE ON FUNCTION resolve_ingestion_source(bytea) FROM auditflow_ingestion");
+            Instant unavailable = Instant.now();
+            try {
+                for (int port : ports) {
+                    HttpSource affected = new HttpSource(port, beta);
+                    firstDecision(ports.indexOf(port), "outage", unavailable,
+                            affected.post(EVENTS, independent).statusCode(), 503);
+                    assertThat(affected.get("/actuator/health/readiness").statusCode()).isEqualTo(503);
+                    assertThat(affected.get("/actuator/health/liveness").statusCode()).isEqualTo(200);
+                }
+            } finally {
+                sql.execute("GRANT EXECUTE ON FUNCTION resolve_ingestion_source(bytea) TO auditflow_ingestion");
+            }
+            Instant restored = Instant.now();
+            for (int port : ports) {
+                firstDecision(ports.indexOf(port), "recovery", restored,
+                        new HttpSource(port, beta).post(EVENTS, independent).statusCode(), 202);
+            }
+            assertEvidence();
+        }
+    }
+
+    // Acknowledgement is the provisioning client's return from the committed operation.
+    private static void firstDecision(int replica, String change, Instant acknowledged, int status, int expected) {
+        System.out.printf("ingestion replica %d %s ack=%s first=%d elapsed=%dms%n",
+                replica, change, acknowledged, status, Duration.between(acknowledged, Instant.now()).toMillis());
+        assertThat(status).as("%s on replica %d", change, replica).isEqualTo(expected);
+    }
+
+    private static HttpRequest.Builder headers(HttpRequest.Builder request, String instance) {
+        return request.header("X-Audit-Instance", instance).header("X-Audit-Source", "shop")
+                .header("X-Audit-Customer", "acme");
+    }
+
+    private static void assertEvidence() {
+        List<String> received = new ArrayList<>();
+        try (var consumer = new KafkaConsumer<>(Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers()),
+                new StringDeserializer(), new StringDeserializer())) {
+            List<TopicPartition> partitions = consumer.partitionsFor("audit-events").stream()
+                    .map(p -> new TopicPartition(p.topic(), p.partition())).toList();
+            consumer.assign(partitions);
+            consumer.seekToBeginning(partitions);
+            var end = consumer.endOffsets(partitions);
+            while (partitions.stream().anyMatch(p -> consumer.position(p) < end.get(p))) {
+                consumer.poll(Duration.ofMillis(200)).forEach(record -> {
+                    assertThat(record.value()).doesNotContain("excluded-secret", "rawLog");
+                    AuditEvent event = AuditJson.mapper().readValue(record.value(), AuditEvent.class);
+                    assertThat(record.key()).isEqualTo(event.getCustomerId());
+                    if ("orders".equals(event.getSourceId())) {
+                        assertThat(event.getQuery()).isEqualTo("SELECT doc ?");
+                    }
+                    received.add(event.getCustomerId() + ":" + event.getSourceId() + ":" + event.getEventId());
+                });
+            }
+        }
+        assertThat(received).hasSize(14);
+        assertThat(received.stream().filter("acme:orders:common"::equals)).hasSize(6);
+        assertThat(received.stream().filter("acme:orders:renewed"::equals)).hasSize(2);
+        assertThat(received.stream().filter("acme:shop:approved"::equals)).hasSize(2);
+        assertThat(received.stream().filter("beta:other:common"::equals)).hasSize(4);
+    }
+}

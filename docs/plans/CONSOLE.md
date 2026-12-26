@@ -120,6 +120,44 @@
   read-only everywhere it is mentioned, and the execute-api origin has
   to be a Cognito callback URL until the custom domain exists.
 
+- **2026-12-24 · Console and gateway hardening.** This entry supersedes
+  conflicting details in the original slices and post-review notes. Paths
+  below are relative to `/api/v1` unless specified.
+
+  - The gateway serves the React console with local fonts and artwork.
+    The responsive shell supports light and dark themes, keyboard shortcuts
+    and quick navigation with Ctrl/Cmd K. The dashboard combines stats, recent
+    alerts and the framework catalogue. Stats include undelivered totals,
+    anomaly counts, hourly buckets for windows up to three days and a UTC
+    weekday/hour matrix. Charts use native browser rendering.
+  - Public `/config.json` can set `idleSignOutMinutes`. The default with
+    Cognito is 30 minutes. The console verifies a proposed scope with
+    `GET /me` before switching. Operators send `X-Acting-Customer-Id` and
+    a percent-encoded UTF-8 `X-Acting-Reason` of up to 200 decoded characters.
+    The customer sees the reason. Only GET and HEAD are allowed in that
+    scope. A switch cancels prior requests and delayed retries, discards
+    protected page state and lands on the dashboard with only the time range.
+    Returning to the operator's own account also drops search and event filters.
+  - The audit log, alerts and new **Access history** page use `olderThan`
+    with the last row's ID and keep the window fixed. Alerts can filter by
+    `delivery`. Alert rows include the event when retained, delivery state
+    and delivery timestamp. The detail uses `alert.event`. Both event and
+    alert details include context when available, including risk reasoning
+    and evidence references. `GET /access-log` lists operator views, report
+    requests and rule changes for the current customer. Repeated views can
+    share one entry with a count and first and last times.
+  - New event-derived rule drafts travel in customer-bound router state
+    consumed once. Legacy `?new=1` bookmarks still work. A dry run evaluates
+    up to 50,000 candidates by default and returns `complete` and the actual
+    `from`. The editor distinguishes partial results from a complete window.
+  - `GET /reports` returns framework records with ID, title, source and
+    controls. The console fetches one selected framework's summary at a time.
+    The summary's `controls` rows include zero counts and historical references.
+    A preview uses the summary, so viewing gaps does not request a download.
+    Explicit downloads use `format=text` or `format=csv` and enter access history.
+    The server streams a database snapshot without the previous 10,000-event
+    cap. The browser handles a completed file as a Blob.
+
 ## Context
 
 AuditFlow is API-only: five services, a collector agent, and a gateway whose REST

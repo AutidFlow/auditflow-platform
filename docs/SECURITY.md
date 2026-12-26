@@ -1,0 +1,308 @@
+# AuditFlow security and operations
+
+**Keep real customer data out of the local demo.** Compose publishes ports on
+loopback. Its credentials are public, its explicit local gateway profile accepts caller-selected
+identities, and its local storage provides no assurance of production retention.
+Use fictional data, a fresh Compose project and a clean environment without
+real webhook URLs, tokens or cloud credentials.
+
+This document describes the application and its expectations of a deployment.
+The infrastructure, identity provider, secret store and backup policies are
+managed outside this repository. Check their effective settings before use.
+
+## Who can do what
+
+| Principal | Authority | Scope |
+| --- | --- | --- |
+| Event source | `X-Audit-Token` resolved by ingestion | Submit events for the bound tenant. |
+| Customer Auditor | `customer-auditors` with a current matching membership | Read this customer's events, alerts, rules, report summaries and access history. |
+| Customer Analyst | `customer-analysts` | Auditor reads plus rule validation, dry runs and evidence downloads. |
+| Customer Admin | `customer-admins` | Analyst actions plus creating, editing, enabling, disabling and deleting this customer's rules. |
+| Platform operator | `operators` | See platform aggregates and the customer directory. Read another customer's records with a logged reason. No previews, exports or changes in that view. |
+| Pipeline workers | Kafka, object store and database service credentials | Process data across tenants. Keep these credentials out of the console and collector. |
+| MySQL agent | A source database account and one tenant's ingestion token | Read the configured source log and send events to ingestion. |
+
+Assign one customer group per person in the identity provider. The gateway
+uses exact, case-sensitive names in the verified ID token's `cognito:groups`
+list. The verified `custom:customer_id` sets the home customer. Unrelated
+groups are ignored. A missing, malformed or ambiguous customer role grants
+no customer access. Platform authority is independent. Customer Admins
+cannot assign groups or change their home customer.
+
+Follow [identity provisioning and withdrawal](IDENTITY.md) before upgrading.
+The primary database must confirm the signed subject, tenant, role, grant
+revision and authentication time on each request. A committed withdrawal
+invalidates the old authority across replicas. Identity-provider propagation
+before that commit and requests already authorized are separate windows.
+Changing scope or losing access ends the previous console session and
+discards pending actions. Audit log CSV export checks the current grant again
+before creating a file from loaded rows. The console discards late approvals
+after navigation or a filter change. Grant withdrawal cannot retract data
+already delivered. Run the [local isolation test](../docker/security/README.md)
+to exercise these checks with the enrolled collector and delivery receivers.
+
+`roles` contains `USER`, a customer role when granted and optionally `OPERATOR`.
+`permissions` lists the actions allowed in the current view. Admins have
+`PREVIEW_RULES`, `EXPORT_REPORTS` and `MANAGE_RULES`. Analysts have the first
+two. Auditors and operators viewing another customer have an empty list.
+The gateway checks these actions on every request. Local development alone
+accepts `X-Roles` such as `analyst,operator` and trusts `X-Customer-Id`.
+
+Treat all read access as sensitive. Users who can view individual records
+can copy them or page through the API. Download controls restrict the
+report endpoint and console export tools. They cannot prevent copying
+records a user is authorized to read.
+
+### Shared synthetic demo
+
+The [guest stack](../docker/share/README.md) uses its own database. Its
+password gate selects Analyst at the root and Auditor under `/auditor/`.
+Both views share a credential, so the Auditor link does not limit a person
+who knows the password to Auditor permissions. The gateway's `guest`
+profile accepts only these two views and fixes the customer to
+`helios-payments`. The gate strips incoming identity headers. Keep the
+gateway port private because the gate authenticates visitors. Restrictive
+database policies also limit tenant reads and revoke rule changes.
+
+## Settings to verify before accepting traffic
+
+1. **Run [the migration job](DATABASE.md) first.** Default gateway and
+   intake modes require verified identities. Only the explicit, isolated
+   `local` profile accepts synthetic identity headers and static intake
+   credentials. Use `guest` only on the isolated password-gated snapshot.
+   Restrict service ports, health endpoints and Kafka to authorized networks.
+2. **Configure the gateway.** Set `COGNITO_ISSUER_URI`, `COGNITO_CLIENT_ID` and
+   `COGNITO_HOSTED_UI_DOMAIN` for the intended environment. Use HTTPS origins
+   under your control. Leave `COGNITO_JWK_SET_URI` unset to derive it from the
+   issuer unless a trusted alternative is required. Keep subjects stable and
+   prevent users from writing `custom:customer_id` or assigning their own
+   groups. The gateway verifies signature, issuer, expiry, audience, token use,
+   tenant and subject. The public console config contains no client secret.
+3. **Protect ingestion.** Follow [source enrollment](SOURCES.md).
+   Verify exclusive source ownership, generate a credential bound to that
+   source, provision the collector and confirm the binding at intake. Use
+   authenticated, encrypted connections. Never share or reuse credentials.
+4. **Check the edge.** Terminate TLS at a trusted edge and protect every
+   internal hop. The AWS gateway rate limiter reads `X-Client-IP`. The proxy
+   must overwrite this header with its observed address and prevent direct
+   access to the origin. Keep request and response bodies, authentication
+   headers, OIDC callback parameters, operator reasons and search terms out
+   of proxy logs. Bypass shared caches for the API and callback.
+5. **Isolate storage.** Use verified TLS for database connections and limit
+   Kafka permissions by producer, consumer group and topic. The AWS profile
+   uses MSK IAM. Treat the raw, enriched and dead-letter topics as customer
+   data. Confirm bucket versioning, encryption, Object Lock, retention and
+   writer permissions separately. The application cannot establish these
+   controls by naming a bucket.
+6. **Review every destination.** Use [delivery approvals](DELIVERY.md)
+   for the exact Slack webhook or email recipient list per customer.
+   A missing approval blocks sending. Log-only mode disables sending.
+   Keep the trusted HTTPS console origin separate from customer input.
+
+## Tenant isolation and access records
+
+The [gateway security chain](../services/api-gateway-service/src/main/java/com/auditflow/gateway/security/SecurityConfig.java)
+ignores dev identity headers in enforced mode. An operator requesting another
+customer supplies one `X-Acting-Customer-Id` and one `X-Acting-Reason` header.
+The reason is percent-encoded UTF-8, up to 200 characters after decoding and
+normalization. Use a short ticket reference. The customer sees this text.
+Only ordinary GET and HEAD reads are permitted in that scope. The gateway
+rejects report downloads even when the caller is an Admin at home.
+
+[RequestScope](../services/api-gateway-service/src/main/java/com/auditflow/gateway/controllers/RequestScope.java)
+writes the access record before returning another customer's ID. If logging
+fails, access fails. Repeated views of the same path by the same operator for
+the same reason within a UTC hour share one entry and a count. Report downloads
+are recorded when requested, even if the transfer later fails. Rule changes
+and their history commit together. The customer sees a generic operator name.
+The database retains the actual subject and may hold an email or username.
+Ordinary reads by a customer's own users fall outside this access log.
+
+[TenantJdbc](../services/api-gateway-service/src/main/java/com/auditflow/gateway/data/TenantJdbc.java)
+uses the `auditflow_tenant` role and a transaction-local customer setting.
+Repository queries also bind the customer ID. The
+[row policies](../shared/common-lib/src/main/resources/db/migration/V4__tenant_isolation.sql)
+limit damage from a missing filter. The runtime login owns no tables.
+The gateway uses narrow functions for grant checks, support records and
+platform aggregates. Test with the real service roles whenever changing
+policies. A custom PostgreSQL setting is writable by a session. Only bind
+a verified customer through the trusted gateway. These policies guard
+against missing filters and pooled state, not arbitrary control of that process.
+
+### Check ownership before upgrading to V7
+
+Run this count as a database owner on an existing V6 database. A restricted
+tenant session can hide mismatches. Keep identifiers out of the output.
+
+```sql
+SELECT count(*) AS mismatched_rules
+FROM alert_history h
+LEFT JOIN alert_rules r ON r.customer_id = h.customer_id AND r.rule_id = h.rule_id
+WHERE h.rule_id IS NOT NULL AND r.rule_id IS NULL;
+```
+
+Stop the upgrade and investigate any nonzero result. Preserve the original
+records. [V7](../shared/common-lib/src/main/resources/db/migration/V7__alert_rule_ownership.sql)
+validates every live reference by customer and rule together. It fails on a
+mismatch. Deleting a rule clears only the rule ID, preserving the historical
+owner and snapshot. This syntax needs PostgreSQL 15 or later. The local
+stack uses 16. Plan for the table locks during constraint validation.
+
+## Data handling and retention
+
+- **Minimize before sending.** The agent and ingestion redact SQL literals.
+  Standalone `TRUE`, `FALSE` and `NULL` all become `?`, even in `IS NULL`.
+  This hides both boolean choices and explicit missing values. An odd
+  number of backslashes before a matching quote can change where a string
+  ends. Even a complete-looking query can be a truncated log in another
+  session mode. The agent, intake and replay replace that string and the
+  rest of the query with `?`. Later clauses can therefore be missing.
+  The MySQL collector still checks the original log row for possible
+  exports and audit configuration changes. A semicolon can start a new
+  statement with a different verb. Words in withheld literals or comments
+  can trigger this conservative classification. Only the redacted query
+  and a known action leave the classifier with the event type.
+  When the SQL dialect is unknown, intake and replay retain only text
+  both readings identify as code. PostgreSQL dollar strings or nested
+  comments can hide the opening quote of a MySQL value. The redacted
+  query may therefore omit part of the statement, including parameters.
+  The MySQL agent reads executable comments as SQL before delivery.
+  For unknown dialects, intake and replay replace everything from an
+  executable comment opener (`/*!` or `/*M!`) onward with `?`. An apparent
+  comment terminator can be part of a quoted value.
+  SQL identifiers, IDs, resources, actions and user agents may still identify
+  people. Never send passwords, tokens or unnecessary personal data. Intake
+  rejects nonempty `rawLog` values. Replay and dead-letter handling
+  remove excluded fields. Keep historical records protected separately.
+- **Coordinate changes to SQL redaction.** Pause intake and collectors,
+  drain outstanding publications and alert processing, and reconcile the
+  backlog before switching versions. Reapplying stricter rules can change
+  evidence bytes and digests. Keep historical objects and references intact.
+  If a replay no longer matches, withhold it for reconciliation. Never
+  attach a different digest to an earlier alert.
+- **Treat exports as sensitive.** Reports can include user IDs, resources and
+  IP addresses. Restrict download locations and delete copies according to
+  the customer's retention policy. Alert messages omit the query, resource,
+  IP address and user ID but include the customer ID, rule name and event
+  action. Keep those labels free of sensitive values.
+- **Protect the browser.** The console keeps OIDC state in per-tab session
+  storage. Same-origin scripts can access it. Keep the
+  [content security policy](../services/api-gateway-service/src/main/java/com/auditflow/gateway/security/ConsoleCsp.java)
+  restrictive and serve reviewed assets locally. The default console idle
+  timeout is 30 minutes with authentication enabled. Browser sign-out cannot
+  alone invalidate a copied bearer token. Revoke its grant if exposed. An expired
+  session drops the investigation filters on return to sign-in. URLs in
+  browser history and copied links may still include user or event IDs.
+  Keep customer work in separate browser profiles on shared devices.
+- **Protect the collector.** Use a dedicated MySQL instance per customer.
+  The collector assigns every captured event from the server-wide general
+  log to one customer, even when the connection URL selects a single schema.
+  Use a dedicated account with SELECT on
+  `mysql.general_log`, a persistent checkpoint and an HTTPS ingestion URL.
+  Restrict access to the original MySQL log and the agent volume. Permanently
+  refused events retain the redacted submission in
+  `<checkpoint>.quarantine.jsonl`. Treat that file as customer data. A full 10 MiB quarantine or a write failure holds the
+  checkpoint and requires intervention.
+- **Separate retention policies.** By default, Kafka topics retain seven
+  days and the enrichment purge removes event metadata older than 400 days.
+  Align `audit.ingestion.max-age` with `audit.retention.days`. Event deletion
+  adjusts counters. Pending publications delay removal. The purge keeps
+  restricted identity and digest references to prevent ID reuse. Protect
+  [publication receipts, quarantine and replay references](DATABASE.md#canonical-event-upgrade)
+  separately from alert history, access logs, S3 evidence, backups and
+  downloaded files. Define retention for each.
+
+## Verification and incident response
+
+Use synthetic tenants for checks. Verify the running deployment rejects a
+missing or invalid token, refuses a mismatched ingestion tenant and prevents
+a user reading another customer's records. Confirm operator reads require a
+reason, leave an entry and cannot change a rule in that scope. Test delivery
+with approved non-production destinations. Check the gateway and ingestion
+`SecurityConfigTest` classes, `CognitoJwtAuthTest`, `TenantJdbcTest`,
+`RuntimePrivilegesTest`, `AccessLogTest`, `SourceEnrollmentTest`,
+`IngestionApiTest` and `AlertingEndToEndTest`. A skipped
+Testcontainers suite leaves the corresponding integration checks unverified.
+
+The [Docker isolation test](../docker/stress/README.md) covers signed test
+identities, overlapping IDs, rejected writes, operator access receipts,
+dashboard totals, evidence hashes and exports. Its `--10m` preset uses 32
+synthetic customers and checks all 992 directed customer pairs.
+The `--10m-100` preset tests all 9,900 directed pairs across 100 customers.
+The fixture supplies each signed reader only the synthetic user tokens it
+needs. Readers receive no signing key and have no evidence volume mounted.
+
+Monitor consumer lag, dead-letter arrivals, conflicting event IDs, pending publications,
+oldest unsettled publication age, pending
+notifications and failed deliveries. Quotas and concurrency limits apply per
+instance. Size the total database connection budget across replicas. Never
+infer complete delivery from a green liveness probe.
+
+Check partition assignments as well as lag. A consumer assigned just one
+partition can report zero lag while five partitions are unattended. On a
+fresh cluster, let the upstream services declare the topics with retention
+and six partitions. If topic administration is disabled, provision all four
+topics explicitly before startup. The [local test](../docker/stress/run.sh)
+starts alerting first and verifies both consumer groups before ingestion.
+
+### Manage a growing queue
+
+Base Compose runs six enrichment workers, one per partition. The service default
+outside Compose remains two workers per instance. Each worker needs space
+for a batch, an evidence write and a database connection. Count all replicas
+before changing concurrency. Preserve the customer routing key and the order
+of the evidence, database and enriched-topic writes.
+
+The opt-in [throughput overlay](../docker/throughput.yml) is for a **fresh
+local broker**. It declares 24 raw partitions and 24 raw dead-letter
+partitions. The enriched topic and its dead-letter topic keep six each.
+Eight workers process up to 1,000 records per poll. The HTTP maximum
+remains 500. Check memory with representative payload sizes before
+selecting larger polls. The stress fixture uses small synthetic records.
+
+Do not apply the overlay to a running six-partition deployment. Changing
+the partition count can move a customer's future events ahead of earlier
+ones. Plan a controlled cutover with intake paused, consumers drained
+and offsets, evidence, rule ownership and alert counts reconciled first.
+Keep the original topics available for recovery.
+
+In this overlay the per-customer sustained rate is 6,000 events/s per
+ingestion instance, with a 20,000-event burst. The normal setting is
+2,000/s. For the overlay only, the sampler waits 100 ms between checks
+and allows 2,000 outstanding records per partition. Both configurations
+target 48,000 records in aggregate. This is a feedback target, not a
+guarantee for deployments with several ingestion replicas.
+
+Compose sets `AUDIT_INGESTION_BACKLOG_ENABLED=true`. Elsewhere the feedback
+loop is opt-in. Verify that the ingestion identity can read topic metadata,
+earliest and latest offsets, and committed offsets for the configured
+`audit.ingestion.backlog.group` (default `enrichment-service`). It never
+joins that group. Keep the producer's default UTF-8 keyed partitioning.
+
+By default the service waits 250 ms after the previous check ends.
+It reads the committed offsets before requesting end offsets so that a
+new commit cannot appear to be past the end of a stale snapshot.
+`audit.ingestion.backlog.max-per-partition` defaults to 8,000 records and
+must cover a full 500-event batch. Once capacity runs out, batches wait up
+to two seconds in arrival order. Each customer can have one batch waiting.
+Queue limits also reserve request memory for unrelated work. Reservations
+are local to each ingestion process. In-flight sends and other replicas
+can make the measured lag exceed the target.
+
+If no sample is available, or the last one is over ten seconds old, intake
+returns 429 for otherwise valid events. Check broker connectivity, group
+name and permissions. Clients must keep the same event IDs and timestamps
+and retry with jitter after the indicated delay. Monitor 429s, client retry
+age, event visibility, consumer lag and dead-letter counts together. A
+smaller Kafka backlog can mean a larger queue at the source.
+
+If retention has removed unprocessed records, a consumer can only restart
+at the earliest remaining offset. Check source receipts and evidence for
+gaps. A zero current lag cannot demonstrate delivery of expired records.
+
+### Suspected exposure
+
+For a suspected exposure, restrict the affected access path, revoke or
+rotate credentials, preserve restricted evidence and involve the incident
+owner. Record time ranges and opaque references in tickets. Keep customer
+payloads, credentials and report contents out of shared channels.

@@ -15,6 +15,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 
 /**
  * A stand-in for a Cognito user pool: an RSA signing key, a tiny HTTP
@@ -62,6 +63,9 @@ final class TestJwks {
                 .issueTime(Date.from(now))
                 .expirationTime(Date.from(now.plusSeconds(3600)))
                 .claim("token_use", "id")
+                .claim("custom:grant_version", "1")
+                .claim("auth_time", now.minusSeconds(30).getEpochSecond())
+                .claim("cognito:groups", List.of("customer-auditors"))
                 .claim("custom:customer_id", customerId);
     }
 

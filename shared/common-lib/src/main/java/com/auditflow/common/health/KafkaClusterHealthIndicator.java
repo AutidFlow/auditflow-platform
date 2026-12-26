@@ -5,8 +5,8 @@ import org.apache.kafka.clients.admin.DescribeClusterOptions;
 import org.apache.kafka.common.Node;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.actuate.health.Health;
-import org.springframework.boot.actuate.health.HealthIndicator;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.HealthIndicator;
 
 import java.time.Duration;
 import java.util.Collection;
@@ -48,12 +48,12 @@ public final class KafkaClusterHealthIndicator implements HealthIndicator, AutoC
     private final Duration timeout;
 
     /**
-     * @param clientProperties bootstrap servers plus any security settings,
-     *                         typically {@code KafkaAdmin#getConfigurationProperties()}
+     * @param adminProperties  how to reach and authenticate to the cluster,
+     *                         {@code KafkaConnection#adminProperties()}
      * @param timeout          how long one probe may take before it counts as DOWN
      */
-    public KafkaClusterHealthIndicator(Map<String, Object> clientProperties, Duration timeout) {
-        this(new AdminClusterProbe(clientProperties), timeout);
+    public KafkaClusterHealthIndicator(Map<String, Object> adminProperties, Duration timeout) {
+        this(new AdminClusterProbe(adminProperties), timeout);
     }
 
     KafkaClusterHealthIndicator(ClusterProbe probe, Duration timeout) {
@@ -86,18 +86,23 @@ public final class KafkaClusterHealthIndicator implements HealthIndicator, AutoC
     }
 
     /**
-     * Lazily creates one {@link Admin} and keeps it: the client reconnects
-     * on its own, so a failed probe does not need a new one. Creation is
-     * deferred so a service whose broker is not up yet still starts (and
-     * reports DOWN) instead of failing to boot.
+     * Keeps one {@link Admin} for as long as it works, and throws it away
+     * the moment a probe fails. An admin client left alone with no broker to
+     * talk to spins in the background until there is one; between two probes
+     * of a dead cluster nobody needs it to. The next probe starts from the
+     * bootstrap address again, which is also what finds a cluster whose
+     * brokers have all been replaced.
+     *
+     * <p>Creation is deferred so a service whose broker is not up yet still
+     * starts (and reports DOWN) instead of failing to boot.
      */
     static final class AdminClusterProbe implements ClusterProbe {
 
         private final Map<String, Object> properties;
         private Admin admin;
 
-        AdminClusterProbe(Map<String, Object> clientProperties) {
-            Map<String, Object> props = new HashMap<>(Objects.requireNonNull(clientProperties, "clientProperties"));
+        AdminClusterProbe(Map<String, Object> adminProperties) {
+            Map<String, Object> props = new HashMap<>(Objects.requireNonNull(adminProperties, "adminProperties"));
             // Visible broker-side as its own client, so a flood of probes is
             // never mistaken for a misbehaving producer or consumer.
             props.putIfAbsent("client.id", "auditflow-health");
@@ -110,15 +115,24 @@ public final class KafkaClusterHealthIndicator implements HealthIndicator, AutoC
                 admin = Admin.create(properties);
             }
             int timeoutMs = (int) Math.min(Integer.MAX_VALUE, timeout.toMillis());
-            return admin.describeCluster(new DescribeClusterOptions().timeoutMs(timeoutMs))
-                    .nodes()
-                    .get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            try {
+                return admin.describeCluster(new DescribeClusterOptions().timeoutMs(timeoutMs))
+                        .nodes()
+                        .get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            } catch (Exception e) {
+                discard(Duration.ZERO);
+                throw e;
+            }
         }
 
         @Override
         public synchronized void close() {
+            discard(Duration.ofSeconds(5));
+        }
+
+        private void discard(Duration grace) {
             if (admin != null) {
-                admin.close(Duration.ofSeconds(5));
+                admin.close(grace);
                 admin = null;
             }
         }

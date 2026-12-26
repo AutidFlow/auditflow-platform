@@ -1,0 +1,31 @@
+package com.auditflow.agent.collector;
+
+import java.time.Instant;
+
+/**
+ * Whether the server writes its log where the agent reads it. Somebody who
+ * switches the log off is exactly who you want to hear about, so a change of
+ * this is an event of its own.
+ *
+ * @param recording whether what the sessions do ends up in the log
+ * @param settings  the settings that decide it, for people to read
+ * @param changedAt when somebody last set one of them on the running server, null when nobody did or it is not known.
+ *                  This gives away a log that was off and on again between two polls
+ */
+record LogState(boolean recording, String settings, Instant changedAt) {
+
+    /** @param before what was reported last, or null when nothing ever was */
+    boolean isNewsAfter(LogState before) {
+        if (before == null) {
+            return !recording;
+        }
+        if (!before.recording) {
+            return recording || !settings.equals(before.settings) || changedAfter(before);
+        }
+        return !recording || !settings.equals(before.settings) || changedAfter(before);
+    }
+
+    boolean changedAfter(LogState before) {
+        return changedAt != null && (before == null || !changedAt.equals(before.changedAt));
+    }
+}

@@ -1,96 +1,81 @@
 package com.auditflow.ingestion.security;
 
+import com.auditflow.common.web.ApiError;
+import com.auditflow.common.web.RequestPaths;
+import com.auditflow.ingestion.intake.Source;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.beans.factory.annotation.Value;
-import org.springframework.http.MediaType;
-import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
-import org.springframework.web.util.UrlPathHelper;
 
 import java.io.IOException;
+import java.sql.SQLException;
+import java.util.Collections;
 import java.util.Optional;
+import java.util.Set;
 
 /**
- * Authenticates an event source by its X-Audit-Token header and records
- * <em>which tenant</em> that token belongs to, as a request attribute the
- * controller reads.
+ * Lets a request in when its {@code X-Audit-Token} is one of ours, and tells
+ * the controllers which tenant that token belongs to.
  *
- * <p>That second half is the point. The token used to be one shared secret,
- * so it proved only that the caller was some known source - and any source
- * could then post events under any customerId. Now a token names its tenant
- * and {@code SchemaValidator} refuses an event claiming a different one.
- *
- * <p>No tokens configured = open, for local development only. ALWAYS set
- * audit.ingestion.tokens anywhere the endpoint is reachable by anything you
- * do not control, or anyone can forge audit evidence.
- *
- * <p>The health probes ({@code /actuator/health/**}) are the one exception:
- * ECS and the load balancer present no token, and a 401 there would mark
- * every correctly-secured task unhealthy and cycle it forever. Health is
- * the only actuator endpoint exposed and it never shows details, so an
- * unauthenticated "UP" is all a caller learns.
+ * <p>The health probes are the exception: ECS presents no token, and a 401
+ * would mark every correctly secured task unhealthy and replace it forever.
+ * They are the only actuator endpoints exposed and never show details, so
+ * "UP" is all a caller learns. They are matched whole. A prefix would also
+ * exempt {@code /actuator/health/../../api/v1/events}, and whether that
+ * reaches the API is then up to two other components agreeing on a path.
  */
-@Component
-public class IngestTokenFilter extends OncePerRequestFilter {
+public final class IngestTokenFilter extends OncePerRequestFilter {
 
-    private static final Logger log = LoggerFactory.getLogger(IngestTokenFilter.class);
+    /** The {@link Source} of the request. Required by every controller, so one this filter missed fails. */
+    public static final String SOURCE_ATTRIBUTE = "auditflow.ingestion.source";
 
-    public static final String TOKEN_HEADER = "X-Audit-Token";
+    static final String TOKEN_HEADER = "X-Audit-Token";
 
-    /** Request attribute holding the tenant the presented token belongs to. */
-    public static final String TENANT_ATTRIBUTE = "auditflow.ingestion.tenant";
+    private static final Set<String> PROBES =
+            Set.of("/actuator/health", "/actuator/health/liveness", "/actuator/health/readiness");
 
-    private final TenantTokens tokens;
+    private final SourceAuthority tokens;
 
-    @Autowired
-    public IngestTokenFilter(@Value("${audit.ingestion.tokens:}") String tokensSpec) {
-        this(TenantTokens.parse(tokensSpec));
-    }
-
-    IngestTokenFilter(TenantTokens tokens) {
+    IngestTokenFilter(SourceAuthority tokens) {
         this.tokens = tokens;
-        if (tokens.isOpen()) {
-            log.warn("audit.ingestion.tokens is empty: the ingestion endpoint is OPEN and events are "
-                    + "accepted for any customerId. Local development only.");
-        } else {
-            log.info("Ingestion tokens configured for {} tenant(s): {}",
-                    tokens.tenants().size(), tokens.tenants());
-        }
     }
 
-    /**
-     * Decoded path, as the controllers are routed: the raw URI would let
-     * {@code /%61ctuator/health} through the token check for nothing (it is
-     * not an event endpoint), but comparing decoded is the rule everywhere
-     * else in this codebase and one rule is easier to keep right than two.
-     */
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        String path = UrlPathHelper.defaultInstance.getPathWithinApplication(request);
-        return path.equals("/actuator/health") || path.startsWith("/actuator/health/");
+        return PROBES.contains(RequestPaths.decoded(request));
     }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain chain) throws ServletException, IOException {
-        if (tokens.isOpen()) {
-            chain.doFilter(request, response);
+        var credentials = Collections.list(request.getHeaders(TOKEN_HEADER));
+        Optional<Source> source;
+        try {
+            source = credentials.size() > 1 ? Optional.empty() : tokens.resolve(request.getHeader(TOKEN_HEADER));
+        } catch (SQLException unavailable) {
+            ApiError.of("unavailable", "source authorization unavailable").send(response, 503);
             return;
         }
-        Optional<String> tenant = tokens.resolve(request.getHeader(TOKEN_HEADER));
-        if (tenant.isEmpty()) {
-            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
-            response.getWriter().write("{\"error\":\"unauthorized\"}");
+        if (source.isEmpty()) {
+            ApiError.of("unauthenticated", "send a valid token in the " + TOKEN_HEADER + " header")
+                    .send(response, HttpServletResponse.SC_UNAUTHORIZED);
             return;
         }
-        request.setAttribute(TENANT_ATTRIBUTE, tenant.get());
+        Source verified = source.get();
+        if (!matches(request, "X-Audit-Instance", verified.mysqlInstance(), verified.mysqlInstance() != null)
+                || !matches(request, "X-Audit-Source", verified.sourceId(), verified.mysqlInstance() != null)
+                || !matches(request, "X-Audit-Customer", verified.tenant(), verified.mysqlInstance() != null)) {
+            ApiError.of("forbidden", "source binding does not match the credential").send(response, 403);
+            return;
+        }
+        request.setAttribute(SOURCE_ATTRIBUTE, verified);
         chain.doFilter(request, response);
+    }
+
+    private static boolean matches(HttpServletRequest request, String name, String expected, boolean required) {
+        var headers = Collections.list(request.getHeaders(name));
+        return headers.isEmpty() ? !required : headers.size() == 1 && headers.get(0).equals(expected);
     }
 }

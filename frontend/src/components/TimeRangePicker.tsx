@@ -58,13 +58,19 @@ export default function TimeRangePicker() {
         className={`chip${range.key === 'custom' ? ' active' : ''}`}
         aria-pressed={range.key === 'custom'}
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
+        onClick={() => {
+          setProblem(null);
+          setFrom(toInputValue(range.from));
+          setTo(toInputValue(range.to));
+          setOpen(v => !v);
+        }}
       >
         {range.key === 'custom' ? range.label : 'Custom'}
       </button>
       {open && (
         <form
           className="range-custom card"
+          onKeyDown={e => { if (e.key === 'Escape') setOpen(false); }}
           onSubmit={(e) => {
             e.preventDefault();
             apply();

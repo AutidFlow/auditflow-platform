@@ -1,0 +1,50 @@
+# Enroll and operate event sources
+
+Use one permanent source ID per customer integration. A source ID and a MySQL server UUID each belong to one enrollment for their lifetime. A customer's separate integrations need separate credentials. The customer and event ID still form the event identity, so API integrations must coordinate their event ID namespaces.
+
+## Before accepting events
+
+1. Pause intake and stop collectors. Preserve checkpoints and quarantine files. Apply the shared migrations, including V11 for enrollment and V12 for event attribution, with the migration identity. Verify the source registry exists on the writable primary.
+2. Provision a restricted login with only the `auditflow_ingestion` workload role. Supply `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and `SPRING_DATASOURCE_PASSWORD` to ingestion through the deployment secret store. Use the PostgreSQL primary endpoint with authenticated TLS. Do not use a replica or an eventually consistent routing layer.
+3. Verify ownership using the approved source inventory. For MySQL, compare `SELECT @@global.server_uuid` against the inventory. Verify that **every schema and every principal** on the server belongs to the same customer or an authorized system service. The general log spans the whole server. A database name or server UUID alone cannot prove sole tenancy. Refuse shared or unverified servers. Recheck this fact before any tenancy change, restore or replacement. Cloned instances must have distinct UUIDs.
+4. As the trusted provisioning identity, insert one row into `ingestion_sources` with `source_id`, `customer_id`, `kind` and a non-sensitive approval reference in `approval_ref`. For an API use `kind = 'api'`. For an approved MySQL source use `kind = 'mysql'`, `dedicated = true` and its verified UUID in `mysql_instance`. The runtime role has no direct access to these rows.
+5. Call `issue_ingestion_credential(source_id, 0)` from a trusted provisioning transaction. Store the returned credential ID for revocation. Deliver the token directly to the source secret store using a secure client with result logging disabled. Never copy tokens to terminal output, tickets, repository files, diagnostics or general-purpose logs. The registry persists only a SHA-256 verifier. A lost token requires replacement.
+6. Start ingestion with the default secure mode. Confirm readiness and make one synthetic request through each replica before enabling traffic. Check event attribution, rejected foreign claims and redaction. Stop if any check fails. After upgrading, verify no old instances accepting static credentials remain reachable.
+
+## Synthetic intake
+
+The local Docker demo uses the explicit `local` Spring profile with public synthetic credentials and isolated storage. Static token maps are confined to that mode. Open intake additionally requires `audit.ingestion.allow-open=true`. Never point these modes at real infrastructure. Do not mix the local profile with another profile.
+
+Start a fresh [Compose project](../docker-compose.yml) with its own Kafka volume. Keep the default `audit-events` topic, leave MSK IAM disabled and use a single broker at `kafka:19092` inside Compose or `localhost:9092` on the host. Testcontainers may advertise a mapped port on `localhost`, `127.0.0.1` or `host.docker.internal`. Before creating the topic or producer, ingestion checks that the broker advertises that exact endpoint and the dedicated demo KRaft cluster ID. The [signed test stack](../docker/stress/compose.yml) has a different ID.
+
+Stop intake if the broker is unavailable at startup or verification fails. Check the selected profile, listener, project and volume. Older Kafka volumes retain their original IDs. Preserve them and start a separate fresh project for synthetic data. Never relabel, reformat or delete an existing volume to pass the check. The ID is public and guards against configuration mistakes. Isolate the network and downstream services, prevent listener replacement and restart ingestion after any broker change to repeat verification.
+
+The demo also provisions a read-only marker for the collector in `auditflow_fixture.synthetic_source` on its disposable MySQL server. Each local page requires exactly one row with the configured synthetic customer and that server's UUID on the same connection used to read the general log. The local intake URL must use a loopback address or the isolated Compose service `http://ingestion-service:8081`. The marker guards against configuration mistakes. Never grant the collector or demo shop account permission to change it. If it is missing or mismatched, preserve the existing volume and start a fresh, isolated demo. Never mark an ordinary source for local collection.
+
+## MySQL collector
+
+Set `AGENT_CUSTOMER_ID`, `AGENT_SOURCE_ID` and `AGENT_MYSQL_INSTANCE` from the enrollment. Supply `AGENT_INGESTION_TOKEN` and the read-only MySQL account through the secret store. Use an authenticated HTTPS ingestion URL and a verified TLS MySQL connection. Enrolled collectors require HTTPS even on loopback. Grant the database account only the read access needed for the general log. Use a private, persistent volume per enrollment for `AGENT_CHECKPOINT_FILE` and its adjacent quarantine.
+
+The collector preflights the binding at `GET /api/v1/source/verify`. A 204 confirms the credential, customer, source and instance. It verifies the server on the session used to read the log. Ingestion checks the binding again on every publish. The collector rechecks approval before moving the checkpoint, even on an empty page. A refusal or registry outage holds the cursor for retry. A server identity mismatch stops collection.
+
+The token goes in `X-Audit-Token`. MySQL requests also send `X-Audit-Customer`, `X-Audit-Source` and `X-Audit-Instance`. The verified enrollment determines the recorded source ID. A conflicting customer or source rejects the entire batch with 403. Nonempty `rawLog` is a field validation error for that item. New source clients should omit it. SQL literal redaction runs before publication. Approved identifiers, resource names and other permitted fields can still contain personal data. Apply source-side minimization.
+
+## Check event attribution
+
+Open the event or its linked alert in the console and compare **Source ID** with the enrollment. The detail APIs return it as `context.sourceId`. A rule such as `sourceId == 'mysql-eu'` uses the recorded source in both previews and live matching. Evidence reports append a `source_id` column to CSV and show `source=` before the evidence pointer in text.
+
+Older events without attribution keep a null source. The console displays **Not recorded**, the CSV cell is empty and the text report shows `source=-`. Do not infer historical ownership from a current credential.
+
+## Rotation and withdrawal
+
+- Credentials expire after 90 days. Rotate early. Call `issue_ingestion_credential(source_id, overlap_seconds)` again with a short overlap between 0 and 86400 seconds. Only the immediately preceding active credential may overlap. Both credentials share one source and the customer's existing per-replica quota.
+- Deploy the replacement to the source and verify receipt. Revoke the previous credential by setting its `revoked_at` to the current timestamp using its credential ID. For urgent revocation, skip overlap. Disable the entire source by setting its `retired_at` timestamp before any ownership change. Retirement is permanent.
+- Acknowledge changes only after the provisioning transaction commits on the primary. Subsequent requests resolve grants directly there. Requests already authorized may complete. Verify withdrawal on every replica. Record commit time, first denial per replica and upstream administrative delay separately. Unknown, withdrawn and expired credentials receive 401. A registry outage returns 503. Pause traffic if replicas disagree.
+
+## Checkpoint migration and recovery
+
+Do not silently reuse an old or unbound checkpoint. The collector now binds the cursor to the customer, source and actual MySQL server. Event IDs include the source and instance to avoid collisions. This changes the ID namespace for rows replayed from a previous release.
+
+Before upgrading, drain the old collector, pause writes at a verified boundary and preserve its final receipt, checkpoint and log. Start the enrolled collector with a **fresh checkpoint path** only after verifying that boundary. With writes still paused, confirm the first durable checkpoint and then resume writes. If the boundary cannot be established, hold the collector. Reconcile the retained log and evidence, agree on a replay window and account for any duplicates before resuming. A changed or damaged checkpoint requires the same process. Never delete prior evidence or silently discard a backlog.
+
+On rollback, stop the affected source, revoke its credentials and preserve both old and new checkpoints. Keep migrations and evidence intact. Restore only a compatible secure build, then revalidate enrollment and replay boundaries. Never re-enable static tokens or open intake to restore availability.

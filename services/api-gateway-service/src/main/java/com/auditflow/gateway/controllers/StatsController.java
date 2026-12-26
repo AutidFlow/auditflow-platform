@@ -39,6 +39,6 @@ public class StatsController {
                        @RequestParam(name = "from", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant from,
                        @RequestParam(name = "to", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant to) {
         TimeWindow window = TimeWindow.resolve(from, to, DEFAULT_WINDOW, TimeWindow.MAX_LENGTH);
-        return repository.stats(scope.customerId(request), window);
+        return repository.stats(scope.customerId(request), window.from(), window.to());
     }
 }

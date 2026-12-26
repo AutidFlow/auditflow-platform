@@ -1,12 +1,15 @@
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import Evidence from './Evidence';
+import { useAuth } from '../auth/AuthContext';
+import { customerAccess } from '../auth/access';
 import { fetchAuditLog } from '../api/client';
-import type { AuditLogDetail } from '../api/types';
+import { EVENT_TYPES, type AuditLogDetail } from '../api/types';
 import ControlChips from '../components/ControlChips';
 import ErrorBanner from '../components/ErrorBanner';
 import RiskBadge from '../components/RiskBadge';
 import Skeleton from '../components/Skeleton';
 import { useAsync } from '../hooks/useAsync';
-import { channels, undelivered } from '../util/channels';
+import { deliverySummary } from '../util/channels';
 import { formatDateTime, humanize, relativeTime } from '../util/format';
 import { spelStringLiteral } from '../util/spel';
 import { rangeQuery } from '../util/timeRange';
@@ -19,6 +22,8 @@ import { rangeQuery } from '../util/timeRange';
  */
 export default function EventDetail({ eventId }: { eventId: string }) {
   const { data, error, loading, reload } = useAsync<AuditLogDetail>(() => fetchAuditLog(eventId), [eventId]);
+  const { me } = useAuth();
+  const { canPreview, canManage } = customerAccess(me);
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const link = rangeQuery(params);
@@ -28,17 +33,20 @@ export default function EventDetail({ eventId }: { eventId: string }) {
   const e = data.event;
 
   function createRule() {
-    const draft = new URLSearchParams();
-    draft.set('new', '1');
-    draft.set('eventType', e.eventType);
-    if (e.riskLevel) draft.set('riskThreshold', e.riskLevel);
-    if (e.action) draft.set('condition', `action == ${spelStringLiteral(e.action)}`);
-    draft.set('name', `${humanize(e.action ?? e.eventType)} on ${e.resource ?? 'any resource'}`);
-    for (const key of ['range', 'from', 'to']) {
-      const v = params.get(key);
-      if (v) draft.set(key, v);
-    }
-    navigate(`/rules?${draft.toString()}`);
+    // Notifications include the rule name. Suggest only a known event type.
+    const type = EVENT_TYPES.find(value => value === e.eventType);
+    // Resource names and actions must stay out of URLs and request logs.
+    navigate(`/rules${link}`, {
+      state: {
+        customerId: me?.customerId,
+        ruleDraft: {
+          eventType: e.eventType,
+          riskThreshold: e.riskLevel ?? '',
+          conditionExpression: e.action ? `action == ${spelStringLiteral(e.action)}` : '',
+          name: type ? `${humanize(type)} alert` : 'Event alert',
+        },
+      },
+    });
   }
 
   return (
@@ -73,19 +81,21 @@ export default function EventDetail({ eventId }: { eventId: string }) {
         </dd>
       </dl>
 
+      <Evidence context={data.context} />
       <h3>Alerts raised</h3>
       {data.alerts.length === 0 && <p className="muted small">No rule fired on this event.</p>}
       {data.alerts.length > 0 && (
         <ul className="plain-list">
           {data.alerts.map((a) => {
-            const missed = undelivered(a.ruleChannels, a.notifiedChannels);
+            const { label, confirmed, unconfirmed } = deliverySummary(a);
             return (
               <li key={a.alertId} className="row-line">
                 <div>
                   <Link to={`/alerts/${encodeURIComponent(a.alertId)}${link}`}>{a.ruleName ?? 'Deleted rule'}</Link>
                   <div className="muted small">
-                    {channels(a.notifiedChannels).length > 0 ? `sent to ${channels(a.notifiedChannels).join(', ')}` : 'not delivered'}
-                    {missed.length > 0 && <span className="badge badge-warn"> not delivered: {missed.join(', ')}</span>}
+                    {label}
+                    {confirmed.length > 0 && <span> Confirmed · {confirmed.join(', ')}</span>}
+                    {unconfirmed.length > 0 && <span className="badge badge-warn"> Unconfirmed · {unconfirmed.join(', ')}</span>}
                   </div>
                 </div>
                 <span className="muted small nowrap">{relativeTime(a.triggeredAt)}</span>
@@ -95,11 +105,11 @@ export default function EventDetail({ eventId }: { eventId: string }) {
         </ul>
       )}
 
-      <div className="actions">
+      {canPreview && <div className="actions">
         <button type="button" className="btn" onClick={createRule}>
-          Create rule from this event
+          {canManage ? 'Create rule from this event' : 'Test a rule from this event'}
         </button>
-      </div>
+      </div>}
     </>
   );
 }

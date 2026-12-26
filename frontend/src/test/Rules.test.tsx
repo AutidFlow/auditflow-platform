@@ -1,8 +1,8 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import type { AlertRule } from '../api/types';
-import { ALERTS, OPERATOR, bodyOf, headersOf, jsonResponse, noContent, renderApp } from './helpers';
+import { ALERTS, ANALYST, AUDITOR, OPERATOR, RESISTANCE, bodyOf, headersOf, jsonResponse, noContent, renderApp } from './helpers';
 
 const LOGIN: AlertRule = {
   ruleId: 'r-1',
@@ -18,6 +18,50 @@ const LOGIN: AlertRule = {
 const EXPORTS: AlertRule = { ...LOGIN, ruleId: 'r-2', name: 'Exports', description: null, eventType: null, riskThreshold: null, conditionExpression: null, enabled: false, notificationChannels: [] };
 
 describe('rules', () => {
+  it.each([
+    AUDITOR, OPERATOR, { ...RESISTANCE, permissions: undefined },
+    { ...RESISTANCE, permissions: 'PREVIEW_RULES,MANAGE_RULES' },
+  ])('reads rules without opening or validating a bookmarked draft for a viewer %#', async me => {
+    const { fetchMock } = renderApp('/rules?new=1&condition=anomalous', {
+      'GET /api/v1/me': () => jsonResponse(me),
+      'GET /api/v1/alert-rules': () => jsonResponse([LOGIN]),
+      'GET /api/v1/alerts': () => jsonResponse([]),
+    });
+    expect(await screen.findByRole('table', { name: 'Alert rules' })).toHaveTextContent(LOGIN.name);
+    expect(screen.getByText(/Read-only access/)).toBeVisible();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByRole('button', { name: /New rule|Edit|Delete|Preview|Test a rule/ })).toBeNull();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method)).toBe(true);
+  });
+
+  it('lets analysts validate and dry-run bookmarked drafts and preview existing rules without saving', async () => {
+    const user = userEvent.setup();
+    const { fetchMock } = renderApp('/rules?new=1&eventType=DATA_EXPORT&condition=anomalous', {
+      'GET /api/v1/alert-rules': () => jsonResponse([EXPORTS]),
+      'GET /api/v1/alerts': () => jsonResponse([]),
+      'POST /api/v1/alert-rules/validate': () => jsonResponse({ valid: true }),
+      'POST /api/v1/alert-rules/dry-run': () => jsonResponse({ matched: 1, scanned: 2, sample: [], complete: true }),
+    }, { me: ANALYST });
+    const dialog = await screen.findByRole('dialog', { name: 'Test a rule' });
+    expect(within(dialog).getByLabelText('Event type')).toHaveValue('DATA_EXPORT');
+    expect(within(dialog).getByText('sourceId')).toBeVisible();
+    expect(await within(dialog).findByText('Condition is valid.')).toBeVisible();
+    expect(screen.queryByRole('button', { name: /Delete|Edit|Create rule|Save changes|New rule/ })).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(within(dialog).queryByText(/synthetic/i)).toBeNull();
+    fireEvent.submit(dialog.querySelector('form')!);
+    await user.click(within(dialog).getByRole('button', { name: 'Dry run' }));
+    expect(await within(dialog).findByText(/Would have matched/)).toBeVisible();
+    await user.click(within(dialog).getByRole('button', { name: 'Done' }));
+    await user.click(screen.getByRole('button', { name: 'Preview' }));
+    const existing = screen.getByRole('dialog', { name: 'Test a rule' });
+    expect(existing).toHaveTextContent('Exports · Preview only');
+    fireEvent.submit(existing.querySelector('form')!);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method).map(([url]) => String(url).split('?')[0]))
+      .toEqual(['/api/v1/alert-rules/validate', '/api/v1/alert-rules/dry-run']);
+  });
+
   it('lists the rules with their criteria, channels and last firing', async () => {
     renderApp('/rules?range=7d', {
       'GET /api/v1/alert-rules': () => jsonResponse([LOGIN, EXPORTS]),
@@ -90,6 +134,7 @@ describe('rules', () => {
         jsonResponse({
           from: url.searchParams.get('from'),
           to: url.searchParams.get('to'),
+          complete: false,
           scanned: 1284,
           matched: 12,
           sample: [{ eventId: 'e-1', userId: 'boris', sessionId: null, occurredAt: '2026-09-07T10:00:00Z', eventType: 'AUTH_EVENT', resource: 'login', action: 'LOGIN_FAILURE', riskLevel: 'HIGH', anomalous: false, controls: null }],
@@ -118,6 +163,7 @@ describe('rules', () => {
     expect(validations.length).toBeLessThan(10);
 
     await user.click(within(dialog).getByRole('button', { name: 'Dry run' }));
+    expect(await within(dialog).findByText(/Partial scan since/)).toBeVisible();
     expect(await within(dialog).findByText(/Would have matched/)).toHaveTextContent('Would have matched 12 of 1,284 events.');
     expect(within(dialog).getByRole('table', { name: 'Sample of matching events' })).toBeInTheDocument();
     expect(within(dialog).getByText('LOGIN_FAILURE')).toBeInTheDocument();
@@ -218,7 +264,7 @@ describe('rules', () => {
     renderApp(
       "/rules?new=1&eventType=DATA_EXPORT",
       {
-        'GET /api/v1/me': (_url, init) => jsonResponse({ ...OPERATOR, actingAs: headersOf(init)['x-acting-customer-id'] ?? null, actingAsName: 'Acme Corp' }),
+        'GET /api/v1/me': (_url, init) => jsonResponse({ ...RESISTANCE, roles: ['USER', 'ADMIN', 'OPERATOR'], actingAs: headersOf(init)['x-acting-customer-id'] ?? null, actingAsName: 'Acme Corp' }),
         'GET /api/v1/alert-rules': () => jsonResponse([LOGIN]),
         'GET /api/v1/alerts': () => jsonResponse([]),
       },

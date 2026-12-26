@@ -1,0 +1,2 @@
+# RuntimeGuard enforces the dedicated guest capability on every connection.
+# The isolated guest still requires explicit audit.auth.enabled=false.

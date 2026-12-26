@@ -46,7 +46,7 @@ class RateLimitFilterTest {
         assertThat(limited.getStatus()).isEqualTo(429);
         assertThat(limited.getHeader("Retry-After")).isEqualTo("1");
         assertThat(limited.getHeader("X-RateLimit-Remaining")).isEqualTo("0");
-        assertThat(limited.getContentAsString()).contains("rate limit exceeded");
+        assertThat(limited.getContentAsString()).contains("\"error\":\"rate_limited\"");
         verify(chain, times(2)).doFilter(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
 
         // a different client is unaffected

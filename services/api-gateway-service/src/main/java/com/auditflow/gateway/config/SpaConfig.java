@@ -4,11 +4,13 @@ import com.auditflow.gateway.security.SpaRoutes;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.CacheControl;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import org.springframework.web.servlet.resource.PathResourceResolver;
 
 import java.io.IOException;
+import java.time.Duration;
 
 /**
  * Serves the console. The Maven {@code frontend} profile copies the Vite
@@ -22,6 +24,10 @@ import java.io.IOException;
  * an unmatched path under either prefix stays a 404 rather than becoming a
  * page - a typo in an API URL must not return HTML with a 200. A path with
  * a dot that does not exist is a 404 for the same reason.
+ *
+ * <p>Vite puts a hash of the content in the name of everything under
+ * {@code /assets}, so a browser may keep those for good. The shell names
+ * them, so it is checked on every visit; that is how a release arrives.
  */
 @Configuration
 public class SpaConfig implements WebMvcConfigurer {
@@ -30,8 +36,12 @@ public class SpaConfig implements WebMvcConfigurer {
 
     @Override
     public void addResourceHandlers(ResourceHandlerRegistry registry) {
+        registry.addResourceHandler("/assets/**")
+                .addResourceLocations("classpath:/static/assets/")
+                .setCacheControl(CacheControl.maxAge(Duration.ofDays(365)).cachePublic().immutable());
         registry.addResourceHandler("/**")
                 .addResourceLocations("classpath:/static/")
+                .setCacheControl(CacheControl.noCache())
                 .resourceChain(true)
                 .addResolver(new PathResourceResolver() {
                     @Override

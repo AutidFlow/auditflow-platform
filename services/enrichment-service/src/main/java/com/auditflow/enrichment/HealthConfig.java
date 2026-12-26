@@ -2,11 +2,11 @@ package com.auditflow.enrichment;
 
 import com.auditflow.common.health.KafkaClusterHealthIndicator;
 import com.auditflow.common.health.KafkaListenersHealthIndicator;
+import com.auditflow.common.kafka.KafkaConnection;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
-import org.springframework.kafka.core.KafkaAdmin;
 
 import java.time.Duration;
 
@@ -18,7 +18,7 @@ import java.time.Duration;
  * {@code kafkaClusterHealthIndicator} is {@code kafkaCluster} (in
  * readiness - a dependency, never a reason to kill the task).
  *
- * <p>The cluster probe is built from {@code enrichmentKafkaAdmin}'s properties, so it
+ * <p>The cluster probe is built from {@link KafkaConnection}'s properties, so it
  * reaches the broker exactly as this service's own Kafka clients do - same
  * bootstrap servers, same MSK IAM settings under the {@code aws} profile.
  */
@@ -27,9 +27,9 @@ public class HealthConfig {
 
     @Bean(destroyMethod = "close")
     public KafkaClusterHealthIndicator kafkaClusterHealthIndicator(
-            KafkaAdmin enrichmentKafkaAdmin,
+            KafkaConnection kafka,
             @Value("${audit.health.kafka-timeout:3s}") Duration timeout) {
-        return new KafkaClusterHealthIndicator(enrichmentKafkaAdmin.getConfigurationProperties(), timeout);
+        return new KafkaClusterHealthIndicator(kafka.adminProperties(), timeout);
     }
 
     @Bean

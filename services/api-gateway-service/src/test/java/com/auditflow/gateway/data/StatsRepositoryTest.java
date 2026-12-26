@@ -3,23 +3,23 @@ package com.auditflow.gateway.data;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
-import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** The pure parts: which days a window covers, and the risk stack's fixed shape. */
+/** The pure parts: which days and hours a window touches, and that every risk level is there. */
 class StatsRepositoryTest {
 
     @Test
-    void daysAreUtcDaysAndTheEndIsExclusive() {
-        assertThat(StatsRepository.days(Instant.parse("2026-09-01T00:00:00Z"), Instant.parse("2026-09-04T00:00:00Z")))
-                .containsExactly(LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 2), LocalDate.of(2026, 9, 3));
+    void daysAndHoursAreUtcAndTheEndIsExclusive() {
+        assertThat(StatsRepository.every(ChronoUnit.DAYS, Instant.parse("2026-09-01T00:00:00Z"), Instant.parse("2026-09-04T00:00:00Z")))
+                .containsExactly(Instant.parse("2026-09-01T00:00:00Z"), Instant.parse("2026-09-02T00:00:00Z"), Instant.parse("2026-09-03T00:00:00Z"));
         // a window ending mid-day includes that day
-        assertThat(StatsRepository.days(Instant.parse("2026-09-01T23:00:00Z"), Instant.parse("2026-09-02T01:00:00Z")))
-                .containsExactly(LocalDate.of(2026, 9, 1), LocalDate.of(2026, 9, 2));
-        assertThat(StatsRepository.days(Instant.parse("2026-09-01T10:00:00Z"), Instant.parse("2026-09-01T11:00:00Z")))
-                .containsExactly(LocalDate.of(2026, 9, 1));
+        assertThat(StatsRepository.every(ChronoUnit.DAYS, Instant.parse("2026-09-01T23:00:00Z"), Instant.parse("2026-09-02T01:00:00Z")))
+                .containsExactly(Instant.parse("2026-09-01T00:00:00Z"), Instant.parse("2026-09-02T00:00:00Z"));
+        assertThat(StatsRepository.every(ChronoUnit.HOURS, Instant.parse("2026-09-01T10:30:00Z"), Instant.parse("2026-09-01T12:00:00Z")))
+                .containsExactly(Instant.parse("2026-09-01T10:00:00Z"), Instant.parse("2026-09-01T11:00:00Z"));
     }
 
     @Test

@@ -1,0 +1,30 @@
+{
+  "hitPolicy": "HIGHEST_RISK",
+  "rows": [
+    {
+      "name": "Audit settings were changed",
+      "when": "action == 'AUDIT_CONFIG_CHANGE'",
+      "risk": "CRITICAL", "anomalous": true
+    },
+    {
+      "name": "Data was exported",
+      "when": "type.name() == 'DATA_EXPORT'",
+      "risk": "HIGH", "anomalous": true
+    },
+    {
+      "name": "Privileges were changed",
+      "when": "type.name() == 'PERMISSION_CHANGE'",
+      "risk": "MEDIUM", "anomalous": false
+    },
+    {
+      "name": "Sign-in failed",
+      "when": "action == 'LOGIN_FAILURE'",
+      "risk": "MEDIUM", "anomalous": false
+    },
+    {
+      "name": "Schema or data was destroyed",
+      "when": "type.name() == 'DATABASE_QUERY' && (action == 'DROP' || action == 'TRUNCATE')",
+      "risk": "MEDIUM", "anomalous": false
+    }
+  ]
+}

@@ -1,123 +1,75 @@
 package com.auditflow.ingestion.api;
 
-import com.auditflow.common.model.AuditEvent;
-import com.auditflow.ingestion.adapters.KafkaProducerAdapter;
-import com.auditflow.ingestion.adapters.PublishFailedException;
+import com.auditflow.common.web.ApiError;
+import com.auditflow.ingestion.intake.EventIntake;
+import com.auditflow.ingestion.intake.Receipt;
+import com.auditflow.ingestion.intake.Source;
+import com.auditflow.ingestion.intake.Submission;
 import com.auditflow.ingestion.security.IngestTokenFilter;
-import com.auditflow.ingestion.validation.SchemaValidator;
-import com.auditflow.ingestion.validation.TenantMismatchException;
-import jakarta.validation.Valid;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestAttribute;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.time.Duration;
-import java.time.Instant;
-import java.util.Map;
+import java.io.InputStream;
+import java.util.List;
+import java.util.function.Function;
 
+/**
+ * Where sources post their events, one or up to 500 at a time. The two
+ * endpoints differ in the shape of the body and of the answer and in nothing
+ * else: one event is a batch of one.
+ *
+ * <p>A success means Kafka has the events. Anything else means the source
+ * still owns them: 503 and 429 say when to send the same request again,
+ * which is always safe.
+ */
 @RestController
-@RequestMapping("/api/v1/events")
-public class EventIngestionController {
+@RequestMapping(path = "/api/v1/events", consumes = MediaType.APPLICATION_JSON_VALUE)
+class EventIngestionController {
 
-    private static final Logger log = LoggerFactory.getLogger(EventIngestionController.class);
+    private final InFlight inFlight;
+    private final EventIntake intake;
+    private final IngestionMetrics metrics;
 
-    private final SchemaValidator schemaValidator;
-    private final KafkaProducerAdapter kafkaProducerAdapter;
-
-    public EventIngestionController(SchemaValidator schemaValidator, KafkaProducerAdapter kafkaProducerAdapter) {
-        this.schemaValidator = schemaValidator;
-        this.kafkaProducerAdapter = kafkaProducerAdapter;
+    EventIngestionController(InFlight inFlight, EventIntake intake, IngestionMetrics metrics) {
+        this.inFlight = inFlight;
+        this.intake = intake;
+        this.metrics = metrics;
     }
 
-    /**
-     * 202 means "Kafka has it" - the adapter waits for the broker ack. If
-     * that ack does not come, the answer is 503 with Retry-After so the
-     * source re-sends; the collector agent holds its checkpoint on any
-     * non-2xx, which is what makes the pull path at-least-once end to end.
-     */
+    /** 202 without a body when the event is stored, 400 with what is wrong with it when it cannot be. */
     @PostMapping
-    public ResponseEntity<Void> ingest(
-            @Valid @RequestBody IngestEventRequest request,
-            // set by IngestTokenFilter; absent only when ingestion runs open
-            @RequestAttribute(name = IngestTokenFilter.TENANT_ATTRIBUTE, required = false) String boundTenant) {
-        AuditEvent event = toAuditEvent(request);
-        schemaValidator.validate(event, boundTenant);
-        kafkaProducerAdapter.publish(event);
-        return ResponseEntity.accepted().build();
+    ResponseEntity<ApiError> one(@RequestAttribute(IngestTokenFilter.SOURCE_ATTRIBUTE) Source source, InputStream body) {
+        Receipt receipt = receive(source, body, EventReader.MAX_EVENT_BYTES, EventReader::one);
+        return receipt.rejected().isEmpty()
+                ? ResponseEntity.accepted().build()
+                : ResponseEntity.badRequest().body(receipt.rejected().get(0).problem());
     }
 
     /**
-     * Authenticated, well formed, and not allowed: the token belongs to a
-     * different customer than the event claims. Logged at WARN because a
-     * source trying to write as somebody else is worth seeing.
+     * 200 with a {@link Receipt}, also when some or all of the events were
+     * rejected: the others are stored, and sending a rejected one again
+     * changes nothing.
      */
-    @ExceptionHandler(TenantMismatchException.class)
-    public ResponseEntity<Map<String, String>> tenantMismatch(TenantMismatchException e) {
-        log.warn("Rejected event: {}", e.getMessage());
-        return ResponseEntity.status(HttpStatus.FORBIDDEN)
-                .body(Map.of("error", "customerId does not match the tenant bound to the presented token"));
+    @PostMapping("/batch")
+    Receipt batch(@RequestAttribute(IngestTokenFilter.SOURCE_ATTRIBUTE) Source source, InputStream body) {
+        return receive(source, body, EventReader.MAX_BATCH_BYTES, EventReader::batch);
     }
 
-    @ExceptionHandler(IllegalArgumentException.class)
-    public ResponseEntity<Map<String, String>> invalidEvent(IllegalArgumentException e) {
-        return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
-    }
-
-    @ExceptionHandler(PublishFailedException.class)
-    public ResponseEntity<Map<String, String>> publishFailed(PublishFailedException e) {
-        log.warn("Event not accepted: {}", e.getMessage());
-        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
-                .header(HttpHeaders.RETRY_AFTER, "5")
-                .body(Map.of("error", "event not durably stored, retry", "detail", e.getMessage()));
-    }
-
-    /**
-     * How far ahead of our clock a source's timestamp may sit before we stop
-     * believing it. Small clock skew between a source and us is normal and
-     * harmless; an event dated next week is either a broken clock or a
-     * source trying to park evidence outside the window a report will look
-     * at, and neither should be stored silently.
-     */
-    static final Duration MAX_CLOCK_SKEW = Duration.ofMinutes(5);
-
-    private AuditEvent toAuditEvent(IngestEventRequest request) {
-        return AuditEvent.builder()
-                .eventId(request.eventId())
-                .customerId(request.customerId())
-                .userId(request.userId())
-                .sessionId(request.sessionId())
-                .type(request.type())
-                .resource(request.resource())
-                .action(request.action())
-                .query(request.query())
-                .ipAddress(request.ipAddress())
-                .userAgent(request.userAgent())
-                .rawLog(request.rawLog())
-                .timestamp(occurredAt(request))
-                .build();
-    }
-
-    /**
-     * The source's own event time when it sent one, otherwise arrival time.
-     * A timestamp in the past is always accepted - a backlog being drained
-     * after an outage is the normal case, and refusing it would be refusing
-     * the evidence we most want.
-     */
-    private Instant occurredAt(IngestEventRequest request) {
-        if (request.occurredAt() == null) {
-            return Instant.now();
+    private Receipt receive(Source source, InputStream body, int maxBytes,
+                            Function<InputStream, List<Submission>> reader) {
+        try (InFlight.Slot slot = inFlight.enter(source)) {
+            var submissions = reader.apply(slot.read(body, maxBytes));
+            if (submissions.stream().anyMatch(Submission.Unreadable.class::isInstance)) {
+                EventReader.verifyOwnership(slot.replay(), source, submissions.size());
+            }
+            slot.discardBody();
+            Receipt receipt = intake.accept(source, submissions, slot.permits());
+            metrics.answered(receipt);
+            return receipt;
         }
-        if (request.occurredAt().isAfter(Instant.now().plus(MAX_CLOCK_SKEW))) {
-            throw new IllegalArgumentException("occurredAt is in the future");
-        }
-        return request.occurredAt();
     }
 }

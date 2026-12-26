@@ -1,5 +1,12 @@
 server:
   port: 8081
+  tomcat:
+    threads:
+      max: 200
+    # How much of a refused body is still read, and dropped. A client that is
+    # cut off in the middle of sending sees a broken connection instead of
+    # our 413, and would send the same thing again.
+    max-swallow-size: 8MB
 
 spring:
   application:
@@ -25,9 +32,13 @@ management:
         enabled: true
       group:
         readiness:
-          include: readinessState,kafkaCluster
+          include: readinessState,kafkaCluster,enrollment
 
 audit:
+  metrics:
+    # Meters stay in-process. The aws profile exports them to CloudWatch.
+    cloudwatch:
+      enabled: false
   health:
     # One describeCluster round trip per readiness probe, bounded so a
     # hung broker turns into DOWN, not a hung probe.
@@ -39,19 +50,24 @@ audit:
     # a week is replay headroom for an enrichment outage, not storage.
     topic-partitions: 6
     topic-retention: 7d
-    # How long a POST waits for the broker to acknowledge before answering
-    # 503 (the caller retries). Bounded so a Kafka outage fails fast.
+    # How long a POST waits for Kafka to have its events before it is
+    # answered 503 and sent again by its source.
     ack-timeout: 10s
-    delivery-timeout: 10s
-    # Tokens every event source must present as X-Audit-Token, each bound to
-    # the one customer it may write as: "tenant=token,tenant=token". A token
-    # that authenticates but authorises nothing lets any source forge any
-    # customer's audit trail, which is the one thing an audit trail may not
-    # allow - so the tenant half is not optional.
-    # Empty = open, for local development only.
+    # How much is taken on at once: one permit for every 64 KB of a request's
+    # body, at least one per request. What does not fit is a 503 at once.
+    # Each such request holds a Tomcat thread while it waits for Kafka, so
+    # this has to stay below server.tomcat.threads.max: the difference is
+    # what answers the health probes while a broker is down.
+    max-in-flight: 150
+    # An event older than this is refused. It is the retention of the
+    # audit_events table: the next nightly purge would delete an older one
+    # right after we called it stored.
+    max-age: 400d
+    # Only the isolated local profile accepts synthetic token mappings.
+    # Other environments require the primary PostgreSQL enrollment registry.
     tokens: ${AUDIT_INGESTION_TOKENS:}
-    # Per source IP: sources are few and chatty (one POST per event), so
-    # generous - the point is one runaway source cannot starve the rest.
+    allow-open: false
+    # Requests, per source address.
     rate-limit:
       enabled: true
       requests-per-second: 200
@@ -60,3 +76,9 @@ audit:
       # See the gateway's comment: only set this to a header a proxy you
       # control overwrites. Nothing proxies to ingestion today.
       client-ip-header: ""
+    # Events, per tenant, however they are spread over requests: one tenant
+    # must not fill the pipeline all of them share. Counted by each task on
+    # its own, so N tasks allow N times this.
+    tenant-rate-limit:
+      events-per-second: 2000
+      burst: 20000

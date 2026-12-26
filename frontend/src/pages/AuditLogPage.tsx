@@ -1,20 +1,22 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { fetchAuditLogs } from '../api/client';
 import { EVENT_TYPES, RISK_LEVELS, type AuditLogRow } from '../api/types';
+import { useAuth } from '../auth/AuthContext';
+import { customerAccess } from '../auth/access';
 import ControlChips from '../components/ControlChips';
 import Drawer from '../components/Drawer';
 import EmptyState from '../components/EmptyState';
-import ErrorBanner from '../components/ErrorBanner';
+import PageFooter from '../components/PageFooter';
 import RiskBadge from '../components/RiskBadge';
-import Skeleton from '../components/Skeleton';
-import { useAsync } from '../hooks/useAsync';
+import Time from '../components/Time';
+import { usePages } from '../hooks/usePages';
 import { useTimeRange } from '../hooks/useTimeRange';
 import { auditLogCsv, downloadText } from '../util/csv';
-import { humanize, relativeTime } from '../util/format';
+import { humanize } from '../util/format';
 import EventDetail from './EventDetail';
 
-export const PAGE_SIZE = 50;
+export { PAGE_SIZE } from '../hooks/usePages';
 
 /**
  * Every event, newest first, with the filters in the URL so a filtered
@@ -25,6 +27,8 @@ export const PAGE_SIZE = 50;
  * from ?event=<id>, so a deep link to one event works too.
  */
 export default function AuditLogPage() {
+  const { me, revalidate } = useAuth();
+  const { canExport } = customerAccess(me);
   const [params, setParams] = useSearchParams();
   const { range, fromIso, toIso } = useTimeRange();
   const type = params.get('type') ?? '';
@@ -35,10 +39,6 @@ export default function AuditLogPage() {
   const openEvent = params.get('event');
   const [draftUser, setDraftUser] = useState(userId);
   const [draftQ, setDraftQ] = useState(q);
-  const [older, setOlder] = useState<AuditLogRow[]>([]);
-  const [loadingOlder, setLoadingOlder] = useState(false);
-  const [olderError, setOlderError] = useState<string | null>(null);
-  const [exhausted, setExhausted] = useState(false);
   const searchId = useId();
   const userField = useId();
   const typeField = useId();
@@ -47,29 +47,18 @@ export default function AuditLogPage() {
   const searchBox = useRef<HTMLInputElement>(null);
   const location = useLocation();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if ((location.state as { focusSearch?: boolean } | null)?.focusSearch) searchBox.current?.focus();
   }, [location.state]);
 
-  const filterKey = `${type}|${riskLevel}|${userId}|${q}|${anomalous}|${fromIso}|${toIso}`;
-  const first = useAsync<AuditLogRow[]>(
-    () => fetchAuditLogs({ type, riskLevel, userId, q, anomalous: anomalous || undefined, from: fromIso, to: toIso, limit: PAGE_SIZE }),
-    [filterKey],
-  );
-
-  // a new filter or window starts the list over
-  useEffect(() => {
-    setOlder([]);
-    setExhausted(false);
-    setOlderError(null);
-  }, [filterKey]);
+  const filters = { type, riskLevel, userId, q, anomalous: anomalous || undefined, from: fromIso, to: toIso };
+  const page = usePages<AuditLogRow>(filters, cursor => fetchAuditLogs({ ...filters, ...cursor }), row => row.eventId);
+  const { rows } = page;
+  const current = rows.findIndex(r => r.eventId === openEvent);
   useEffect(() => {
     setDraftUser(userId);
     setDraftQ(q);
   }, [userId, q]);
-
-  const rows = [...(first.data ?? []), ...older];
-  const pageFull = (first.data?.length ?? 0) >= PAGE_SIZE;
 
   function set(key: string, value: string | null) {
     const next = new URLSearchParams(params);
@@ -97,24 +86,32 @@ export default function AuditLogPage() {
     setParams(next);
   }
 
-  async function loadOlder() {
-    const oldest = rows[rows.length - 1];
-    if (!oldest) return;
-    setLoadingOlder(true);
-    setOlderError(null);
-    try {
-      const page = await fetchAuditLogs({ type, riskLevel, userId, q, anomalous: anomalous || undefined, from: fromIso, to: oldest.occurredAt, limit: PAGE_SIZE });
-      setOlder((o) => [...o, ...page]);
-      if (page.length < PAGE_SIZE) setExhausted(true);
-    } catch (e) {
-      setOlderError(e instanceof Error ? e.message : 'Could not load older events.');
-    } finally {
-      setLoadingOlder(false);
-    }
-  }
+  // The rows are already in memory. Recheck the grant at click time and
+  // discard late approvals when a filter, customer or page changes.
+  const [exporting, setExporting] = useState(false);
+  const exportRequest = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    setExporting(false);
+    return () => {
+      exportRequest.current?.abort();
+      exportRequest.current = null;
+    };
+  }, [rows]);
 
-  function exportCsv() {
-    downloadText(`audit-log-${range.from.toISOString().slice(0, 10)}-${range.to.toISOString().slice(0, 10)}.csv`, auditLogCsv(rows));
+  async function exportCsv() {
+    if (!canExport || !rows.length || exportRequest.current) return;
+    const request = new AbortController();
+    exportRequest.current = request;
+    setExporting(true);
+    try {
+      if (!await revalidate(request.signal) || request.signal.aborted) return;
+      downloadText(`audit-log-${range.from.toISOString().slice(0, 10)}-${range.to.toISOString().slice(0, 10)}.csv`, auditLogCsv(rows));
+    } finally {
+      if (!request.signal.aborted) {
+        exportRequest.current = null;
+        setExporting(false);
+      }
+    }
   }
 
   const filtered = type || riskLevel || userId || q || anomalous;
@@ -126,9 +123,9 @@ export default function AuditLogPage() {
           <h1>Audit log</h1>
           <p className="muted">{range.label}, newest first.</p>
         </div>
-        <button type="button" className="btn" onClick={exportCsv} disabled={rows.length === 0}>
+        {canExport && <button type="button" className="btn" title="Download only the events shown below" onClick={exportCsv} disabled={!rows.length || exporting}>
           Export CSV
-        </button>
+        </button>}
       </div>
 
       <form className="toolbar card" onSubmit={applyText} role="search" aria-label="Filters">
@@ -178,10 +175,7 @@ export default function AuditLogPage() {
         </div>
       </form>
 
-      {first.error && <ErrorBanner message={first.error} onRetry={first.reload} />}
-      {!first.error && first.loading && <Skeleton rows={3} />}
-
-      {first.data && rows.length === 0 && (
+      {!page.loading && !page.error && rows.length === 0 && (
         <section className="card">
           <EmptyState title={filtered ? 'No events match these filters' : 'No events in this window'}>
             {filtered ? 'Loosen a filter or widen the time range.' : 'Widen the time range, or wait for a source to send some.'}
@@ -206,10 +200,12 @@ export default function AuditLogPage() {
             </thead>
             <tbody>
               {rows.map((r) => (
-                <tr key={r.eventId}>
+                <tr key={r.eventId} className="interactive" onClick={e => {
+                  if (!(e.target as Element).closest('button') && !window.getSelection()?.toString()) set('event', r.eventId);
+                }}>
                   <td className="nowrap">
                     <button type="button" className="link" onClick={() => set('event', r.eventId)} title={r.occurredAt} aria-label={`Open event ${r.eventId}`}>
-                      {relativeTime(r.occurredAt)}
+                      <Time at={r.occurredAt} />
                     </button>
                   </td>
                   <td>
@@ -223,36 +219,30 @@ export default function AuditLogPage() {
                       </span>
                     )}
                   </td>
-                  <td className="truncate">{r.resource ?? '—'}</td>
-                  <td className="truncate">{r.userId ?? '—'}</td>
+                  <td className="truncate" title={r.resource ?? undefined}>{r.resource ?? '—'}</td>
+                  <td className="truncate" title={r.userId ?? undefined}>{r.userId ?? '—'}</td>
                   <td>
                     <RiskBadge level={r.riskLevel} />
                   </td>
                   <td>
-                    <ControlChips controls={r.controls} max={3} />
+                    <ControlChips controls={r.controls} max={1} />
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
-          <div className="table-foot">
-            <span className="muted small">
-              {rows.length} event{rows.length === 1 ? '' : 's'} shown
-            </span>
-            {olderError && <span className="error small">{olderError}</span>}
-            {pageFull && !exhausted && (
-              <button type="button" className="btn" onClick={loadOlder} disabled={loadingOlder}>
-                {loadingOlder ? 'Loading…' : 'Load older'}
-              </button>
-            )}
-            {(exhausted || (!pageFull && rows.length > 0)) && <span className="muted small">That is everything in this window.</span>}
-          </div>
         </section>
       )}
 
+      <PageFooter page={page} noun="event" />
       {openEvent && (
         <Drawer title="Event" onClose={() => set('event', null)}>
-          <EventDetail eventId={openEvent} />
+          {current !== -1 && <div className="detail-nav">
+            <button type="button" className="btn" disabled={current === 0} onClick={() => set('event', rows[current - 1].eventId)}>Newer</button>
+            <span>{current + 1} of {rows.length}</span>
+            <button type="button" className="btn" disabled={current === rows.length - 1} onClick={() => set('event', rows[current + 1].eventId)}>Older</button>
+          </div>}
+          <EventDetail key={openEvent} eventId={openEvent} />
         </Drawer>
       )}
     </>
