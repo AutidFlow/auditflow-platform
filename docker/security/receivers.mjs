@@ -94,6 +94,8 @@ function receiver(channel, parse) {
   });
 }
 
+const INGESTION = 'http://ingestion-service:8081/api/v1/';
+
 // A fixed TLS terminator on the private source network. Never accept an
 // upstream URL from the request or forward client-supplied routing headers.
 async function proxy(req, res) {
@@ -111,7 +113,7 @@ async function proxy(req, res) {
       && event.sourceId === headers['x-audit-source']), 'collector ownership');
     state.batches++;
   }
-  const upstream = await fetch('http://ingestion-service:8081' + req.url, {
+  const upstream = await fetch(INGESTION + (batch ? 'events/batch' : 'source/verify'), {
     method: req.method, headers, body: batch ? body : undefined,
     redirect: 'manual', signal: AbortSignal.timeout(18000)
   });
