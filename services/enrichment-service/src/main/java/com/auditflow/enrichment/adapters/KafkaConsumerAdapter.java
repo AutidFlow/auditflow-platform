@@ -24,8 +24,8 @@ import java.util.List;
  * and writes the batch to every {@link DataSink}.
  *
  * <p>Sink order is deliberate and enforced here rather than assumed:
- * evidence to S3, then a transaction for the queryable row and durable
- * publication obligation. An alert must never precede the evidence.
+ * evidence to S3, then a transaction for the queryable row, the durable
+ * publication obligation and the position. An alert must never precede the evidence.
  *
  * <p>Kafka's offset passes an event only when every sink has it. When one
  * does not take a batch, the exception that leaves here names the first
@@ -50,7 +50,10 @@ public class KafkaConsumerAdapter {
         /** @return false if the consumer had to go back, and these records come again later */
         boolean continues(List<? extends ConsumerRecord<?, ?>> records, Consumer<?, ?> consumer);
 
-        /** Every one of these is stored, or set aside, and so is everything before them. */
+        /**
+         * Every one of these is stored, or set aside, and so is everything before them.
+         * Joins the transaction that does it.
+         */
         void passed(List<? extends ConsumerRecord<?, ?>> records);
     }
 
@@ -126,8 +129,7 @@ public class KafkaConsumerAdapter {
         while (done < events.size()) {
             List<AuditEvent> next = events.subList(done, Math.min(done + step, events.size()));
             try {
-                writeToEverySink(next);
-                progress.passed(records.subList(done, done + next.size()));
+                writeToEverySink(next, records.subList(done, done + next.size()));
                 done += next.size();
                 step *= 2;
             } catch (RuntimeException e) {
@@ -140,7 +142,7 @@ public class KafkaConsumerAdapter {
         }
     }
 
-    private void writeToEverySink(List<AuditEvent> events) {
+    private void writeToEverySink(List<AuditEvent> events, List<? extends ConsumerRecord<?, ?>> records) {
         // A retry may split the batch, changing the content and key of each
         // object. Share evidence only within this attempt.
         EvidenceBatch evidence = null;
@@ -151,7 +153,11 @@ public class KafkaConsumerAdapter {
                     if (evidence == null) {
                         evidence = EvidenceBatch.of(events);
                     }
-                    target.writeEvidence(evidence);
+                    if (sink instanceof StorageSink storage) {
+                        storage.writeEvidence(evidence, () -> progress.passed(records));
+                    } else {
+                        target.writeEvidence(evidence);
+                    }
                 } else {
                     sink.write(events);
                 }

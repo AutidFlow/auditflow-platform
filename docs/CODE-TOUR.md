@@ -87,9 +87,10 @@ sets a failed record aside: a dead letter on `audit-events.DLT` and a receipt
 in `set_aside_events`. During a database outage it holds the offset instead.
 `Replay` puts one customer's dead letters back.
 
-`ProcessingProgress` stores how far each raw partition is complete and
-resumes from there. `ProcessingConfirmer` publishes the time through which
-everything accepted is accounted for. See [resuming from storage](PUBLICATION.md#resuming-from-storage)
+`ProcessingProgress` stores how far each raw partition is complete, in the
+transaction that stores the events, and resumes from there.
+`ProcessingConfirmer` publishes the time through which everything accepted is
+accounted for. See [resuming from storage](PUBLICATION.md#resuming-from-storage)
 and `ProcessingRecoveryIntegrationTest`.
 
 Read `RiskTableTest`, `ControlCatalogueTest`, `EvidenceBatchTest`,

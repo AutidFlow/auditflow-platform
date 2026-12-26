@@ -46,6 +46,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
 
@@ -100,6 +101,8 @@ class ProcessingRecoveryIntegrationTest {
 
     @Autowired
     private Checkpoint afterEvidence;
+    @Autowired
+    private Checkpoint afterRow;
     @Autowired
     private KafkaListenerEndpointRegistry listeners;
     @Autowired
@@ -200,6 +203,47 @@ class ProcessingRecoveryIntegrationTest {
             assertThat(inspector.queryForList(DIGESTS, tenant)).isEqualTo(stored).hasSize(2);
             assertThat(receipts(1, sent.get(0).offset())).isEmpty();
         }
+    }
+
+    @Test
+    void aDatabaseThatGoesBackRightAfterACommitGetsThoseEventsBack() throws Exception {
+        Checkpoint.Stop committed = afterRow.stopAt("a-" + customer);
+        List<RecordMetadata> sent = publish(
+                record(1, event(customer, "a-" + customer).build()), record(1, event(customer, "b").build()));
+        try {
+            committed.awaitArrival();
+            // A failover to a replica that lacks the last commit. It expects exactly the record that is under way.
+            restoreTo(customer, 1, sent.get(0).offset());
+        } finally {
+            committed.release();
+        }
+
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() ->
+                assertThat(progress().get(1)).isEqualTo(sent.get(1).offset() + 1));
+        assertThat(rows(customer)).containsExactly("a-" + customer, "b");
+        assertThat(receipts(1, sent.get(0).offset())).isEmpty();
+    }
+
+    @Test
+    void withoutAStoredPositionEverythingRetainedIsReadAgain() {
+        publish(record(3, event(neighbour, "stored").build()));
+        await().untilAsserted(() -> assertThat(rows(neighbour)).containsExactly("stored"));
+        publish(record(3, event(customer, "a").build()), record(3, event(customer, "b").build()));
+        await().untilAsserted(() -> assertThat(progress()).isEqualTo(ends()));
+        List<Timestamp> interruptions = interruptions();
+
+        listeners.stop();
+        // As a backup from before V19 leaves it, once migrated. The broker's committed offset is past all of them.
+        restoreTo(customer, 3, 0);
+        forgetPosition(3);
+        listeners.start();
+
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(progress()).isEqualTo(ends()));
+        assertThat(rows(customer)).containsExactly("a", "b");
+        assertThat(rows(neighbour)).containsExactly("stored");
+        assertThat(inspector.queryForObject("SELECT count(*) FROM event_conflicts WHERE customer_id IN (?, ?)",
+                Integer.class, customer, neighbour)).isZero();
+        assertThat(interruptions()).isEqualTo(interruptions);
     }
 
     @Test
@@ -322,6 +366,23 @@ class ProcessingRecoveryIntegrationTest {
     }
 
     @Test
+    void recordsThatExpiredBeforeTheFirstStartAreAnInterruptionToo() throws Exception {
+        listeners.stop();
+        publish(record(4, event(customer, "lost").build()));
+        Thread.sleep(5);
+        RecordMetadata kept = publish(record(4, event(customer, "kept").build())).get(0);
+        expire(4, kept.offset());
+        forgetPosition(4);
+        try (Admin admin = Admin.create(kafka.adminProperties())) {
+            admin.deleteConsumerGroupOffsets("enrichment-service", Set.of(new TopicPartition(RAW, 4))).all().get();
+        }
+        listeners.start();
+
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(rows(customer)).containsExactly("kept"));
+        assertThat(interruptions()).contains(new Timestamp(kept.timestamp() + 300_000));
+    }
+
+    @Test
     void storageAheadOfTheBrokerConfirmsNothingAndHoldsWhatArrives(CapturedOutput log) throws Exception {
         inspector.update("UPDATE processing_progress SET next_offset = next_offset + 1000 WHERE topic = ? AND partition = 5", RAW);
         try {
@@ -423,6 +484,10 @@ class ProcessingRecoveryIntegrationTest {
                 + "; DELETE FROM evidence_uploads WHERE evidence_key LIKE 'customer_id=" + customer + "/%'"
                 + "; UPDATE processing_progress SET next_offset = " + offset + " WHERE topic = '" + RAW
                 + "' AND partition = " + partition + "; SET session_replication_role = DEFAULT");
+    }
+
+    private static void forgetPosition(int partition) {
+        inspector.update("DELETE FROM processing_progress WHERE topic = ? AND partition = ?", RAW, partition);
     }
 
     private void expire(int partition, long before) throws Exception {

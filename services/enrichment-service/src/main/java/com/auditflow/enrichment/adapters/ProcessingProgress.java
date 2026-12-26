@@ -30,7 +30,9 @@ import java.util.TreeMap;
  * missing here while the consumer would never read them again. So before
  * each batch, and every few seconds without one, the position is compared
  * with what storage says. Storage wins. That covers a new assignment and a
- * database that was replaced under a running consumer alike.
+ * database that was replaced under a running consumer alike. No
+ * position proves nothing either, whatever the broker says: the backup may
+ * be older than this table. Then everything that is retained is read again.
  *
  * <p>Nothing writes to the raw topic in transactions and nothing
  * compacts it, so its offsets have no holes: a record further on than
@@ -68,10 +70,10 @@ class ProcessingProgress implements KafkaConsumerAdapter.Progress {
         Map<Integer, Long> stored = stored();
         Map<TopicPartition, Long> back = new HashMap<>();
         next.forEach((partition, position) -> {
-            Long held = stored.get(partition.partition());
-            if (held == null) {
-                record(partition.partition(), position);
-            } else if (held < position) {
+            // Zero moves nothing, but creates a missing row and returns it
+            long held = stored.containsKey(partition.partition())
+                    ? stored.get(partition.partition()) : record(partition.partition(), 0);
+            if (held < position) {
                 back.put(partition, goBack(partition, position, held, consumer));
             } else if (held > position && held > consumer.endOffsets(List.of(partition)).get(partition)) {
                 // Another topic under the same name, or a broker that lost records. Nobody

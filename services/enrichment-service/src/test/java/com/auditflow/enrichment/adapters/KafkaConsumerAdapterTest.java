@@ -27,7 +27,7 @@ class KafkaConsumerAdapterTest {
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
     private final List<String> writes = new ArrayList<>();
     private final Sink first = new Sink("first", 10);
-    private final Sink second = new Sink("second", 20);
+    private final Storage second = new Storage("second", 20);
     private final Progress progress = new Progress();
 
     @Test
@@ -195,7 +195,7 @@ class KafkaConsumerAdapterTest {
         };
     }
 
-    /** Fails the test when a record passes that the last sink does not have. */
+    /** Fails the test when a record passes that storage does not have. */
     private final class Progress implements KafkaConsumerAdapter.Progress {
 
         private final List<Long> offsets = new ArrayList<>();
@@ -208,9 +208,7 @@ class KafkaConsumerAdapterTest {
         @Override
         public void passed(List<? extends ConsumerRecord<?, ?>> records) {
             records.forEach(record -> {
-                if (writes.stream().anyMatch(write -> write.startsWith("second"))) {
-                    assertThat(second.stored).contains((AuditEvent) record.value());
-                }
+                assertThat(second.stored).contains((AuditEvent) record.value());
                 offsets.add(record.offset());
             });
         }
@@ -229,13 +227,13 @@ class KafkaConsumerAdapterTest {
     }
 
     /** Takes a batch or refuses all of it, like a statement or a transaction does. */
-    private final class Sink implements DataSink, Ordered {
+    private class Sink implements DataSink, Ordered {
 
         private final String name;
         private final int order;
-        private final List<AuditEvent> stored = new ArrayList<>();
-        private String refused;
-        private int failures;
+        final List<AuditEvent> stored = new ArrayList<>();
+        String refused;
+        int failures;
 
         private Sink(String name, int order) {
             this.name = name;
@@ -259,6 +257,20 @@ class KafkaConsumerAdapterTest {
         @Override
         public int getOrder() {
             return order;
+        }
+    }
+
+    /** The rows and the position, both or neither. */
+    private final class Storage extends Sink implements StorageSink {
+
+        private Storage(String name, int order) {
+            super(name, order);
+        }
+
+        @Override
+        public void writeEvidence(EvidenceBatch evidence, Runnable position) {
+            write(evidence.lines().stream().map(EvidenceBatch.Line::event).toList());
+            position.run();
         }
     }
 }

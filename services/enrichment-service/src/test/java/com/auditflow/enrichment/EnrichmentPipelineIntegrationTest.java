@@ -261,6 +261,8 @@ class EnrichmentPipelineIntegrationTest {
 
         await().untilAsserted(() -> assertThat(enriched()).hasSize(1));
         await().untilAsserted(() -> assertThat(committed(sent)).isGreaterThan(sent.offset()));
+        // The topic was new and nothing in it has expired
+        assertThat(inspector.queryForList("SELECT to_at FROM processing_interruptions WHERE reason = 'RECORDS_EXPIRED'")).isEmpty();
     }
 
     @Test

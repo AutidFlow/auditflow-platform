@@ -48,7 +48,7 @@ import java.util.stream.Stream;
 @Component
 // Second: a row may only name evidence that is already stored.
 @Order(20)
-public class AuroraWriterAdapter implements EvidenceSink {
+public class AuroraWriterAdapter implements StorageSink {
 
     /** Events that arrived under an id their customer had already used for a different one. */
     public static final String REUSED_IDS = "auditflow.enrichment.ids.reused";
@@ -150,8 +150,12 @@ public class AuroraWriterAdapter implements EvidenceSink {
     }
 
     @Override
-    public void writeEvidence(EvidenceBatch evidence) {
-        int conflicts = transaction.execute(status -> record(evidence.lines()));
+    public void writeEvidence(EvidenceBatch evidence, Runnable position) {
+        int conflicts = transaction.execute(status -> {
+            int found = record(evidence.lines());
+            position.run();
+            return found;
+        });
         if (conflicts > 0) {
             reusedIds.increment(conflicts);
             log.warn("Quarantined {} conflicting evidence reference(s)", conflicts);
