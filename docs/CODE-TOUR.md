@@ -144,12 +144,42 @@ Add a new migration for any change to an applied version.
 | Why was that alert raised? | `AlertHistoryRepository` joins the source event by tenant, event ID, evidence key and digest. Alerts can outlive purged events. |
 | Did the rule change? | `AlertRuleRepository` writes the change and the access entry in one transaction. `RuleDryRun` limits evaluation and returns a completeness flag. |
 | How busy was this period? | `StatsRepository` combines alerts and `EventCounts`. V3 triggers maintain hourly and daily counters. Partial buckets use actual events. |
-| Which events support this report? | `reports/EvidenceReports` reads one database snapshot and streams text or CSV through a cursor. `HeavyWork` bounds concurrent downloads and dry runs. |
+| Which events support this report? | `reports/EvidenceReports` reads one database snapshot and streams text or CSV through a cursor. A download whose lines disagree with its totals breaks off. `HeavyWork` bounds concurrent downloads and dry runs. |
+| Was the period fully collected? | `reports/Coverage` assesses the coverage ledger in the same snapshot. |
 | What can support staff see? | `OperatorController` and `OperatorRepository` show cross-tenant totals. `AccessLogController` lists actions for one customer. |
 
 Read `CognitoJwtAuthTest`, `RequestScopeTest`, `TenantJdbcTest`,
-`DatabaseAccessTest`, `AccessLogTest`, `EventCountsTest` and
-`ReportControllerTest`. The last one includes an interrupted download.
+`DatabaseAccessTest`, `AccessLogTest`, `EventCountsTest`,
+`ReportCoverageTest` and `ReportControllerTest`. The last one includes an
+interrupted download.
+
+### What a report can prove
+
+Every summary, text file and CSV carries one status for its period.
+
+- **Complete** needs at least one enrolled source, and proven coverage from
+  the start to the end by every source active in the period. Everything
+  covered must be stored, with nothing set aside, expired or interrupted.
+- **Incomplete** means that something is known to be missing. It can be a
+  gap that touches the period, a record of this customer that was set aside
+  and never stored, a start before the retention horizon, or accepted records
+  that expired before they were processed.
+- **Unverified** is everything else. A source that pushes through the API
+  cannot prove continuity. Nor can a source that never started, was enrolled
+  or retired during the period, or has claims that are not processed yet. The
+  same goes for a record that nobody could attribute, or one of this customer's
+  without a readable time that arrived outside the period.
+
+A window that ends now is normally unverified, because collection and
+processing run a little behind. `confirmedThrough` says how far the period is
+confirmed without a break. Unless a gap or a set-aside record stopped it, a
+window that ends there is complete.
+
+Lists stop at 50 sources, 20 gaps per source and 20 interruptions. The counts
+beside them and the status cover all of them. The text report states the
+coverage before the lines and again at the end. In a CSV it is the last
+column, `coverage_status`, and an incomplete or unverified file also says so
+in its name, because a file without rows has no other place for it.
 
 ## 5. Follow the browser request
 

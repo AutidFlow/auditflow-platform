@@ -35,7 +35,9 @@ async function request(url, status, tenant, headers, payload) {
   requests++;
   check(response.status === status, 'HTTP ' + response.status + ' instead of ' + status + ' at ' + new URL(url).pathname);
   confined(tenant, body + JSON.stringify([...response.headers]));
-  check(!/changed-54|source-probe/.test(body), 'Quarantine leaked through HTTP');
+  // The second source belongs to load-01. Its report names it and nothing it sent.
+  const content = tenant === 'load-01' ? body.replace(/^Source source-probe \(api\): UNVERIFIED, .*$/m, '') : body;
+  check(!/changed-54|source-probe/.test(content), 'Quarantine leaked through HTTP');
   if (status >= 400) check(!/marker-0|load-0|actor-0|shared-49|ordinary-54|enrolled-orders/.test(body), 'Denied response disclosed data');
   return body;
 }
@@ -99,13 +101,18 @@ async function api() {
     check(alert.alert.event.resource === expected(t) && alert.context.sourceId === source, 'Alert source or event mismatch');
     await request(gateway + '/reports/soc2?format=csv', 403, t, bearer(t));
     const csv = await request(gateway + '/reports/soc2?format=csv', 200, t, bearer(t,'analysts'));
-    const [header, ...rows] = csv.trimEnd().split('\r\n');
-    check(header.endsWith(',source_id') && rows.some(row => row.includes(',shared-49,')
+    const [header, ...lastColumn] = csv.trimEnd().split('\r\n');
+    // Nothing proves what a source that pushes through the API left out
+    const status = /,(UNVERIFIED|INCOMPLETE)$/;
+    check(header.endsWith(',source_id,coverage_status') && lastColumn.every(row => status.test(row)), 'CSV claims full coverage');
+    const rows = lastColumn.map(row => row.replace(status, ''));
+    check(rows.some(row => row.includes(',shared-49,')
       && row.includes(',' + expected(t) + ',') && row.endsWith(',' + source)), 'CSV source or event mismatch');
     await request(gateway + '/reports/soc2?format=text', 403, t, bearer(t));
     const text = await request(gateway + '/reports/soc2?format=text', 200, t, bearer(t,'analysts'));
     const lines = text.split('\n');
     check(rows.length === owned.length && text.endsWith('END OF REPORT, ' + owned.length + ' events\n')
+      && /\nCoverage: (UNVERIFIED|INCOMPLETE)\nEND OF REPORT/.test(text)
       && lines.filter(line => line.includes(' | source=')).length === owned.length, 'Incomplete report');
     for (const row of owned) {
       check(rows.filter(line => line.includes(',' + row.id + ',' + row.type + ',' + row.action + ',')

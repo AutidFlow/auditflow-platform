@@ -180,6 +180,11 @@ stack uses 16. Plan for the table locks during constraint validation.
   evidence bytes and digests. Keep historical objects and references intact.
   If a replay no longer matches, withhold it for reconciliation. Never
   attach a different digest to an earlier alert.
+- **Read the coverage before the evidence.** A report without an event does
+  not prove that nothing happened unless its coverage is complete. The status
+  names only the customer's own sources and records. What the deployment lost
+  or could not attribute is stated to every customer alike, without saying
+  whose it was. A download whose lines disagree with its totals fails.
 - **Treat exports as sensitive.** Reports can include user IDs, resources and
   IP addresses. Restrict download locations and delete copies according to
   the customer's retention policy. Alert messages omit the query, resource,

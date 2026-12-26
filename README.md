@@ -109,7 +109,9 @@ curl -fsS -H "$customer" "$api/access-log?limit=5"
 - `GET /api/v1/reports` lists supported frameworks. Analysts and Admins can
   download a full report at `GET /api/v1/reports/{id}?format=csv` or use
   `format=text`. The gateway records each download request in access
-  history. Protect exported copies.
+  history. Protect exported copies. Summaries and downloads state their
+  coverage as `COMPLETE`, `INCOMPLETE` or `UNVERIFIED`. The last two also
+  appear in the CSV file name. See [report coverage](docs/CODE-TOUR.md#what-a-report-can-prove).
 
 When finished, stop the demo. Shutdown keeps named volumes. To start a
 fresh demo later, use a new project name with `-p`.
