@@ -14,7 +14,6 @@ import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.stereotype.Component;
 
 import javax.sql.DataSource;
-import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.sql.ResultSet;
@@ -22,6 +21,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -58,7 +58,6 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             SELECT event_time, UNIX_TIMESTAMP(event_time) AS written, user_host, thread_id, @@global.server_uuid AS instance_id,
                    thread_id = CONNECTION_ID() AS ours, command_type, LEFT(argument, ?) AS argument
             FROM mysql.general_log LIMIT ?, ?""";
-    private static final String CLOCK = "SELECT UNIX_TIMESTAMP(NOW(6))";
     private static final String COUNT = "SELECT COUNT(*) FROM mysql.general_log";
     private static final String TIMES =
             "SELECT event_time, UNIX_TIMESTAMP(event_time) AS written FROM mysql.general_log";
@@ -66,9 +65,13 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private static final String DRIVER = "SET character_set_results = NULL";
 
     private static final Set<String> OWN =
-            Stream.of(INSTANCE, FIXTURE, READ, CLOCK, COUNT, TIMES, DRIVER, LogSettings.SETTINGS, LogSettings.LAST_CHANGE,
+            Stream.of(INSTANCE, FIXTURE, READ, COUNT, TIMES, DRIVER, LogSettings.CLOCK, LogSettings.SETTINGS,
+                            LogSettings.START, LogSettings.LAST_CHANGE,
                             "SET net_write_timeout=600", "SET net_write_timeout = 600")
                     .map(SqlRedactor.MYSQL::redact).collect(Collectors.toUnmodifiableSet());
+
+    /** Room on a page for our own rows. Reading one writes 22 with the driver's, and a page has to get past them. */
+    private static final int OWN_ROWS = 64;
 
     /** In bytes. The log itself cuts what is longer. */
     private static final long LONGEST_STATEMENT = (1 << 24) - 1;
@@ -82,6 +85,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
 
     /** A row says when it was written in the time zone of its session, which can be most of a day off. */
     private static final Duration REPLAY = Duration.ofHours(24);
+    /** The registry takes no claim that is further ahead of its own clock. */
+    private static final Duration AHEAD = Duration.ofMinutes(5);
 
     private final DataSource database;
     private final ConfirmedCoverage confirmed;
@@ -100,9 +105,11 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private boolean behind;
     /** Why the pending page does not continue what was proven before it. Empty when it does. */
     private List<Reason> breaks;
+    /** Where the losses behind {@link #breaks} can start. Only matters when it is before what is confirmed. */
+    private Instant brokenFrom;
     /** By the clock of the database, a time after the last row of the pending page was written. */
     private Instant readBy;
-    /** What the first page after a start without a checkpoint is; null for any other. */
+    /** What the first page after a start without a proven checkpoint is; null for any other. */
     private Reason opening;
 
     public MySqlGeneralLogCollector(DataSource database,
@@ -184,7 +191,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             }
             Page page = new Page(settled);
             page.readBy = settings.now();
-            pending = finish(page, settings, new LogState(false, "mysql.general_log is unreadable", null), settled, false);
+            pending = finish(page, settings, new LogState(false, "mysql.general_log is unreadable", null, null), settled, false);
         }
         return pending;
     }
@@ -196,8 +203,9 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             // Replaying retained rows is safe. Guessing a new offset can lose evidence.
             page = read(jdbc, new Checkpoint(0, null, from.since(), from.log()));
         }
-        page.readBy = LogSettings.instant(jdbc.queryForObject(CLOCK, BigDecimal.class));
-        LogState state = new LogState(settings.toTable() && !settings.silent(), settings.text(), settings.changedAt());
+        page.readBy = LogSettings.clock(jdbc);
+        LogState state = new LogState(settings.toTable() && !settings.silent() && settings.startedAt() != null,
+                settings.text(), settings.changedAt(), settings.startedAt());
         List<AuditEvent> events = finish(page, settings, state, from, rotated);
         settled = from;
         return events;
@@ -205,16 +213,23 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
 
     /**
      * Without a checkpoint only the registry can tell a first enrollment from
-     * a loss. Either way the proof starts now. What the log holds from before
-     * is delivered, but nobody watched it, so nothing shows that it is whole.
+     * a loss. Either way the proof starts once the first page is read. What
+     * the log holds from before is delivered, but nobody watched it, so
+     * nothing shows that it is whole.
+     *
+     * <p>The same goes for a checkpoint of the last release. Its position is
+     * good, but it can come after a replaced log that was never claimed.
      */
     private Checkpoint start(JdbcTemplate jdbc, Instant now) {
         Checkpoint saved = store.load().orElse(null);
-        if (saved != null) {
+        if (saved != null && !(saved.log().recording() && saved.log().startedAt() == null)) {
             return saved;
         }
         Instant through = confirmed.confirmedThrough().orElse(null);
         opening = through == null ? Reason.FIRST_ENROLLMENT : Reason.CHECKPOINT_LOST;
+        if (saved != null) {
+            return saved;
+        }
         if (through == null && startupLookback.isZero()) {
             return new Checkpoint(jdbc.queryForObject(COUNT, Long.class), null, now, null);
         }
@@ -257,9 +272,9 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                 page.count++;
                 page.last = row.id();
             }
-            page.more = watched == batchSize && rows.next() || page.count >= batchSize + 32;
+            page.more = watched == batchSize && rows.next() || page.count >= batchSize + OWN_ROWS;
             return page;
-        }, MAX_STATEMENT, overlap ? start.position() - 1 : 0L, batchSize + 32 + (overlap ? 1 : 0));
+        }, MAX_STATEMENT, overlap ? start.position() - 1 : 0L, batchSize + OWN_ROWS + (overlap ? 1 : 0));
     }
 
     private LogRow row(ResultSet rows) throws SQLException {
@@ -315,18 +330,33 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         if (opening != null) {
             breaks.add(opening);
         }
-        // A change between two polls can have been off and on again
-        if (from.log() != null && state.recording() && (!from.log().recording() || state.changedAfter(from.log()))) {
+        // Between two polls the log can have been off and on again
+        if (from.log() != null && opening == null && state.recording() && !state.continues(from.log())) {
             breaks.add(Reason.RECORDING_OFF);
         }
         if (rotated) {
             breaks.add(Reason.LOG_REPLACED);
         }
         // Nobody can say when a log was replaced or came back on, only that it
-        // was before now. A gap that ends earlier could be hiding a part of it.
+        // was before the page was read. So were the rows that an enrollment
+        // skips. A gap that ends earlier could be hiding a part of it.
         collected = new Checkpoint(page.start + page.count, page.last,
-                behind && breaks.isEmpty() ? from.since() : settings.now(), state);
+                !breaks.isEmpty() ? readBy : behind ? from.since() : settings.now(), state);
+        brokenFrom = breaks.isEmpty() ? null : brokenFrom(from.since());
         return List.copyOf(events);
+    }
+
+    /**
+     * The registry starts a gap where the last period ends, or at the start of
+     * the claim if that is earlier. The last period can end in the future, if
+     * the clock of the server was ahead and has been corrected. Then the loss
+     * is inside it, but not before the time at which it was confirmed.
+     */
+    private Instant brokenFrom(Instant settledSince) {
+        Instant since = collected.since();
+        Instant through = confirmed.confirmedThrough().orElse(since);
+        return !through.isAfter(since) ? since
+                : Stream.of(since, settledSince, through.minus(AHEAD)).min(Comparator.naturalOrder()).get();
     }
 
     @Override
@@ -338,7 +368,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         for (Reason reason : breaks) {
             // Repeated after a refusal, a first enrollment would read as a loss
             if (reason != Reason.FIRST_ENROLLMENT || refused.isEmpty()) {
-                claims.add(new CoverageClaim(since, since, reason));
+                claims.add(new CoverageClaim(brokenFrom, since, reason));
             }
         }
         if (breaks.isEmpty() && recording) {

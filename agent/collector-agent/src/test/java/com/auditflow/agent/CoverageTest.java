@@ -4,16 +4,20 @@ import com.auditflow.agent.collector.CoverageClaim;
 import com.auditflow.agent.collector.MySqlGeneralLogCollector;
 import com.auditflow.agent.publish.IngestionPublisher;
 import com.auditflow.common.json.AuditJson;
+import com.github.dockerjava.api.model.ExposedPort;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpsServer;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.PermissionDeniedDataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.testcontainers.junit.jupiter.Container;
@@ -26,15 +30,21 @@ import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
 import javax.net.ssl.TrustManagerFactory;
+import javax.sql.DataSource;
 import java.io.IOException;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
 import java.security.MessageDigest;
+import java.sql.Connection;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
@@ -67,8 +77,6 @@ class CoverageTest {
     private static SSLSocketFactory systemTrust;
     private static HttpsServer intake;
     private static JdbcTemplate ledger;
-    private static JdbcTemplate acmeRoot;
-    private static JdbcTemplate betaRoot;
     private static int sources;
 
     private Source acme;
@@ -102,8 +110,13 @@ class CoverageTest {
         ledger = new JdbcTemplate(new SingleConnectionDataSource(REGISTRY.getJdbcUrl(), REGISTRY.getUsername(),
                 REGISTRY.getPassword(), true));
         ledger.execute("CREATE ROLE intake LOGIN PASSWORD 'synthetic' IN ROLE auditflow_ingestion");
-        acmeRoot = root(ACME_SERVER);
-        betaRoot = root(BETA_SERVER);
+        for (MySQLContainer server : List.of(ACME_SERVER, BETA_SERVER)) {
+            var root = connection(server, "root", "test");
+            var db = new JdbcTemplate(root);
+            db.execute("CREATE USER agent IDENTIFIED BY 'read-only'");
+            db.execute("GRANT SELECT ON mysql.general_log TO agent");
+            root.destroy();
+        }
 
         intake = PackagedJarIT.secureReceiver(keys);
         intake.createContext("/api/v1/events/batch", exchange -> answer(exchange, CoverageTest::batch));
@@ -119,12 +132,11 @@ class CoverageTest {
         HttpsURLConnection.setDefaultSSLSocketFactory(context.getSocketFactory());
     }
 
-    private static JdbcTemplate root(MySQLContainer server) {
-        var db = new JdbcTemplate(new SingleConnectionDataSource(server.getJdbcUrl().replace("/shop", "/mysql"),
-                "root", "test", true));
-        db.execute("CREATE USER agent IDENTIFIED BY 'read-only'");
-        db.execute("GRANT SELECT ON mysql.general_log TO agent");
-        return db;
+    /** To the port that the server has now, which is another one after a restart. */
+    private static SingleConnectionDataSource connection(MySQLContainer server, String user, String password) {
+        String port = server.getCurrentContainerInfo().getNetworkSettings().getPorts().getBindings()
+                .get(ExposedPort.tcp(3306))[0].getHostPortSpec();
+        return new SingleConnectionDataSource("jdbc:mysql://" + server.getHost() + ":" + port + "/mysql", user, password, true);
     }
 
     @AfterAll
@@ -146,8 +158,14 @@ class CoverageTest {
         claims.clear();
         ledger.execute("TRUNCATE source_coverage, ingestion_credentials, ingestion_sources");
         sources++;
-        acme = new Source("acme", acmeRoot, ACME_SERVER);
-        beta = new Source("beta", betaRoot, BETA_SERVER);
+        acme = new Source("acme", ACME_SERVER);
+        beta = new Source("beta", BETA_SERVER);
+    }
+
+    @AfterEach
+    void disconnect() {
+        acme.disconnect();
+        beta.disconnect();
     }
 
     private record Answer(int status, String body) {
@@ -273,18 +291,22 @@ class CoverageTest {
     /** One customer's server and the collector that reads it. */
     private final class Source {
         private final String customer;
-        private final JdbcTemplate db;
+        private final MySQLContainer server;
         private final SourceBinding binding;
         private final String token;
-        private final SingleConnectionDataSource reader;
         private final Path checkpoint;
+        private SingleConnectionDataSource root;
+        private JdbcTemplate db;
+        private SingleConnectionDataSource reader;
+        private String moment;
+        private Runnable action;
         private MySqlGeneralLogCollector collector;
         private IngestionPublisher publisher;
 
-        Source(String customer, JdbcTemplate db, MySQLContainer server) {
+        Source(String customer, MySQLContainer server) {
             this.customer = customer;
-            this.db = db;
-            db.execute("SET time_zone = '+00:00'");
+            this.server = server;
+            connect();
             db.execute("SET GLOBAL general_log = ON");
             db.execute("TRUNCATE TABLE mysql.general_log");
             String instance = db.queryForObject("SELECT @@global.server_uuid", String.class);
@@ -292,9 +314,69 @@ class CoverageTest {
             ledger.update("INSERT INTO ingestion_sources(source_id, customer_id, kind, mysql_instance, dedicated, approval_ref)"
                     + " VALUES (?, ?, 'mysql', ?::uuid, true, 'A')", binding.source(), customer, instance);
             token = ledger.queryForObject("SELECT token FROM issue_ingestion_credential(?)", String.class, binding.source());
-            reader = new SingleConnectionDataSource(server.getJdbcUrl().replace("/shop", "/mysql"), "agent", "read-only", true);
             checkpoint = directory.resolve(customer + ".checkpoint");
             restart(Duration.ZERO, 500);
+        }
+
+        private void connect() {
+            root = connection(server, "root", "test");
+            reader = connection(server, "agent", "read-only");
+            db = new JdbcTemplate(root);
+            db.execute("SET time_zone = '+00:00'");
+        }
+
+        void disconnect() {
+            root.destroy();
+            reader.destroy();
+        }
+
+        /** Its configuration switches the log on. */
+        void restartServer() throws InterruptedException {
+            disconnect();
+            server.getDockerClient().restartContainerCmd(server.getContainerId()).exec();
+            for (int attempt = 0; ; attempt++) {
+                try {
+                    connect();
+                    break;
+                } catch (DataAccessException starting) {
+                    root.destroy();
+                    if (attempt == 120) {
+                        throw starting;
+                    }
+                    Thread.sleep(500);
+                }
+            }
+            restart();
+        }
+
+        /** Does something once, just before the collector sends the next statement that contains this. */
+        void before(String statement, Runnable action) {
+            this.moment = statement;
+            this.action = action;
+        }
+
+        private <T> T watched(Class<T> type, T real) {
+            return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, (proxy, method, args) -> {
+                if (moment != null && args != null && args.length > 0
+                        && args[0] instanceof String sql && sql.contains(moment)) {
+                    moment = null;
+                    action.run();
+                }
+                try {
+                    Object result = method.invoke(real, args);
+                    return result instanceof Connection next ? watched(Connection.class, next)
+                            : result instanceof PreparedStatement next ? watched(PreparedStatement.class, next)
+                            : result instanceof Statement next ? watched(Statement.class, next) : result;
+                } catch (InvocationTargetException e) {
+                    throw e.getCause();
+                }
+            }));
+        }
+
+        /** Moves the clock that the collector sees; 0 is right. */
+        void clockAhead(int seconds) {
+            new JdbcTemplate(reader).execute("SET timestamp = " + (seconds == 0 ? "DEFAULT"
+                    : now().plusSeconds(seconds).getEpochSecond()));
         }
 
         void restart() {
@@ -304,7 +386,7 @@ class CoverageTest {
         /** A new process, with nothing but what is on disk. */
         void restart(Duration lookback, int batchSize) {
             publisher();
-            collector = new MySqlGeneralLogCollector(reader, binding, "shop", batchSize, checkpoint.toString(), lookback,
+            collector = new MySqlGeneralLogCollector(watched(DataSource.class, reader), binding, "shop", batchSize, checkpoint.toString(), lookback,
                     () -> publisher.confirmedThrough());
         }
 
@@ -654,6 +736,202 @@ class CoverageTest {
         acme.db.execute("SET time_zone = '+00:00'");
         acme.poll();
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LEDGER_BEHIND", "EVENTS_REFUSED");
+    }
+
+    /** What happens to a log while the collector is looking at it. The marker is never delivered. */
+    private Instant lose(String marker, String... statements) {
+        acme.run(marker);
+        Instant lost = acme.now();
+        for (String statement : statements) {
+            acme.db.execute(statement);
+        }
+        return lost;
+    }
+
+    @Test
+    void anEnrollmentStartsAfterTheRowsThatItSkips() {
+        Instant[] skipped = new Instant[1];
+        acme.before("COUNT(*)", () -> skipped[0] = lose("skipped_marker"));
+        acme.poll();
+        acme.poll();
+        assertThat(acme.received("skipped_marker")).isEmpty();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
+        assertThat(acme.spans().get(0).from).isAfterOrEqualTo(skipped[0]);
+    }
+
+    @Test
+    void aLogReplacedWhileItIsReadIsAGapUpToTheNewOne() {
+        acme.poll();
+        Instant[] lost = new Instant[1];
+        acme.before("LIMIT ?, ?", () -> {
+            lost[0] = lose("erased_marker", "TRUNCATE TABLE mysql.general_log");
+            acme.run("in_new_log");
+        });
+        acme.poll();
+        acme.poll();
+        assertThat(acme.received("erased_marker")).isEmpty();
+        assertThat(acme.received("in_new_log")).hasSize(1);
+        assertThat(acme.spans()).hasSize(2);
+        assertGap(acme.spans(), 1, "LOG_REPLACED", lost[0], lost[0]);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"variables_info", "@@global.general_log"})
+    void aLogThatWasOffWhileItsSettingsAreReadIsAGap(String statement) {
+        acme.poll();
+        Instant[] lost = new Instant[1];
+        acme.before(statement, () -> {
+            acme.db.execute("SET GLOBAL general_log = OFF");
+            lost[0] = lose("unseen_marker", "SET GLOBAL general_log = ON");
+        });
+        acme.poll();
+        acme.poll();
+        assertThat(acme.received("unseen_marker")).isEmpty();
+        assertThat(acme.spans()).hasSize(2);
+        assertGap(acme.spans(), 1, "RECORDING_OFF", lost[0], lost[0]);
+    }
+
+    /** A restart clears the record of a change, and the configuration brings the log back. */
+    @Test
+    void aServerRestartIsAGapBecauseTheLogCanHaveBeenOffBefore() throws Exception {
+        acme.poll();
+        beta.poll();
+        acme.db.execute("SET GLOBAL general_log = OFF");
+        Instant lost = lose("unseen_marker");
+        acme.restartServer();
+        Instant up = acme.now();
+        acme.poll();
+        acme.run("after_restart");
+        acme.poll();
+        beta.poll();
+        assertThat(acme.received("unseen_marker")).isEmpty();
+        assertThat(acme.received("after_restart")).hasSize(1);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF");
+        assertGap(acme.spans(), 1, "RECORDING_OFF", lost, up);
+        assertThat(acme.spans().get(1).to).isAfterOrEqualTo(acme.received("after_restart").get(0).at);
+        assertThat(beta.reasons()).containsExactly("FIRST_ENROLLMENT");
+    }
+
+    /** A session keeps the setting it started with, however long it stays connected. */
+    @Test
+    void sessionsLeftOutOfTheLogEndCoverageUntilARestartEndsThem() throws Exception {
+        acme.poll();
+        List<Span> before = acme.spans();
+        try {
+            acme.db.execute("SET GLOBAL sql_log_off = ON");
+            var silent = connection(ACME_SERVER, "root", "test");
+            try {
+                new JdbcTemplate(silent).execute("SELECT 1");
+                acme.poll();
+                acme.db.execute("SET GLOBAL sql_log_off = OFF");
+                acme.poll();
+                acme.poll();
+                new JdbcTemplate(silent).execute("SELECT 1 AS hidden_marker");
+            } finally {
+                silent.destroy();
+            }
+            acme.run("visible_marker");
+            Instant hidden = acme.now();
+            acme.poll();
+            assertThat(acme.received("hidden_marker")).isEmpty();
+            assertThat(acme.received("visible_marker")).as("what is logged is still delivered").hasSize(1);
+            assertThat(acme.spans()).isEqualTo(before);
+
+            acme.restartServer();
+            acme.poll();
+            assertThat(acme.spans()).hasSize(2);
+            assertGap(acme.spans(), 1, "RECORDING_OFF", hidden, hidden);
+        } finally {
+            acme.restartServer();
+        }
+    }
+
+    @Test
+    void aServerThatDoesNotSayWhatChangedProvesNothing() {
+        acme.poll();
+        List<Span> before = acme.spans();
+        acme.before("performance_schema", () -> {
+            throw new PermissionDeniedDataAccessException("synthetic", null);
+        });
+        acme.poll();
+        Instant unknown = acme.now();
+        assertThat(acme.spans()).isEqualTo(before);
+        acme.poll();
+        assertThat(acme.spans()).hasSize(2);
+        assertGap(acme.spans(), 1, "RECORDING_OFF", unknown, unknown);
+    }
+
+    @Test
+    void aReplacedLogWithABacklogIsStillAGapUpToWhereItWasNoticed() {
+        acme.restart(Duration.ZERO, 5);
+        acme.poll();
+        Instant erased = lose("erased_marker", "TRUNCATE TABLE mysql.general_log");
+        for (int i = 0; i < 20; i++) {
+            acme.run("backlog_marker");
+        }
+        Instant noticed = acme.now();
+        acme.poll();
+        acme.poll();
+        assertThat(acme.received("backlog_marker")).hasSize(20);
+        assertThat(acme.spans()).hasSize(2);
+        assertGap(acme.spans(), 1, "LOG_REPLACED", erased, noticed);
+    }
+
+    @Test
+    void aSourceClockThatStepsBackDoesNotStopCollection() {
+        acme.clockAhead(240);
+        acme.poll();
+        List<Span> ahead = acme.spans();
+        acme.clockAhead(0);
+        acme.run("after_correction");
+        assertThat(acme.poll()).isTrue();
+        assertThat(acme.received("after_correction")).hasSize(1);
+        assertThat(acme.spans()).isEqualTo(ahead);
+    }
+
+    /** Until the time that was confirmed too early has come, a loss is inside a period already covered. */
+    @ParameterizedTest
+    @ValueSource(strings = {"LOG_REPLACED", "RECORDING_OFF", "CHECKPOINT_LOST"})
+    void aLossAfterTheSourceClockSteppedBackIsInsideItsGap(String reason) throws Exception {
+        acme.clockAhead(240);
+        acme.poll();
+        acme.clockAhead(0);
+        Instant lost;
+        switch (reason) {
+            case "LOG_REPLACED" -> lost = lose("lost_marker", "TRUNCATE TABLE mysql.general_log");
+            case "RECORDING_OFF" -> {
+                acme.db.execute("SET GLOBAL general_log = OFF");
+                lost = lose("lost_marker");
+                acme.poll();
+                acme.db.execute("SET GLOBAL general_log = ON");
+            }
+            default -> {
+                lost = lose("lost_marker", "TRUNCATE TABLE mysql.general_log");
+                Files.delete(acme.checkpoint);
+                acme.restart();
+            }
+        }
+        assertThat(acme.poll()).isTrue();
+        assertThat(acme.poll()).isTrue();
+        assertThat(acme.received("lost_marker")).isEmpty();
+        assertThat(acme.spans()).hasSize(2);
+        assertGap(acme.spans(), 1, reason, lost, acme.spans().get(0).to);
+    }
+
+    /** The last release reported a replaced log as an event only, and could stop with its backlog half delivered. */
+    @Test
+    void aCheckpointOfTheLastReleaseProvesNothingFromBeforeTheUpgrade() throws Exception {
+        acme.poll();
+        acme.run("while_upgrading");
+        Files.writeString(acme.checkpoint, acme.saved().replaceAll(",\"startedAt\":[^,}]+", ""));
+        ledger.execute("TRUNCATE source_coverage");
+        Instant upgraded = acme.now();
+        acme.restart();
+        acme.poll();
+        acme.poll();
+        assertThat(acme.received("while_upgrading")).hasSize(1);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
+        assertThat(acme.spans().get(0).from).isAfterOrEqualTo(upgraded);
     }
 
     @Test

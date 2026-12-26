@@ -43,16 +43,20 @@ A claim continues the previous one from the saved checkpoint. These breaks leave
 | --- | --- | --- |
 | `CHECKPOINT_LOST` | There is no checkpoint, but the registry has coverage. Rows still in the log are replayed from 24 hours before the last confirmed time. | When the collector started again. The replay cannot show that the log is whole. |
 | `LOG_REPLACED` | The last row read is no longer where it was. The new log is read from its start. | When that was noticed. |
-| `RECORDING_OFF` | The log was off or unreadable. Nothing is claimed until it is back. A logging setting that changed between two polls counts too, because the log can have been off in between. | When the log was first seen working again. |
+| `RECORDING_OFF` | The log was off or unreadable. Nothing is claimed until it is back. A logging setting that changed between two polls counts too, and so does every restart of the server, because the log can have been off in between. A restart clears the record of earlier changes. | When the log was first seen working again. |
 | `EVENTS_REFUSED` | Ingestion permanently refused an event, which is now only in quarantine. | At the time of the event. Several on one page give two gaps that enclose all of them. |
 
-Coverage starts at enrollment. Events that `AGENT_STARTUP_LOOKBACK` finds from before are delivered, but that time stays unproven. A first page with a refused event starts with `EVENTS_REFUSED` and can be followed by `LEDGER_BEHIND` up to the enrollment. `LEDGER_BEHIND` later on means that the registry has less than the collector confirmed, for example after restoring it from a backup.
+Coverage starts at enrollment, once the first page is read. Events that `AGENT_STARTUP_LOOKBACK` finds from before are delivered, but that time stays unproven. A first page with a refused event starts with `EVENTS_REFUSED` and can be followed by `LEDGER_BEHIND` up to the enrollment. `LEDGER_BEHIND` later on means that the registry has less than the collector confirmed, for example after restoring it from a backup.
 
 If the collector stops after recording a break and before saving its checkpoint, the next start finds the break again and records a second gap next to the first. It never shows less than was lost. For a first enrollment this reads as a lost checkpoint and replays up to 24 hours from before it.
 
 Keep the clock of the source database right. The registry refuses a claim that ends more than five minutes ahead of its own clock, and the collector holds the checkpoint until that time has come. A session can date its log rows in a time zone of its own. A refused event that seems to come from the future counts at the time its page was read.
 
-The collector sees the settings of the server. It cannot see a session that turns off its own logging with `sql_log_off`, or a log that was off and is on again after a server restart, because a restart clears the record of the change. Restrict the privileges for both and review restarts.
+If the clock was ahead and steps back, the period confirmed last can end up to five minutes in the future. A break found before that time has come gets a gap that also reaches back over those five minutes. A break found only after it cannot be told from one that happened later, so its gap starts where that period ended. Correct a clock gradually, and check the logging settings after any step.
+
+A session keeps the `sql_log_off` setting it connected with. Once anybody has set it globally while the server runs, sessions can stay out of the log after it is off again, and a connection pool can keep them for days. The collector goes on delivering what is logged but claims nothing until the server restarts, which ends those sessions. Then it records `RECORDING_OFF`. It also claims nothing while it cannot read when the server started and what was changed since. Both come from `performance_schema`, which every account can read from MySQL 8 on. Older servers deliver events without coverage.
+
+The collector cannot see a session that turns off its own logging with `sql_log_off`. Restrict the privilege for it.
 
 ## Check event attribution
 
@@ -68,7 +72,7 @@ Older events without attribution keep a null source. The console displays **Not 
 
 ## Checkpoint migration and recovery
 
-Upgrade ingestion before the collectors. A collector of this release holds its checkpoint until ingestion records coverage. A bound checkpoint from the previous release stays valid, and coverage starts at the time it holds.
+Upgrade ingestion before the collectors. A collector of this release holds its checkpoint until ingestion records coverage. A bound checkpoint from the previous release stays valid, and delivery goes on from its position. Coverage starts at the upgrade, because that release did not record replaced logs or restarts as gaps. If the registry already has coverage, for example after a rollback, the upgrade reads as a lost checkpoint.
 
 Do not silently reuse an old or unbound checkpoint. The collector now binds the cursor to the customer, source and actual MySQL server. Event IDs include the source and instance to avoid collisions. This changes the ID namespace for rows replayed from a previous release.
 

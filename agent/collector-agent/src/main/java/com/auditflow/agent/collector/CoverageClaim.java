@@ -14,11 +14,11 @@ public record CoverageClaim(Instant from, Instant to, Reason reason) {
 
     public enum Reason {
         FIRST_ENROLLMENT,
-        /** The registry has history and the disk has none. */
+        /** The registry has history and the disk has none, or nothing that proves what follows it. */
         CHECKPOINT_LOST,
         /** The last row read is not where it was. */
         LOG_REPLACED,
-        /** The log was off, or unreadable, or was perhaps off between two polls. */
+        /** The log was off, or unreadable, or was perhaps off between two polls or before a restart. */
         RECORDING_OFF,
         /** Intake will never take an event, so it exists only in quarantine. */
         EVENTS_REFUSED
