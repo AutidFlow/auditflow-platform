@@ -448,12 +448,13 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         }
     }
 
-    /** Intake needs seconds for an entry. What nobody claimed for an hour before the backup was nobody's. */
+    /** Intake needs seconds for an entry. Whoever had not claimed a record for an hour before the backup did not send it. */
     @Test
-    void aRestoredLedgerForgetsItsStartAndDoubtsOnlyRecentReceiptsWithoutACustomer() {
+    void aRestoredLedgerForgetsItsStartAndDoubtsOnlyRecentReceiptsOfDamagedRecords() {
         accept(source("first"), TOPIC, "{1}");
         setAside(TOPIC, 1, "first", null);
         setAside(TOPIC, 2, null, null);
+        setAside(TOPIC, 3, "first", "readable");
         jdbc.update("UPDATE set_aside_events SET broker_at = '2026-09-01T12:00:00Z', recorded_at = now() - interval '62 minutes'");
         jdbc.queryForObject("SELECT confirm_processing(now() - interval '1 minute')", Timestamp.class);
         login("alerting").update("INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, broker_at)"
@@ -462,11 +463,19 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(interruptions()).isEmpty();
         assertThat(jdbc.queryForList("SELECT FROM ledger_starts")).isEmpty();
 
-        jdbc.update("UPDATE set_aside_events SET recorded_at = now() - interval '59 minutes' WHERE consumer = 'enrichment'");
+        String recent = "UPDATE set_aside_events SET recorded_at = now() - interval '59 minutes' WHERE record_offset = ?";
+        jdbc.update(recent, 3);
+        jdbc.execute("SELECT forget_ledger()");
+        assertThat(interruptions()).isEmpty();
         List<String> told = List.of("OWNER_UNKNOWN 2026-09-02T00:00:00Z");
-        for (int again = 0; again < 2; again++) {
-            jdbc.execute("SELECT forget_ledger()");
-            assertThat(interruptions()).isEqualTo(told);
+        for (int damaged : List.of(1, 2)) {
+            jdbc.update("DELETE FROM processing_interruptions");
+            jdbc.update(recent, damaged);
+            for (int again = 0; again < 2; again++) {
+                jdbc.execute("SELECT forget_ledger()");
+                assertThat(interruptions()).isEqualTo(told);
+            }
+            jdbc.update("UPDATE set_aside_events SET recorded_at = now() - interval '62 minutes' WHERE record_offset = ?", damaged);
         }
 
         // Nothing was confirmed yet, so the backup can be of any age
@@ -794,6 +803,56 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         setAsideDamaged(5);
         reports("INCOMPLETE lost=1", "COMPLETE");
         assertThat(report("third")).isEqualTo("INCOMPLETE lost=1");
+    }
+
+    /** One claim got the receipt and was settled before the backup. The other one came later, and a restore forgets the dispute. */
+    @Test
+    void aDisputeThatIsNewerThanTheBackupConcernsEverybodyAfterTheRestore() throws Exception {
+        byte[] first = theLedgerIsKept();
+        byte[] third = covered("third");
+        accept(third, TOPIC, "{5}");
+        setAsideDamaged(5);
+        progress(TOPIC, 6);
+        assertThat(sweep()).isOne();
+        jdbc.queryForObject("SELECT confirm_processing(clock_timestamp())", Timestamp.class);
+        reports("COMPLETE", "COMPLETE");
+        accept(first, TOPIC, "{5}");
+        sweep();
+        reports("UNVERIFIED pending=1", "COMPLETE");
+        // The backup is from before that entry
+        jdbc.update("DELETE FROM accepted_batches WHERE customer_id = 'first'");
+
+        jdbc.execute("SELECT forget_ledger()");
+        reports("INCOMPLETE interruption=1", "INCOMPLETE interruption=1");
+        assertThat(report("third")).isEqualTo("INCOMPLETE setAside=1 interruption=1");
+    }
+
+    /**
+     * The broker lost a record that nobody had read and gave its position to
+     * another customer's. Both claims are honest, and the dispute is the only sign.
+     */
+    @Test
+    void aClaimWhoseEventIsGoneIsKeptAsLost() throws Exception {
+        accept(theLedgerIsKept(), TOPIC, "{5}");
+        accept(covered("third"), TOPIC, "{5}");
+        setAsideDamaged(5);
+        progress(TOPIC, 6);
+        sweep();
+        reports("UNVERIFIED pending=1", "COMPLETE");
+
+        // As in the runbook. The record that is there is proven to be the third customer's
+        jdbc.update("UPDATE set_aside_events SET customer_id = 'third', source_id = 'db-third' WHERE record_offset = 5");
+        jdbc.update("DELETE FROM accepted_batches WHERE disputed AND customer_id = 'third'");
+        jdbc.update("UPDATE accepted_batches SET lost = true, disputed = false WHERE disputed AND customer_id = 'first'");
+        for (int sweep = 0; sweep < 2; sweep++) {
+            reports("INCOMPLETE lost=1", "COMPLETE");
+            assertThat(report("third")).isEqualTo("INCOMPLETE setAside=1");
+            sweep();
+        }
+
+        // Nothing else tells its customer. So the row must never be deleted
+        jdbc.update("DELETE FROM accepted_batches WHERE customer_id = 'first'");
+        reports("COMPLETE", "COMPLETE");
     }
 
     /** The entries of what was stored are settled, so the ledger no longer says whose the records are that are read again. */

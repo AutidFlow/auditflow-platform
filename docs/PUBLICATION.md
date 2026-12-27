@@ -191,6 +191,8 @@ What this cannot find:
 After such an incident stop ingestion and enrichment before more is accepted.
 Compare the retained records with the stored events. As the owner set `lost` on
 the rows of `accepted_batches` that are neither stored nor on the topic any more.
+A [disputed record](RECOVERY.md#damaged-records) can be the first sign of such a loss:
+the broker gave the position of a lost record to another customer's.
 
 Never delete a position or lower one to silence the error alone.
 
@@ -208,8 +210,8 @@ carry. These are the steps that concern publication:
 3. As the owner run `SELECT forget_ledger();`. The restored ledger does not
    know what was accepted after the backup, so it must not claim to. Everybody then
    hears of a record from before the next entry of intake that expired, or that
-   has no entry and cannot be read, and of one that was set aside for nobody shortly
-   before the backup, whose entry may be missing from it. [Nobody is named](RECOVERY.md#damaged-records). Do the same
+   has no entry and cannot be read, and of a damaged one that was set aside shortly
+   before the backup, because an entry for it may be missing. [Nobody is named](RECOVERY.md#damaged-records). Do the same
    after a failover to a replica that lacked the last commits, and step 5 too.
 4. List the evidence objects written after the backup. Their upload receipts
    are gone. Verify each object as described above and record its receipt

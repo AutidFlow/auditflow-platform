@@ -2104,7 +2104,7 @@
       "type": "file",
       "name": "AcceptedEventsTest.java",
       "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
-      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events, that a claim on another customer's record moves nothing, and that a damaged record is in no report but that of the customer it was accepted from.",
+      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events, that a claim on another customer's record moves nothing and is not forgotten after a restore, and that a damaged record is in no report but that of the customer it was accepted from.",
       "tags": [
         "test",
         "coverage",

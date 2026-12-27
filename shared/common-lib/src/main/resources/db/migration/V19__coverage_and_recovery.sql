@@ -602,16 +602,17 @@ BEGIN
 END $$;
 
 -- For the owner of a restored database, before enrichment starts. The ledger must not
--- claim to know what was accepted after the backup. A receipt without a customer from
--- shortly before it can have lost its entry too: enrichment is sometimes faster than
--- intake, and does not read that record again. Then it can be anybody's. The backup is
+-- claim to know what was accepted after the backup. A damaged record that was set aside
+-- shortly before it can have lost an entry too, and is not read again: enrichment is
+-- sometimes faster than intake, and a second customer can have claimed the record after
+-- the first one got the receipt. Then it can be anybody's. The backup is
 -- no older than the confirmed time. Intake needs seconds for an entry, so an hour is ample.
 CREATE FUNCTION ${flyway:defaultSchema}.forget_ledger()
 RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     PERFORM ${flyway:defaultSchema}.note_interruption(least(s.broker_at, clock_timestamp()), 'OWNER_UNKNOWN')
        FROM ${flyway:defaultSchema}.set_aside_events s
-      WHERE s.consumer = 'enrichment' AND s.customer_id IS NULL
+      WHERE s.consumer = 'enrichment' AND (s.customer_id IS NULL OR s.event_id IS NULL)
         AND s.recorded_at > coalesce((SELECT c.through FROM ${flyway:defaultSchema}.processing_confirmed c), '-infinity') - interval '1 hour';
     DELETE FROM ${flyway:defaultSchema}.ledger_starts;
 END $$;

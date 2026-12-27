@@ -332,10 +332,12 @@ and approval changes made since the previous one. For a source, keep the exact
    It lacks what was accepted after the backup, but still says that it knows
    everything. If some of that expires before it is read again, or
    [is damaged](#damaged-records), only this makes the reports incomplete. A damaged
-   record that was set aside just before the backup is not read again, and its entry
-   can be newer than the backup. So each receipt without a customer from the last hour
-   before `processing_confirmed.through` in the backup, or later, becomes
-   `OWNER_UNKNOWN` here. Intake begins a new ledger when it opens.
+   record that was set aside just before the backup is not read again, and an entry
+   for it can be newer than the backup: the only one, or that of a second customer
+   who claimed it. The restore has then forgotten the dispute. So each receipt of a damaged
+   record from the last hour before `processing_confirmed.through` in the backup, or
+   later, becomes `OWNER_UNKNOWN` here, whether it names a customer or not. The entry names
+   nobody. Intake begins a new ledger when it opens.
 10. Start enrichment. Its stored positions are behind the consumer group, so it
     goes back by itself. Never reset its group. **Keep the gateway closed until
     all three hold.** The ledger of accepted events is as old as the backup, so
@@ -405,7 +407,7 @@ a valid customer ID.
   records from before V19, records that a restored database has forgotten, and a
   record that enrichment read before intake had written the very first entry of
   its partition. After a restore it also concerns
-  [receipts from shortly before the backup](#5-database-lost-restore-from-a-backup),
+  [damaged records that were set aside shortly before the backup](#5-database-lost-restore-from-a-backup),
   although the ledger did reach back to them. Nothing takes the notice back, also
   not when the owner is found.
 
@@ -426,9 +428,16 @@ can write to the topic. The alarm can come a moment too early, when enrichment
 is faster than the ledger. Then the receipt gets its customer within seconds.
 Never guess one, and do not take one from the key.
 
-**Two customers can claim one record.** Intake never gives out a position twice,
-so one of the claims is false: a credential or an ingestion instance is not to be
-trusted. The receipt keeps the customer it has, or none, and nothing moves from
+**Two customers can claim one record.** There are two explanations:
+
+- **The broker lost records that enrichment had not read yet, and gave their
+  positions out again.** Then both claims are honest. One event is gone, and this
+  dispute can be [the only sign of the loss](PUBLICATION.md#a-raw-topic-that-lost-its-log).
+- **One claim is false.** A source's credential alone cannot make one, because intake
+  only records positions that Kafka acknowledged for that source. It takes the login of
+  ingestion or a compromised instance of it.
+
+The receipt keeps the customer it has, or none, and nothing moves from
 one customer to the other. A claim that does not match the receipt stays in the
 ledger as `disputed`, and the event is pending in the reports of whoever made it.
 The counter `auditflow.enrichment.disputed` goes up and the log has an error.
@@ -447,11 +456,29 @@ If the topic loses its log, the dispute is about a record that is gone. When
 [the owner accepts that](PUBLICATION.md#a-raw-topic-that-lost-its-log), the event
 counts as lost for everybody who claimed it, and the rows are not disputed any more.
 
-1. Find out from the logs of intake and of both sources who sent the record.
-   Tell neither customer about the other.
-2. Withdraw the source whose claim is false.
+1. **Check the partition for a loss first**, before you withdraw a source or delete a
+   row. Look in the logs of the broker for a restart, a new leader or a truncation
+   between the two `accepted_at`. Compare the acknowledged events of all senders around
+   that time with the stored rows and with what is on the topic. If events
+   are missing, others are lost too: follow [the steps after such a
+   loss](PUBLICATION.md#a-raw-topic-that-lost-its-log).
+2. Find out from the logs of intake and of both sources who sent the record that is
+   on the topic now. Tell neither customer about the other.
 3. As the owner, set `customer_id` and `source_id` of the receipt if the record
-   is proven to be somebody's. Then delete the disputed rows.
+   is proven to be somebody's. Then delete that customer's disputed row for it. The receipt
+   now stands for the event.
+4. **Never delete a claim whose event is neither stored nor on the topic.** Nothing else
+   tells its customer, and the report would read complete. Mark it as lost:
+
+   ```sql
+   UPDATE accepted_batches SET lost = true, disputed = false WHERE id = :id;
+   ```
+
+   Do that for the whole row, even if only some of its `offsets` are gone. The
+   count is an upper bound anyway. In doubt, treat a claim like this too.
+5. Delete a claim only if it is proven that intake never accepted such an event.
+   Then somebody else used the login of ingestion. Replace that login and every instance,
+   and distrust all that the ledger got since. No customer's source is to blame.
 
 ## What cannot be recovered
 

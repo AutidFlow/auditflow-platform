@@ -290,7 +290,8 @@ happens in four cases:
   expired or were on a replaced topic.
 - A record from before this ledger, that a restored ledger has forgotten, or that
   was read before the first entry of its partition, [is damaged](RECOVERY.md#damaged-records).
-  So is one that was set aside for nobody shortly before the backup that was restored.
+  So is one that was set aside shortly before the backup that was restored, also if
+  its receipt names a customer: a claim of another one can be newer than the backup.
 - A topic is [replaced](PUBLICATION.md#a-recreated-raw-topic) and one of its partitions never got an accepted event.
   Nothing shows since when the ledger covers that partition, so this also
   happens **without any loss**. It is likely with few customers.
@@ -310,7 +311,13 @@ by that day, and not whose it was, or how much.
 The ledger is as good as the login of intake. A source's credential cannot make
 it reach further back than it did, so it cannot take such an entry away from the
 others. But whoever holds the ingestion login itself decides what the ledger
-says. It can make the first entry of a partition, and it can leave entries out.
+says. It can make the first entry of a partition, and it can leave entries out. It can
+also name the position of another customer's record. If that record is damaged, the false
+claim can get the receipt. It shows nothing of the record, and the true claim then stays pending as
+[disputed](RECOVERY.md#damaged-records) instead of getting lost. A restore forgets a
+dispute that is newer than the backup. So `forget_ledger()` tells everybody that a
+damaged record from the last hour before the backup may be theirs. Only a true claim that
+came more than an hour after the receipt, and after the backup, would still be forgotten.
 
 ### Partitions
 
