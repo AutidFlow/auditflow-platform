@@ -320,7 +320,8 @@ $$;
 
 -- Remove what storage has passed. First give a receipt that no readable event
 -- proves to the customer it was accepted from: the entry may be newer than the
--- receipt, and a damaged key can name somebody else.
+-- receipt, and a damaged key can name somebody else. But intake makes the entry
+-- within seconds of the record. A receipt from long before it is of another record.
 CREATE FUNCTION ${flyway:defaultSchema}.settle_accepted_batches(batch_size integer)
 RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -340,6 +341,7 @@ BEGIN
           FROM done d
          WHERE s.consumer = 'enrichment' AND s.topic = d.topic AND s.topic_id = d.topic_id AND s.partition = d.partition
            AND s.record_offset = ANY (d.offsets) AND s.event_id IS NULL AND s.customer_id IS DISTINCT FROM d.customer_id
+           AND d.accepted_at <= s.recorded_at + interval '1 minute'
     )
     DELETE FROM ${flyway:defaultSchema}.accepted_batches b USING done d WHERE b.id = d.id;
     GET DIAGNOSTICS settled = ROW_COUNT;
@@ -523,7 +525,7 @@ GRANT SELECT (source_id, customer_id, kind, enrolled_at, retired_at, earliest_ev
 GRANT SELECT ON ${flyway:defaultSchema}.source_coverage
     TO auditflow_tenant, auditflow_guest, auditflow_reconciliation;
 -- Positions in a shared topic count everybody's traffic. Only a verifier sees them.
-GRANT SELECT (customer_id, event_id, source_id, occurred_at, broker_at, recorded_at)
+GRANT SELECT (consumer, customer_id, event_id, source_id, occurred_at, broker_at, recorded_at)
     ON ${flyway:defaultSchema}.set_aside_events TO auditflow_tenant, auditflow_guest;
 GRANT SELECT ON ${flyway:defaultSchema}.set_aside_events TO auditflow_reconciliation;
 -- An event that is set aside and later stored, then purged, counts as resolved

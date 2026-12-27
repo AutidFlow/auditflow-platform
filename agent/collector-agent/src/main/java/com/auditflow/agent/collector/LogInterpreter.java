@@ -23,6 +23,10 @@ import java.util.regex.Pattern;
  * {@code LOGIN_SUCCESS} once the session does something, and a
  * {@code LOGIN_FAILURE} when it is refused. Taken for a success right away,
  * somebody guessing passwords would look like a thousand logins.
+ *
+ * <p>Whether both rows are in one read depends on when it happens. An event ID
+ * must always stand for the same content, so an outcome that both rows
+ * make has an ID of its own.
  */
 final class LogInterpreter {
 
@@ -102,9 +106,16 @@ final class LogInterpreter {
         Integer attempt = attempts.remove(row.threadId());
         if (attempt == null) {
             events.add(failure);
+        } else if (row.command().equals("Init DB")) {
+            // By itself this row is reported as something else
+            events.set(attempt, failure.toBuilder().eventId(outcomeId(events.get(attempt), row)).build());
         } else {
             events.set(attempt, failure);
         }
+    }
+
+    private static String outcomeId(AuditEvent attempt, LogRow row) {
+        return "mysql-" + Hash.of(16, attempt.getEventId(), "|", row.id());
     }
 
     /** Whatever a session does shows that its login went well. */
@@ -121,6 +132,7 @@ final class LogInterpreter {
         boolean refusedPerhaps = attempt.getUserId().equals(Account.UNKNOWN) && row.command().equals("Quit");
         Account account = Account.of(row.userHost());
         events.set(index, attempt.toBuilder()
+                .eventId(outcomeId(attempt, row))
                 .userId(account.user())
                 .ipAddress(account.address())
                 .action(refusedPerhaps ? LOGIN_ATTEMPT : LOGIN_SUCCESS)

@@ -131,8 +131,8 @@ public class EventIntake {
         if (events.isEmpty() || ledger.isEmpty()) {
             return publisher.append(events).isPresent();
         }
-        // Read before sending. If the topic is replaced meanwhile, the entry names the old one
-        // and stays outstanding. The other way round, a lost event would look stored.
+        // Read before sending, and again before the entry is made. If the topic is replaced in
+        // between, nobody can say which of the two has the events, and both count from 0.
         String topicId = ledger.get().topicId();
         return topicId != null && publisher.append(events)
                 .filter(batches -> ledger.get().record(credential, topicId, batches)).isPresent();

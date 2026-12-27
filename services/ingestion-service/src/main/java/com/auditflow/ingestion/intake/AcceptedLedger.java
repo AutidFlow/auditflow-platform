@@ -41,13 +41,15 @@ public class AcceptedLedger {
     private static final Logger log = LoggerFactory.getLogger(AcceptedLedger.class);
     private static final long MAX_AGE = Duration.ofSeconds(10).toNanos();
 
-    private record Reading(String id, long at) {
+    /** @param id null when the broker gave none */
+    private record Reading(@Nullable String id, long at) {
     }
 
     private final KafkaConnection kafka;
     private final String topic;
     private final Registry registry;
     private volatile @Nullable Reading latest;
+    private @Nullable Reading asked;
     private @Nullable Admin admin;
     private boolean failed;
 
@@ -63,8 +65,15 @@ public class AcceptedLedger {
         return reading == null || System.nanoTime() - reading.at() > MAX_AGE ? null : reading.id();
     }
 
-    /** @return whether every batch is on record. When not, the source must not hear that it is accepted */
+    /**
+     * @param topicId what {@link #topicId()} was before Kafka got the events
+     * @return whether every batch is on record. When not, the source must not hear that it is accepted
+     */
     boolean record(String credential, String topicId, List<AcceptedBatch> batches) {
+        if (!topicId.equals(topicIdNow())) {
+            log.warn("Kafka has the events of a request, but not certainly in the topic they were sent to");
+            return false;
+        }
         try {
             for (AcceptedBatch batch : batches) {
                 registry.recordAccepted(credential, topic, topicId, batch);
@@ -76,9 +85,21 @@ public class AcceptedLedger {
         }
     }
 
+    /** From the broker, asked after this call. Requests that wait together share an answer, also when there is none. */
+    private @Nullable String topicIdNow() {
+        long now = System.nanoTime();
+        synchronized (this) {
+            if (asked == null || asked.at() - now < 0) {
+                readTopicId();
+            }
+            return asked.id();
+        }
+    }
+
     @Scheduled(fixedDelay = 1_000)
     synchronized void readTopicId() {
-        long asked = System.nanoTime();
+        long now = System.nanoTime();
+        asked = new Reading(null, now);
         try {
             if (admin == null) {
                 admin = Admin.create(kafka.adminProperties());
@@ -87,7 +108,7 @@ public class AcceptedLedger {
             if (Uuid.ZERO_UUID.equals(id)) {
                 throw new IllegalStateException("The broker gives topics no ID");
             }
-            latest = new Reading(id.toString(), asked);
+            asked = latest = new Reading(id.toString(), now);
             failed = false;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();

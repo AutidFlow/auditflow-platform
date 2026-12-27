@@ -111,7 +111,8 @@ span with `CHECKPOINT_LOST`.
 5. Compare the retained log with the stored events of that source.
 
 **Loss.** Nothing that is still in the log. Events that were already stored
-count as replays. The period from the last confirmed time to the restart stays
+count as replays. A login can appear once more, as an attempt or as a success,
+because [that depends on where a page ends](SOURCES.md#coverage). The period from the last confirmed time to the restart stays
 incomplete, because the replay cannot show that the log is whole.
 
 ## 3. Source log replaced or not recording

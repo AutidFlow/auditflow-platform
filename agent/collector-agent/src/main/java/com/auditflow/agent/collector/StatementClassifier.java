@@ -3,7 +3,6 @@ package com.auditflow.agent.collector;
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.sql.SqlRedactor;
 
-import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Optional;
@@ -94,6 +93,12 @@ final class StatementClassifier {
     private static final Pattern SILENCE = Pattern.compile("sql_log_off", Pattern.CASE_INSENSITIVE);
     private static final Pattern DEFINES = Pattern.compile("(?:CREATE|ALTER)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern ROUTINE = Pattern.compile("(?:PROCEDURE|FUNCTION|TRIGGER|EVENT)\\b", Pattern.CASE_INSENSITIVE);
+    /** The verbs of a statement that can turn out to be one of those when its end is missing. */
+    private static final Set<String> CAN_DEFINE = Set.of("CREATE", "ALTER", OTHER);
+    private static final Pattern OTHER_OBJECT = Pattern.compile("^[ (]*(?:CREATE|ALTER)(?: OR REPLACE)?"
+            + "(?: (?:TEMPORARY|UNIQUE|FULLTEXT|SPATIAL|UNDO))?"
+            + " (?:TABLE|VIEW|INDEX|USER|ROLE|DATABASE|SCHEMA|SERVER|TABLESPACE|LOGFILE|INSTANCE|RESOURCE)\\b",
+            Pattern.CASE_INSENSITIVE);
     private static final Pattern LOGGING_WORD = Pattern.compile("\\b" + LOGGING, Pattern.CASE_INSENSITIVE);
     /** Not {@code app.general_log}, a table of the customer's own, nor {@code @log_output}, a variable of the session's. */
     private static final Pattern LOGGING_NAME =
@@ -119,7 +124,8 @@ final class StatementClassifier {
     }
 
     /**
-     * @param cut whether the statement went on after this
+     * @param cut whether the statement went on after this. What is missing can be anything, so such a statement
+     *            always counts as one that can leave the log
      * @return empty when the statement did nothing worth recording
      */
     static Optional<Finding> classify(String statement, boolean cut) {
@@ -129,17 +135,19 @@ final class StatementClassifier {
         // redactor cannot know, and a "?" it leaves may then stand for code.
         boolean certain = statement.indexOf('\\') < 0;
         if (query.isEmpty() && cut) {
-            return Optional.of(new Finding(Kind.ORDINARY.type, OTHER, null, true, false));
+            return Optional.of(new Finding(Kind.ORDINARY.type, OTHER, null, true, true));
         }
-        if (query.isEmpty() || certain && CHATTER.matcher(query).matches()) {
+        if (query.isEmpty() || !cut && certain && CHATTER.matcher(query).matches()) {
             return Optional.empty();
         }
         Judgement worst = judge(query, certain);
         Set<String> verbs = new HashSet<>(Set.of(worst.verb));
+        boolean unfinished = false;
         // log_raw puts everything a client sends at once into one row
-        for (String part : query.split(";")) {
+        for (String part : query.split(";", cut ? -1 : 0)) {
             Judgement judged = judge(part, certain);
             verbs.add(judged.verb);
+            unfinished |= cut && CAN_DEFINE.contains(judged.verb) && !OTHER_OBJECT.matcher(part).find();
             worst = worst.or(judged);
         }
         boolean unseen = redaction.ambiguousQuote() || query.length() > SqlRedactor.MAX_LENGTH;
@@ -152,10 +160,9 @@ final class StatementClassifier {
         boolean auditing = worst.kind == Kind.AUDITING;
         boolean named = SILENCE.matcher(statement).find();
         // A routine can keep the statement in a string and run it from there, and that is not logged
-        boolean lasting = (named || cut) && (unseen || verbs.contains("CREATE") || verbs.contains("ALTER"))
+        boolean lasting = unfinished || (named || cut) && (unseen || verbs.contains("CREATE") || verbs.contains("ALTER"))
                 && definesRoutine(statement);
-        boolean silence = lasting || named && auditing
-                || cut && (verbs.contains(OTHER) || !Collections.disjoint(verbs, CHANGES_LOGGING));
+        boolean silence = cut || lasting || named && auditing;
         return Optional.of(new Finding(worst.kind.type, auditing ? AUDIT_CONFIG_CHANGE : worst.verb, query, silence, lasting));
     }
 

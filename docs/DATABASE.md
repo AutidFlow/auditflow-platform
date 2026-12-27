@@ -201,8 +201,10 @@ recorded, they are unverified. The code tour lists
   no time, and leave the periods they can belong to unverified.
 - `set_aside_events` holds one receipt per record and consumer that gave up on
   it, with no payload. A damaged record gets the customer that the ledger has
-  for its position. One that was accepted from nobody has a null `customer_id`.
-  Only the owner can see it, and [it is an alarm](RECOVERY.md#damaged-records):
+  for its position, if that entry was made before the receipt or up to a
+  minute after it. One that was accepted from nobody has a null `customer_id`.
+  Only those of enrichment count in a report, because an event that alerting
+  gave up on is stored. Only the owner can see one without a customer, and [it is an alarm](RECOVERY.md#damaged-records):
   `SELECT count(*) FROM set_aside_events WHERE customer_id IS NULL`.
 
 Row policies now apply to `ingestion_sources`, so that customers can read

@@ -28,6 +28,10 @@ final class HttpSource {
         this.token = token;
     }
 
+    String token() {
+        return token;
+    }
+
     HttpResponse<String> post(String path, String json) {
         return send(request(path).POST(BodyPublishers.ofString(json))).join();
     }

@@ -25,6 +25,7 @@ import tools.jackson.databind.ObjectReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -50,12 +51,15 @@ class EnrollmentController {
 
     private final SourceAuthority authority;
     private final TokenBucketLimiter rate;
+    private final Duration bodyTimeout;
     private final Set<String> inProgress = ConcurrentHashMap.newKeySet();
 
     EnrollmentController(SourceAuthority authority,
                          @Value("${audit.ingestion.coverage-rate-limit.requests-per-second:10}") double requestsPerSecond,
-                         @Value("${audit.ingestion.coverage-rate-limit.burst:100}") long burst) {
+                         @Value("${audit.ingestion.coverage-rate-limit.burst:100}") long burst,
+                         @Value("${audit.ingestion.body-timeout:20s}") Duration bodyTimeout) {
         this.authority = authority;
+        this.bodyTimeout = bodyTimeout;
         this.rate = new TokenBucketLimiter(burst, requestsPerSecond, MAX_TRACKED_SOURCES);
     }
 
@@ -82,17 +86,19 @@ class EnrollmentController {
     @PostMapping(path = "/api/v1/source/coverage", consumes = MediaType.APPLICATION_JSON_VALUE)
     ResponseEntity<Coverage> record(@RequestAttribute(IngestTokenFilter.SOURCE_ATTRIBUTE) Source source,
                                     @RequestHeader(IngestTokenFilter.TOKEN_HEADER) String credential,
-                                    InputStream body) throws IOException {
-        byte[] json = body.readNBytes(MAX_CLAIM_BYTES + 1);
-        if (json.length > MAX_CLAIM_BYTES) {
-            throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE, "a claim has at most " + MAX_CLAIM_BYTES + " bytes");
-        }
-        Claim claim = read(json);
-        return answer(source, () -> authority.recordCoverage(credential, claim.from(), claim.to(), claim.reason()));
+                                    InputStream body) {
+        return answer(source, () -> {
+            Claim claim = read(body);
+            return authority.recordCoverage(credential, claim.from(), claim.to(), claim.reason());
+        });
     }
 
-    private static Claim read(byte[] json) {
+    private Claim read(InputStream body) {
         try {
+            byte[] json = new BodyReader(body, bodyTimeout).next(MAX_CLAIM_BYTES + 1);
+            if (json.length > MAX_CLAIM_BYTES) {
+                throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE, "a claim has at most " + MAX_CLAIM_BYTES + " bytes");
+            }
             Claim claim = CLAIM.readValue(json);
             if (claim != null && claim.from() != null && claim.to() != null
                     && !claim.from().isBefore(Instant.EPOCH) && !claim.from().isAfter(claim.to())
@@ -101,6 +107,8 @@ class EnrollmentController {
             }
         } catch (JacksonException e) {
             // answered below, without repeating any of it
+        } catch (IOException e) {
+            throw new ResponseStatusException(HttpStatus.REQUEST_TIMEOUT, "the claim did not arrive; send it again");
         }
         throw new ResponseStatusException(HttpStatus.BAD_REQUEST,
                 "send one JSON object with from, to and optionally reason, where from and to are ISO-8601 times in order");
@@ -114,7 +122,8 @@ class EnrollmentController {
      * What the database says about a failure stays here. Only its kind is for the source.
      *
      * <p>The database lets one claim of a source in at a time. The others would
-     * wait there with a connection each, so they are turned away here.
+     * wait there with a connection each, so they are turned away here, before
+     * a claim is read. A source that never sends the end of one waits alone.
      */
     private ResponseEntity<Coverage> answer(Source source, Decision decision) {
         if (source.mysqlInstance() == null) {

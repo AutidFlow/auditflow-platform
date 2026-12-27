@@ -172,7 +172,7 @@ final class Coverage {
                     SELECT event_id, coalesce(occurred_at, ?) AS since,
                            coalesce(occurred_at, broker_at) >= ? AND coalesce(occurred_at, broker_at) < ? AS dated
                     FROM set_aside_events s
-                    WHERE customer_id = ? AND (occurred_at >= ? AND occurred_at < ?
+                    WHERE customer_id = ? AND consumer = 'enrichment' AND (occurred_at >= ? AND occurred_at < ?
                                                OR occurred_at IS NULL AND broker_at + interval '5 minutes' >= ?)
                       AND NOT EXISTS (SELECT FROM audit_events e WHERE e.customer_id = s.customer_id AND e.event_id = s.event_id
                                       AND (s.occurred_at IS NULL OR e.occurred_at = s.occurred_at))

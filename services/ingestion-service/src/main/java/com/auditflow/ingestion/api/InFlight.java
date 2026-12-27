@@ -10,6 +10,8 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.SequenceInputStream;
+import java.net.SocketTimeoutException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -40,14 +42,17 @@ class InFlight {
 
     private final Semaphore permits;
     private final int perSource;
+    private final Duration bodyTimeout;
     private final Map<String, Integer> heldBySource = new ConcurrentHashMap<>();
 
     InFlight(@Value("${audit.ingestion.max-in-flight:150}") int max,
-             @Value("${server.tomcat.threads.max:200}") int threads) {
+             @Value("${server.tomcat.threads.max:200}") int threads,
+             @Value("${audit.ingestion.body-timeout:20s}") Duration bodyTimeout) {
         if (max < 1 || max >= threads) {
             throw new IllegalArgumentException("audit.ingestion.max-in-flight is " + max + ": it must be at least 1 and"
                     + " below server.tomcat.threads.max (" + threads + "), which leaves threads for the health probes");
         }
+        this.bodyTimeout = bodyTimeout;
         this.permits = new Semaphore(max);
         this.perSource = Math.max(1, max * 3 / 4);
     }
@@ -78,9 +83,10 @@ class InFlight {
             parts = List.of();
             List<byte[]> received = new ArrayList<>();
             int length = 0;
+            BodyReader reader = new BodyReader(body, bodyTimeout);
             try {
                 byte[] part;
-                while ((part = body.readNBytes(PERMIT_BYTES)).length > 0) {
+                while ((part = reader.next(PERMIT_BYTES)).length > 0) {
                     length += part.length;
                     if (length > maxBytes) {
                         throw new RefusedException(Reason.TOO_LARGE, 1, 0,
@@ -91,6 +97,9 @@ class InFlight {
                     }
                     received.add(part);
                 }
+            } catch (SocketTimeoutException e) {
+                // The events are not at fault, so the source must not give up on them
+                throw RefusedException.notStored(1, "the request body took too long; send it again");
             } catch (IOException e) {
                 throw new RefusedException(Reason.MALFORMED, 1, 0, "the request body could not be read to its end");
             }

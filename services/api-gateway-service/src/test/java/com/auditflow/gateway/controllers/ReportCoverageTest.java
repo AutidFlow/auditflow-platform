@@ -385,6 +385,18 @@ class ReportCoverageTest extends DatabaseTest {
                 .andExpect(jsonPath("$.coverage.setAside").value(0));
     }
 
+    /** The event is stored. Only its rules were not checked. */
+    @Test
+    void whatAlertingSetAsideIsMissingFromNoReport() throws Exception {
+        covered("acme");
+        setAside("alerting", 1, "acme", null, null, day(6));
+        setAside("alerting", 2, "acme", null, null, AFTER);
+        setAside("alerting", 3, "acme", "e-unknown", day(7), day(7));
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.setAside").value(0))
+                .andExpect(jsonPath("$.coverage.setAsideUndated").value(0));
+    }
+
     /** The first version of an event wins, so the one that was set aside is in no report. */
     @Test
     void anotherEventWithTheSameIdDoesNotResolveTheOneThatWasSetAside() throws Exception {

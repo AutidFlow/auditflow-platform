@@ -12,6 +12,8 @@ import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -20,8 +22,10 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
+import java.net.Socket;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -33,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static com.auditflow.ingestion.TestEvents.event;
@@ -52,6 +57,7 @@ class AcceptedLedgerTest {
     @Container
     private static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.1")
             .withEnv("KAFKA_HEAP_OPTS", "-Xms128m -Xmx256m")
+            .withEnv("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
             .withStartupTimeout(Duration.ofMinutes(2));
 
     private static final String EVENTS = "/api/v1/events";
@@ -73,6 +79,8 @@ class AcceptedLedgerTest {
                 "--server.port=0", "--spring.kafka.bootstrap-servers=" + KAFKA.getBootstrapServers(),
                 "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
                 "--spring.datasource.username=source_reader", "--spring.datasource.password=synthetic",
+                // every source here is one address
+                "--audit.ingestion.rate-limit.enabled=false",
                 "--audit.ingestion.coverage-rate-limit.burst=5",
                 "--audit.ingestion.coverage-rate-limit.requests-per-second=0.001");
         port = ((WebServerApplicationContext) app).getWebServer().getPort();
@@ -142,6 +150,69 @@ class AcceptedLedgerTest {
         assertThat(topicId()).isNotEqualTo(before);
         assertThat(strings("SELECT topic_id FROM accepted_batches WHERE source_id = 'replaced' ORDER BY id"))
                 .containsExactly(before, topicId());
+    }
+
+    /** A new topic starts over at 0, where the old one was read long ago. */
+    @Test
+    void aRequestThatOutlivesItsTopicIsNotOnRecordUnderTheOldOne() throws Exception {
+        HttpSource acme = api("outlived", "acme");
+        String batch = json(List.of(event("o-1", "acme"), event("o-2", "acme")));
+        String before;
+        HttpResponse<String> answer;
+        long waited;
+        int attempts = 0;
+        do {
+            before = topicId();
+            kafka.deleteTopics(List.of("audit-events")).all().get();
+            long sent = System.nanoTime();
+            var request = CompletableFuture.supplyAsync(() -> acme.post(EVENTS + "/batch", batch));
+            Thread.sleep(500);
+            kafka.createTopics(List.of(KafkaConnection.topic("audit-events", 6, Duration.ofDays(7)))).all().get();
+            answer = request.join();
+            waited = Duration.ofNanos(System.nanoTime() - sent).toMillis();
+            await().until(AcceptedLedgerTest::ready);
+        } while (waited < 500 && ++attempts < 10);
+
+        assertThat(waited).as("it was on its way when the topic was replaced").isGreaterThan(500);
+        assertThat(positionsOf("o-1", "o-2")).as("the new topic has it").hasSize(2);
+        assertNotStored(answer);
+        assertThat(entries("outlived")).isEmpty();
+        assertThat(acme.post(EVENTS + "/batch", batch).statusCode()).isEqualTo(200);
+        assertThat(strings("SELECT topic_id FROM accepted_batches WHERE source_id = 'outlived'"))
+                .containsExactly(topicId()).doesNotContain(before);
+    }
+
+    /** More of them than there are threads. */
+    @ParameterizedTest
+    @CsvSource({"claims, POST, /api/v1/source/coverage, application/json", "events, POST, /api/v1/events, application/json",
+            "nobody, POST, /api/v1/events, application/json", "forms, PUT, /api/v1/events, application/x-www-form-urlencoded",
+            "files, POST, /api/v1/events, multipart/form-data; boundary=b"})
+    void bodiesThatNeverEndDoNotKeepAnotherCustomerFromBeingServed(String who, String method, String path, String type)
+            throws Exception {
+        HttpSource beta = api("served-" + who, "beta");
+        Collector other = collector("claims-" + who, "beta");
+        Collector slow = collector("slow-" + who, "acme");
+        String identity = who.equals("nobody") ? "" : "X-Audit-Token: " + slow.http.token() + "\r\nX-Audit-Instance: " + slow.instance
+                + "\r\nX-Audit-Source: " + slow.source + "\r\nX-Audit-Customer: acme\r\n";
+        List<Socket> open = new ArrayList<>();
+        try {
+            for (int i = 0; i < 300; i++) {
+                Socket socket = new Socket("localhost", port);
+                open.add(socket);
+                socket.getOutputStream().write((method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" + identity
+                        + "Content-Type: " + type + "\r\nContent-Length: 500\r\n\r\n{").getBytes(StandardCharsets.US_ASCII));
+            }
+            Thread.sleep(1_000);
+            for (int i = 0; i < 5; i++) {
+                assertThat(beta.send(beta.request(EVENTS).timeout(Duration.ofSeconds(3)).POST(HttpRequest.BodyPublishers.ofString(
+                        json(event("s-" + who + i, "beta"))))).join().statusCode()).isEqualTo(202);
+            }
+            assertThat(other.claim().get(3, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+        } finally {
+            for (Socket socket : open) {
+                socket.close();
+            }
+        }
     }
 
     @Test

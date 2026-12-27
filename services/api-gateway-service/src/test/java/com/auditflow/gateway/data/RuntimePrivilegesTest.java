@@ -242,7 +242,7 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
         writer.update(SET_ASIDE, "enrichment", "audit-events", 1, "helios-payments", "same");
         writer.update(SET_ASIDE, "enrichment", "audit-events", 2, "foreign", "same");
         writer.update(SET_ASIDE, "enrichment", "audit-events", 3, null, "same");
-        String sql = "SELECT customer_id FROM (SELECT customer_id, event_id, source_id, occurred_at, broker_at, recorded_at"
+        String sql = "SELECT customer_id FROM (SELECT consumer, customer_id, event_id, source_id, occurred_at, broker_at, recorded_at"
                 + " FROM set_aside_events) s";
         for (String workload : new String[]{"guest", "reconciliation"}) {
             var db = onOneConnection(login(workload));
@@ -253,7 +253,6 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
             assertThat(db.queryForList(sql, String.class)).isEmpty();
         }
         denied(login("guest"), "SELECT record_offset FROM set_aside_events");
-        denied(login("guest"), "SELECT consumer FROM set_aside_events");
         denied(login("guest"), "SELECT topic_id FROM set_aside_events");
         var verifier = login("reconciliation");
         scoped(verifier, "foreign", () -> assertThat(verifier.queryForObject(

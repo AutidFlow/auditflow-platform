@@ -8,6 +8,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -100,12 +102,51 @@ class MySqlGeneralLogCollectorTest {
     }
 
     @Test
-    void whatWasCutOffCountsUnlessItsVerbCannotLeaveTheLog() {
-        for (String statement : List.of("SET @padding = 'xxx", "/* padding", "CREATE TABLE t (id INT")) {
-            assertThat(StatementClassifier.classify(statement, true).orElseThrow().silence()).as(statement).isTrue();
+    void whatWasCutOffCanBeAnything() {
+        for (String statement : List.of("SET @padding = 'xxx", "SET autocommit=1      ", "SET autocommit=1 /* padding",
+                "INSERT INTO t VALUES ('xxx", "INSERT INTO t VALUES ('it\\'s'), ('a; b CREATE", "SELECT 1", "CREATE TABLE t (id INT", "create temporary table t (id INT",
+                "CREATE UNIQUE INDEX i ON t (id", "ALTER USER a IDENTIFIED BY 'xxx", "CREATE OR REPLACE VIEW v AS SELECT 1")) {
+            var finding = StatementClassifier.classify(statement, true).orElseThrow();
+            assertThat(finding.silence()).as(statement).isTrue();
+            assertThat(finding.lasting()).as(statement).isFalse();
         }
-        assertThat(StatementClassifier.classify("CREATE PROCEDURE p() BEGIN", true).orElseThrow().lasting()).isTrue();
-        assertThat(StatementClassifier.classify("INSERT INTO t VALUES ('xxx", true).orElseThrow().silence()).isFalse();
+        for (String statement : List.of("/* padding", "CREATE        ", "CREATE /* TABLE t */   ", "CREATE PROCEDURE p() BEGIN",
+                "CREATE DEFINER = user@host  ", "ALTER EVENT e DO SELECT 'xxx", "SELECT 1; CREATE  ", "CREATE TABLE t (id INT);  ")) {
+            var finding = StatementClassifier.classify(statement, true).orElseThrow();
+            assertThat(finding.silence() && finding.lasting()).as(statement).isTrue();
+        }
+    }
+
+    private static LogRow login(String command, String userHost, String text, int second) {
+        Instant time = NOW.plusSeconds(second);
+        return new LogRow(LogRow.id(time, 42, text), time, userHost, 42, false, command, text, false);
+    }
+
+    /** A page can end after any row, and another one when the log is read again. */
+    @Test
+    void whatAnEventSaysDoesNotDependOnThePageItsRowIsOn() {
+        LogRow attempt = login("Connect", "[app] @ localhost []", "app@localhost on shop using Socket", 0);
+        LogRow anonymous = login("Connect", "", "", 0);
+        LogRow refused = login("Init DB", "app[app] @ localhost []", "Access denied for user 'app'@'%' to database 'shop'", 1);
+        for (List<LogRow> log : List.of(List.of(attempt, login("Query", "account[app] @ localhost []", "SELECT 1 FROM t", 1)),
+                List.of(attempt, refused), List.of(anonymous, login("Quit", "[late] @ localhost [::1]", "", 1)),
+                List.of(attempt, login("Connect", "[app] @ localhost []", "Access denied for user 'app'@'localhost'", 1)))) {
+            List<AuditEvent> events = new ArrayList<>(read(log));
+            log.forEach(row -> events.addAll(read(List.of(row))));
+            assertThat(events.stream().map(MySqlGeneralLogCollectorTest::said).distinct().map(said -> said.get(0)))
+                    .as(log.toString()).doesNotHaveDuplicates();
+        }
+    }
+
+    private static List<AuditEvent> read(List<LogRow> page) {
+        var rows = interpreter();
+        page.forEach(rows::add);
+        return rows.events();
+    }
+
+    private static List<Object> said(AuditEvent event) {
+        return Arrays.asList(event.getEventId(), event.getAction(), event.getType(), event.getUserId(), event.getIpAddress(),
+                event.getTimestamp());
     }
 
     @ParameterizedTest

@@ -91,7 +91,7 @@ class TenantJdbcTest extends DatabaseTest {
             "DELETE FROM source_coverage", "SELECT approval_ref FROM ingestion_sources",
             "SELECT mysql_instance FROM ingestion_sources", "UPDATE ingestion_sources SET retired_at = now()",
             "SELECT * FROM ingestion_credentials", "SELECT evidence_key FROM retired_events",
-            "SELECT record_offset FROM set_aside_events", "SELECT consumer FROM set_aside_events", "DELETE FROM set_aside_events",
+            "SELECT record_offset FROM set_aside_events", "DELETE FROM set_aside_events",
             "SELECT evidence_key FROM event_conflicts", "SELECT through FROM processing_confirmed", "SELECT id FROM accepted_batches",
             "SELECT * FROM users", "SELECT * FROM flyway_schema_history"})
     void aCustomersScopeOnlyWritesWhereTheApiDoes(String sql) {

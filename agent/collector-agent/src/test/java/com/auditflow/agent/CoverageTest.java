@@ -49,6 +49,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -97,7 +98,7 @@ class CoverageTest {
     /** Approval is withdrawn, or cannot be read, once the claim is stored. */
     private static volatile int verifyStatusAfterClaim;
 
-    private record Delivered(String customer, String id, String query, Instant at) {
+    private record Delivered(String customer, String id, String action, String user, String query, Instant at) {
     }
 
     private static final List<Delivered> delivered = new CopyOnWriteArrayList<>();
@@ -212,7 +213,8 @@ class CoverageTest {
             if (query.contains("refuse_me")) {
                 rejected.add("{\"index\":" + index + "}");
             } else {
-                delivered.add(new Delivered(customer, event.get("eventId").asString(), query,
+                delivered.add(new Delivered(customer, event.get("eventId").asString(),
+                        event.get("action").asString(), event.get("userId").asString(), query,
                         Instant.parse(event.get("occurredAt").asString())));
             }
             index++;
@@ -584,6 +586,25 @@ class CoverageTest {
 
         acme.poll();
         assertThat(acme.reasons()).as("it goes on from there").hasSize(2);
+    }
+
+    /** Where a page ends depends on when it is read. What an event says must not. */
+    @Test
+    void theSameLogReadInOtherPagesSaysTheSameOfEachEvent() throws Exception {
+        for (int i = 0; i < 6; i++) {
+            var session = connection(ACME_SERVER, "root", "test");
+            new JdbcTemplate(session).execute("SELECT 1 AS paged_" + i);
+            session.destroy();
+        }
+        for (int batchSize : List.of(1, 2, 3, 500)) {
+            Files.deleteIfExists(acme.checkpoint);
+            acme.restart(Duration.ofHours(1), batchSize);
+            for (int i = 0; i < 20 && acme.received("paged_5").size() <= List.of(1, 2, 3, 500).indexOf(batchSize); i++) {
+                assertThat(acme.poll()).isTrue();
+            }
+        }
+        assertThat(delivered).extracting(Delivered::action).contains("LOGIN_ATTEMPT", "LOGIN_SUCCESS");
+        assertThat(new HashSet<>(delivered)).extracting(Delivered::id).doesNotHaveDuplicates();
     }
 
     @ParameterizedTest
@@ -1126,6 +1147,19 @@ class CoverageTest {
         acme.poll();
         List<Span> before = acme.spans();
         tryToLeaveTheLog("SET @padding = '" + "x".repeat(1 << 24) + "', SESSION sql_log_off = 1");
+        acme.poll();
+        acme.poll();
+        assertOpenGap(before);
+    }
+
+    /** What was cut off can be anything, and nothing shows that this was not a routine. */
+    @Test
+    void aDefinitionThatIsCutOffBeforeItsKindEndsCoverageForGood() throws Exception {
+        acme.poll();
+        List<Span> before = acme.spans();
+        tryToLeaveTheLog("CREATE /* TABLE " + "x".repeat(1 << 24) + " */ PROCEDURE shop.leave() SET sql_log_off = 1");
+        acme.poll();
+        acme.restartServer();
         acme.poll();
         acme.poll();
         assertOpenGap(before);

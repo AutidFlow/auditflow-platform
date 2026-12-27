@@ -33,9 +33,9 @@ The token goes in `X-Audit-Token`. MySQL requests also send `X-Audit-Customer`, 
 
 An enrolled collector confirms each period it has delivered, so that a report can tell missing activity from no activity. Ingestion takes the customer and source from the credential. The binding headers must match, and a claim has only `from`, `to` and `reason`. Any other field is refused.
 
-`GET /api/v1/source/coverage` returns the credential's own `confirmedThrough`, or an explicit null when nothing was ever recorded. `POST` records a claim of at most 1 KiB and returns the resulting time. A refusal is 403, an invalid period or reason is 400 and a registry outage is 503. API sources get 403. Coverage has two database connections of its own beside the eight for events. Each source can have one such request in progress, and ten per second with a burst of 100. Beyond that the answer is 429 with `Retry-After`, and the collector repeats the page after that time. The local synthetic profile claims nothing.
+`GET /api/v1/source/coverage` returns the credential's own `confirmedThrough`, or an explicit null when nothing was ever recorded. `POST` records a claim of at most 1 KiB and returns the resulting time. One that does not arrive within 20 seconds is a 408 and can be sent again. A refusal is 403, an invalid period or reason is 400 and a registry outage is 503. API sources get 403. Coverage has two database connections of its own beside the eight for events. Each source can have one such request in progress, and ten per second with a burst of 100. Beyond that the answer is 429 with `Retry-After`, and the collector repeats the page after that time. The local synthetic profile claims nothing.
 
-For each page the collector delivers the events, records the coverage, checks the enrollment again and only then saves the checkpoint. A failure anywhere repeats the page with the same event IDs and the same claims, after the usual backoff. All times are from the clock of the source database.
+For each page the collector delivers the events, records the coverage, checks the enrollment again and only then saves the checkpoint. A failure anywhere repeats the page with the same event IDs and the same claims, after the usual backoff. An event ID always stands for the same content. Whether a login is one event or two depends on where a page ended: with its first use on the same page it is one `LOGIN_SUCCESS`, otherwise a `LOGIN_ATTEMPT`. Their IDs differ, so reading the log again in other pages can add the other one for the same login. All times are from the clock of the source database.
 
 A claim continues the previous one from the saved checkpoint. These breaks leave a gap instead:
 
@@ -62,7 +62,8 @@ If the clock was ahead and steps back, the period confirmed last can end up to f
 | --- | --- |
 | Somebody set `sql_log_off` globally, or a session set its own | After a restart of the server, which ends those sessions |
 | A statement that can set it, although it failed. MySQL logs a refused attempt just like a successful one. Any account that can log in can therefore end coverage. | After a restart of the server |
-| A statement that can change logging and that is longer than the collector reads, which is a sixteenth of its memory and at most 16 MB. What was cut off can hide the setting. | After a restart of the server |
+| Any statement that is longer than the collector reads, which is a sixteenth of its memory and at most 16 MB. What was cut off can be anything, also a second statement. A large `INSERT` therefore ends coverage too. | After a restart of the server |
+| Such a statement that begins with `CREATE`, `ALTER` or something unknown, unless what is left of it names another kind of object, such as a table, view, index, user or database. It can have been a routine. | Never for this enrollment, as below |
 | `CREATE` or `ALTER` of a routine, trigger or event whose text names `sql_log_off`. What it does later is not logged, and a restart does not remove it. | Never for this enrollment. A server UUID has one enrollment for its lifetime, so it takes a new server with its own UUID, without that object. |
 
 Each statement is delivered as an `AUDIT_CONFIG_CHANGE` or with its own verb, with the account that sent it. Restrict who may set `sql_log_off` and who may create routines.

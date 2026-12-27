@@ -85,6 +85,8 @@ another one, enrichment stores nothing, confirms nothing and counts up
 `auditflow.enrichment.topic.replaced`. Create an alarm for it. Intake goes on
 and records events under the new ID. They stay pending until the new topic is
 accepted. While intake cannot read an ID it accepts nothing and answers 503.
+It does so too for a request during which the ID changed, because nobody can
+say which topic has those events. The source sends them again.
 
 1. Create the topic with six partitions and its retention, seven days by
    default, unless ingestion has done so. It declares its topics only when it

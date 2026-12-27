@@ -202,6 +202,21 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                 .isEqualTo("foreign");
     }
 
+    /** The receipt is of a topic that was replaced, and the entry of the one after it, which starts at 0 again. */
+    @ParameterizedTest
+    @ValueSource(strings = {"nobody", "foreign"})
+    void aReceiptFromLongBeforeAnEntryIsNotForIt(String key) {
+        String named = key.equals("nobody") ? null : key;
+        setAside(TOPIC, 7, named, null);
+        jdbc.update("UPDATE set_aside_events SET recorded_at = recorded_at - interval '10 minutes'");
+        progress(TOPIC, 9);
+        accept(source("first"), TOPIC, "{6,7}");
+        assertThat(sweep()).isOne();
+
+        assertThat(jdbc.queryForMap("SELECT customer_id, source_id FROM set_aside_events"))
+                .containsEntry("customer_id", named).containsEntry("source_id", null);
+    }
+
     @Test
     void theWorkerFindsWhoAnUnreadableRecordWasAcceptedFrom() {
         accept(source("first"), TOPIC, "{1,3}");
