@@ -245,7 +245,9 @@ function inject() {
   };
   const same = (row, other) => row.customer === other.customer && row.id === other.id;
   const row = compare(snapshot => {
-    const lost = snapshot.canonical.find(row => row.customer === 'load-02' && row.type === 'DATA_EXPORT');
+    // One that was set aside before would count as that. The rows come in any order.
+    const lost = snapshot.canonical.find(row => row.customer === 'load-02' && row.type === 'DATA_EXPORT'
+      && !snapshot.setAside.some(each => each.consumer === 'enrichment' && same(each, row)));
     for (const table of ['canonical', 'publications', 'alerts']) snapshot[table] = snapshot[table].filter(each => !same(each, lost));
   });
   check(!row.complete && row.missing === 1, 'A missing row passed');
