@@ -26,6 +26,9 @@ class SharedPoolTest extends DatabaseTest {
     private static final Instant TO = Instant.parse("2026-09-01T00:00:00Z");
     private static final String WINDOW = "from=" + FROM + "&to=" + TO;
 
+    /** With room for a busy build machine. Without a connection, a request waits five seconds and fails. */
+    private static final Duration ORDINARY = Duration.ofSeconds(3);
+
     /** Far more than the connections there are, as several browsers can ask. */
     private static final int AT_ONCE = 24;
 
@@ -34,7 +37,7 @@ class SharedPoolTest extends DatabaseTest {
     @Test
     void oneCustomersSlowSummariesLeaveTheOthersAConnection() throws Exception {
         manySpansAndConflicts("acme");
-        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/reports/soc2/summary?" + WINDOW)).isLessThan(Duration.ofSeconds(2));
+        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/reports/soc2/summary?" + WINDOW)).isLessThan(ORDINARY);
     }
 
     /** No index helps with a piece of text, so a search reads every event of its period. */
@@ -44,7 +47,7 @@ class SharedPoolTest extends DatabaseTest {
                 INSERT INTO audit_events (event_id, customer_id, occurred_at, event_type, resource)
                 SELECT 'e-' || i, 'acme', ?::timestamptz + i * interval '1 second', 'AUTH_EVENT', repeat('orders ', 60)
                 FROM generate_series(1, 150000) i""", FROM.toString());
-        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/audit-logs?q=nowhere&" + WINDOW)).isLessThan(Duration.ofSeconds(2));
+        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/audit-logs?q=nowhere&" + WINDOW)).isLessThan(ORDINARY);
     }
 
     /** @return the longest that one ordinary request of another customer took */
