@@ -384,19 +384,19 @@ drill_restore() {
   compose up -d --no-build --no-deps --pull never --wait --wait-timeout 150 alerting-service ingestion-service api-gateway-service
   to=$(moment)
   covered_past "$to"
-  loader drill.mjs wait "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED,LEDGER_BEHIND:conflicts=2 \
+  # Nobody read the log of load-01 during the restore, and one of its sessions has set a time zone
+  loader drill.mjs wait "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED,LEDGER_BEHIND,TIMES_UNCERTAIN:conflicts=2 \
     load-02=INCOMPLETE:LEDGER_BEHIND:conflicts=2 load-03=INCOMPLETE:conflicts=2
   settle 'Restored database'
   again=$(loader drill.mjs alerts-again "$missing")
   # The refusal is known again, and so is the source that was enrolled after the backup
   loader drill.mjs wait "$old_from" "$old_to" load-01=INCOMPLETE:EVENTS_REFUSED load-02=UNVERIFIED load-03=UNVERIFIED
   loader drill.mjs wait "$quiet_from" "$quiet_to" load-02=UNVERIFIED
-  loader drill.mjs wait "$down" "$to" load-01=COMPLETE load-02=UNVERIFIED load-03=UNVERIFIED
+  loader drill.mjs wait "$down" "$to" load-01=INCOMPLETE:TIMES_UNCERTAIN load-02=UNVERIFIED load-03=UNVERIFIED
   repeated=$(compose exec -T loader node -p 'JSON.parse(fs.readFileSync("/tmp/counts.json")).repeatedNotifications')
   ((repeated > 0))
   loader drill.mjs measured restore $((SECONDS-started)) "$again alerts recorded again" "$repeated notifications repeated" \
     "$downloads access receipts lost" "$withdrawn withdrawals, 1 enrollment and 1 refusal repeated by hand" "$records object receipts recorded by hand"
-  # Nobody read the log of load-01 during the restore, and one of its sessions has set a time zone
   loader drill.mjs pairs restore "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED,LEDGER_BEHIND,TIMES_UNCERTAIN:conflicts=2 \
     load-02=INCOMPLETE:LEDGER_BEHIND:conflicts=2 load-03=INCOMPLETE:conflicts=2
 
