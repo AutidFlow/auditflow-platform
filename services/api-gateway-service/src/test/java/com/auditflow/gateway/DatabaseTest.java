@@ -123,4 +123,12 @@ public abstract class DatabaseTest {
         }
         insert("audit_events", all.toArray());
     }
+
+    /** What intake wrote down when it accepted events, {@code offsets} being their places in the raw topic: {@code "{4,5}"}. */
+    protected void accepted(String customer, String offsets, Instant earliest, Instant latest, boolean lost) {
+        jdbc.update("""
+                INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, lost)
+                VALUES ('audit-events', repeat('a', 22), 0, ?::bigint[], ?, 'any', ?, ?, ?)""",
+                offsets, customer, Timestamp.from(earliest), Timestamp.from(latest), lost);
+    }
 }

@@ -25,9 +25,10 @@ import java.util.Map;
  * Whether a customer's period was fully collected, stored and kept.
  *
  * <p>Complete has to be proven: at least one source, and every source
- * active in the period covered and stored from its start to its end. What
- * is known to be missing makes the period incomplete. Anything else is
- * unverified, and so is everything the ledger says nothing about.
+ * active in the period covered from its start to its end, and everything
+ * accepted from it stored. What is known to be missing makes the period
+ * incomplete. Anything else is unverified, and so is everything the ledger
+ * says nothing about.
  */
 final class Coverage {
 
@@ -65,41 +66,47 @@ final class Coverage {
         Instant expiredBefore = expiredBefore();
         if (interruptions.count > 0 || expiredBefore != null) {
             // what is missing can be from any time up to then
-            status = worse(status, interruptions.lost || expiredBefore != null ? Status.INCOMPLETE : Status.UNVERIFIED);
-            confirmed = null;
-        }
-        SetAside setAside = setAside();
-        if (setAside.dated > 0) {
             status = Status.INCOMPLETE;
-            confirmed = earlier(confirmed, setAside.earliest);
-        }
-        if (setAside.undated > 0) {
-            status = worse(status, Status.UNVERIFIED);
             confirmed = null;
+        }
+        Outstanding outstanding = outstanding();
+        if (outstanding.pending > 0 || outstanding.lost > 0) {
+            status = worse(status, outstanding.lost > 0 ? Status.INCOMPLETE : Status.UNVERIFIED);
+            confirmed = earlier(confirmed, outstanding.earliest);
+        }
+        LeftOut setAside = setAside();
+        LeftOut conflicts = conflicts();
+        for (LeftOut events : List.of(setAside, conflicts)) {
+            if (events.dated > 0) {
+                status = Status.INCOMPLETE;
+                confirmed = earlier(confirmed, events.earliest);
+            }
+            if (events.undated > 0) {
+                status = worse(status, Status.UNVERIFIED);
+                confirmed = null;
+            }
         }
         if (confirmed != null && !confirmed.isAfter(from)) {
             confirmed = null;
         }
-        return new ReportCoverage(status, confirmed, processedThrough(), expiredBefore, setAside.dated, setAside.undated,
-                interruptions.listed, interruptions.count,
+        return new ReportCoverage(status, confirmed, expiredBefore, outstanding.pending, outstanding.lost,
+                setAside.dated, setAside.undated, conflicts.dated, conflicts.undated,
+                interruptions.listed, interruptions.count, sources.stream().mapToInt(source -> source.gapCount).sum(),
                 sources.stream().limit(LISTED_SOURCES).map(SourceCoverage::toApi).toList(), sources.size());
     }
 
     private List<SourceCoverage> sources() {
         Map<String, SourceCoverage> sources = new LinkedHashMap<>();
-        // A later claim that is not processed yet does not take back an earlier one that is.
+        // A source can deliver what happened before it was enrolled.
         // Read every source: one that was not active can still have lost something dated in the period.
         jdbc.query(TenantJdbc.cursor("""
-                SELECT s.source_id, s.kind, s.enrolled_at < ? AND (s.retired_at IS NULL OR s.retired_at > ?) AS active,
-                       c.gap_from, c.covered_from, c.opened_because, c.processed
+                SELECT s.source_id, s.kind, c.gap_from, c.covered_from, c.covered_to, c.opened_because,
+                       least(s.enrolled_at, s.earliest_event_at) < ? AND (s.retired_at IS NULL OR s.retired_at > ?) AS active
                 FROM ingestion_sources s
                 LEFT JOIN (
-                    SELECT source_id, span, covered_from, opened_because,
-                           least(claimed_from, lag(covered_to) OVER (PARTITION BY source_id ORDER BY span)) AS gap_from,
-                           CASE WHEN p.through >= confirmed_at THEN covered_to
-                                WHEN p.through >= checking_at THEN checking_to
-                                ELSE processed_to END AS processed
-                    FROM source_coverage LEFT JOIN processing_confirmed p ON true
+                    SELECT source_id, span, covered_from, covered_to, opened_because,
+                           least(claimed_from, lag(covered_to) OVER (PARTITION BY source_id ORDER BY span)) AS gap_from
+                    FROM source_coverage
                     WHERE customer_id = ?) c ON c.source_id = s.source_id
                 WHERE s.customer_id = ?
                 ORDER BY s.source_id, c.span""",
@@ -117,12 +124,11 @@ final class Coverage {
     private Interruptions interruptions() {
         Interruptions found = new Interruptions();
         jdbc.query("""
-                SELECT to_at, reason, count(*) OVER () AS found, bool_or(reason <> 'UNATTRIBUTED_RECORD') OVER () AS lost
+                SELECT to_at, reason, count(*) OVER () AS found
                 FROM processing_interruptions WHERE to_at >= ?
-                ORDER BY reason = 'UNATTRIBUTED_RECORD', to_at DESC LIMIT ?""", (RowCallbackHandler) row -> {
+                ORDER BY to_at DESC, reason LIMIT ?""", (RowCallbackHandler) row -> {
             found.listed.add(new Interruption(instant(row, "to_at"), row.getString("reason")));
             found.count = row.getInt("found");
-            found.lost = row.getBoolean("lost");
         }, Timestamp.from(from), LISTED_INTERRUPTIONS);
         return found;
     }
@@ -130,7 +136,24 @@ final class Coverage {
     private static final class Interruptions {
         private final List<Interruption> listed = new ArrayList<>();
         private int count;
-        private boolean lost;
+    }
+
+    /** This customer's accepted events that storage does not have. The database picks the customer, by the transaction. */
+    private Outstanding outstanding() {
+        return jdbc.queryForObject("SELECT pending, lost, earliest FROM outstanding_events(?, ?)",
+                (row, i) -> new Outstanding(row.getLong("pending"), row.getLong("lost"), instant(row, "earliest")),
+                Timestamp.from(from), Timestamp.from(to));
+    }
+
+    private record Outstanding(long pending, long lost, Instant earliest) {
+    }
+
+    /** @param undated those that may belong to the period, and nobody can tell */
+    private record LeftOut(long dated, long undated, Instant earliest) {
+
+        private static LeftOut of(ResultSet row, int number) throws SQLException {
+            return new LeftOut(row.getLong("dated"), row.getLong("undated"), instant(row, "earliest"));
+        }
     }
 
     /**
@@ -143,7 +166,7 @@ final class Coverage {
      * time too. Another one won that ID, and this one is in no report. A
      * retired event has no time left, but it is from before the horizon.
      */
-    private SetAside setAside() {
+    private LeftOut setAside() {
         return jdbc.queryForObject("""
                 WITH missing AS (
                     SELECT event_id, coalesce(occurred_at, ?) AS since,
@@ -162,17 +185,26 @@ final class Coverage {
                            + count(*) FILTER (WHERE NOT dated AND event_id IS NULL) AS undated,
                        min(since) FILTER (WHERE dated) AS earliest
                 FROM missing""",
-                (row, i) -> new SetAside(row.getLong("dated"), row.getLong("undated"), instant(row, "earliest")),
+                LeftOut::of,
                 Timestamp.from(from), Timestamp.from(from), Timestamp.from(to),
                 customerId, Timestamp.from(from), Timestamp.from(to), Timestamp.from(from));
     }
 
-    private record SetAside(long dated, long undated, Instant earliest) {
-    }
-
-    private Instant processedThrough() {
-        return jdbc.query("SELECT through FROM processing_confirmed",
-                (ResultSetExtractor<Instant>) row -> row.next() ? instant(row, "through") : null);
+    /**
+     * Accepted events that lost their ID to another version. A row without a
+     * time is from before version 19. Its event happened no later than five
+     * minutes after it was recorded, which is how far ahead intake lets a
+     * source date one.
+     */
+    private LeftOut conflicts() {
+        return jdbc.queryForObject("""
+                SELECT count(DISTINCT (event_id, evidence_sha256)) FILTER (WHERE occurred_at IS NOT NULL) AS dated,
+                       count(DISTINCT (event_id, evidence_sha256)) FILTER (WHERE occurred_at IS NULL) AS undated,
+                       min(occurred_at) AS earliest
+                FROM event_conflicts
+                WHERE customer_id = ? AND (occurred_at >= ? AND occurred_at < ?
+                                           OR occurred_at IS NULL AND recorded_at + interval '5 minutes' >= ?)""",
+                LeftOut::of, customerId, Timestamp.from(from), Timestamp.from(to), Timestamp.from(from));
     }
 
     /** How far retention reaches into the period, or null if it does not. */
@@ -219,19 +251,16 @@ final class Coverage {
 
         private void add(ResultSet span) throws SQLException {
             Instant starts = instant(span, "covered_from");
-            Instant processed = instant(span, "processed");
             if (starts == null) {
                 return;
             }
+            Instant ends = instant(span, "covered_to");
             String reason = span.getString("opened_because");
             if (!reason.equals("FIRST_ENROLLMENT")) {
                 gap(new Gap(instant(span, "gap_from"), starts, reason));
             }
-            if (processed == null) {
-                return;
-            }
             Instant first = starts.isBefore(from) ? from : starts;
-            Instant last = processed.isAfter(to) ? to : processed;
+            Instant last = ends.isAfter(to) ? to : ends;
             if (first.isBefore(last)) {
                 coveredFrom = coveredFrom == null ? first : coveredFrom;
                 coveredThrough = last;

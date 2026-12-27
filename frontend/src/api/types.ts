@@ -222,25 +222,35 @@ export interface ReportSummary {
 
 export type CoverageStatus = 'COMPLETE' | 'UNVERIFIED' | 'INCOMPLETE';
 
+/** What the ledger can hold, apart from a first enrollment. Every one needs its words in ReportCoverage.tsx. */
+export type GapReason = 'CHECKPOINT_LOST' | 'LOG_REPLACED' | 'RECORDING_OFF' | 'EVENTS_REFUSED' | 'LEDGER_BEHIND';
+export type InterruptionReason = 'RECORDS_EXPIRED' | 'TOPIC_REPLACED';
+
 /** Lists can be cut. The counts next to them say how many there are. */
 export interface ReportCoverage {
   status: CoverageStatus;
   /** null when no part of the period is confirmed */
   confirmedThrough: string | null;
-  /** An event accepted after this can still be missing from any period. null when nothing was confirmed */
-  processedThrough: string | null;
   expiredBefore: string | null;
+  /** Accepted and not stored yet, at most: a group of events that reaches into the period counts as a whole */
+  pendingCount: number;
+  /** Accepted and lost, counted in the same way */
+  lostCount: number;
   setAside: number;
   setAsideUndated: number;
-  interruptions: { to: string; reason: string }[];
+  /** Not in the report because another event has the same ID */
+  conflictCount: number;
+  conflictsUndated: number;
+  interruptions: { to: string; reason: InterruptionReason }[];
   interruptionCount: number;
+  gapCount: number;
   sources: {
     sourceId: string;
     kind: string;
     status: CoverageStatus;
     coveredFrom: string | null;
     coveredThrough: string | null;
-    gaps: { from: string; to: string; reason: string }[];
+    gaps: { from: string; to: string; reason: GapReason }[];
     gapCount: number;
   }[];
   sourceCount: number;

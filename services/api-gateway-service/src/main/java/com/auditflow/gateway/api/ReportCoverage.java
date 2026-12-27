@@ -4,25 +4,32 @@ import java.time.Instant;
 import java.util.List;
 
 /**
- * What can be proven about a report's own period.
+ * What can be proven about a report's own period. All of it is about this
+ * customer, except for the interruptions and the retention.
  *
  * @param confirmedThrough nothing in the period is known to be missing or unproven before this time;
  *                         null when that cannot be said of any part of it
- * @param processedThrough everything accepted by this time is stored or set aside, for the deployment as a whole;
- *                         null when that was never confirmed. An event accepted later can belong to any period
  * @param expiredBefore    evidence from before this time may have been removed under retention; null when
  *                         that does not reach into the period
+ * @param pendingCount     accepted events that are not stored yet, at most. They are counted in the groups in
+ *                         which they arrived, and one that reaches into the period counts as a whole
+ * @param lostCount        accepted events that were lost before they were stored, counted in the same way
  * @param setAside         events in the period that could not be processed and are still not stored
  * @param setAsideUndated  the same without a readable time and received outside the period, which they may
  *                         belong to
- * @param interruptions    what this deployment as a whole lost or could not attribute, the worst first
+ * @param conflictCount    events in the period that are not in the report because another one has the same ID
+ * @param conflictsUndated the same without a known time, which may belong to the period
+ * @param interruptions    what this deployment as a whole lost, the latest first
  * @param interruptionCount how many there are; more than are listed when the list was cut
- * @param sources          those that were enrolled during the period or have a gap in it, the worst first
+ * @param gapCount         the gaps of all sources, listed or not
+ * @param sources          those that were enrolled during the period, delivered events from it or have a gap in it,
+ *                         the worst first
  * @param sourceCount      how many there are; more than are listed when the list was cut
  */
-public record ReportCoverage(Status status, Instant confirmedThrough, Instant processedThrough,
-                             Instant expiredBefore, long setAside, long setAsideUndated,
-                             List<Interruption> interruptions, int interruptionCount,
+public record ReportCoverage(Status status, Instant confirmedThrough, Instant expiredBefore,
+                             long pendingCount, long lostCount, long setAside, long setAsideUndated,
+                             long conflictCount, long conflictsUndated,
+                             List<Interruption> interruptions, int interruptionCount, int gapCount,
                              List<Source> sources, int sourceCount) {
 
     /** From the best to the worst. */
@@ -40,7 +47,8 @@ public record ReportCoverage(Status status, Instant confirmedThrough, Instant pr
 
     /**
      * Activity from this time to that may be missing, both included. The
-     * two are equal when nobody can date the loss.
+     * two are equal when nobody can date the loss, or while recording is
+     * still off.
      *
      * @param reason what opened the next span of {@code source_coverage}
      */

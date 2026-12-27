@@ -64,8 +64,9 @@ export const EMPTY_STATS: Stats = {
 };
 
 export const COVERED: ReportCoverage = {
-  status: 'COMPLETE', confirmedThrough: '2026-09-08T00:00:00Z', processedThrough: '2026-09-09T10:00:00Z', expiredBefore: null, setAside: 0, setAsideUndated: 0,
-  interruptions: [], interruptionCount: 0, sourceCount: 1,
+  status: 'COMPLETE', confirmedThrough: '2026-09-08T00:00:00Z', expiredBefore: null,
+  pendingCount: 0, lostCount: 0, setAside: 0, setAsideUndated: 0, conflictCount: 0, conflictsUndated: 0,
+  interruptions: [], interruptionCount: 0, gapCount: 0, sourceCount: 1,
   sources: [{ sourceId: 'orders-db', kind: 'mysql', status: 'COMPLETE', gaps: [], gapCount: 0,
     coveredFrom: '2026-09-01T00:00:00Z', coveredThrough: '2026-09-08T00:00:00Z' }],
 };
