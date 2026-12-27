@@ -2,6 +2,7 @@ package com.auditflow.ingestion.security;
 
 import com.auditflow.common.model.Identifiers;
 import com.auditflow.common.schema.RuntimeGuard;
+import com.auditflow.ingestion.intake.AcceptedBatch;
 import com.auditflow.ingestion.intake.Source;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -20,19 +21,36 @@ final class EnrollmentRegistry implements SourceAuthority {
 
     private static final Pattern TOKEN = Pattern.compile("af1_[a-f0-9]{64}");
     private final HikariDataSource registry;
+    /** A claim can wait for its source. Every request of every customer needs the other pool. */
+    private final HikariDataSource coverage;
 
     EnrollmentRegistry(String url, String user, String password) {
         if (!url.startsWith("jdbc:postgresql:") || user.isBlank() || password.isBlank()) {
             throw new IllegalStateException("PostgreSQL source enrollment requires SPRING_DATASOURCE_URL, "
                     + "SPRING_DATASOURCE_USERNAME and SPRING_DATASOURCE_PASSWORD");
         }
+        registry = new HikariDataSource(pool(url, user, password, 8));
+        try {
+            checkAvailable();
+        } catch (SQLException unavailable) {
+            registry.close();
+            throw new IllegalStateException("Cannot verify the source enrollment registry");
+        }
+        HikariConfig claims = pool(url, user, password, 2);
+        // It connects with the first claim
+        claims.setMinimumIdle(0);
+        claims.setInitializationFailTimeout(-1);
+        coverage = new HikariDataSource(claims);
+    }
+
+    private static HikariConfig pool(String url, String user, String password, int size) {
         HikariConfig config = new HikariConfig();
         config.setJdbcUrl(url);
         config.setUsername(user);
         config.setPassword(password);
         config.setConnectionTimeout(2_000);
         config.setValidationTimeout(1_000);
-        config.setMaximumPoolSize(8);
+        config.setMaximumPoolSize(size);
         // A claim that waited for a withdrawal has to see it
         config.setAutoCommit(true);
         config.setTransactionIsolation("TRANSACTION_READ_COMMITTED");
@@ -40,13 +58,7 @@ final class EnrollmentRegistry implements SourceAuthority {
         config.addDataSourceProperty("socketTimeout", "3");
         config.addDataSourceProperty("connectTimeout", "3");
         config.setConnectionInitSql(RuntimeGuard.INGESTION_CHECK);
-        registry = new HikariDataSource(config);
-        try {
-            checkAvailable();
-        } catch (SQLException unavailable) {
-            registry.close();
-            throw new IllegalStateException("Cannot verify the source enrollment registry");
-        }
+        return config;
     }
 
     @Override
@@ -87,7 +99,7 @@ final class EnrollmentRegistry implements SourceAuthority {
 
     @Override
     public @Nullable Instant confirmedThrough(String credential) throws SQLException {
-        try (var conn = registry.getConnection();
+        try (var conn = coverage.getConnection();
              var query = conn.prepareStatement("SELECT public.source_coverage_state(?)")) {
             query.setBytes(1, TenantTokens.digest(credential));
             return time(query);
@@ -96,7 +108,7 @@ final class EnrollmentRegistry implements SourceAuthority {
 
     @Override
     public Instant recordCoverage(String credential, Instant from, Instant to, @Nullable String reason) throws SQLException {
-        try (var conn = registry.getConnection();
+        try (var conn = coverage.getConnection();
              var query = conn.prepareStatement("SELECT public.record_source_coverage(?, ?, ?, ?)")) {
             query.setBytes(1, TenantTokens.digest(credential));
             query.setObject(2, from.atOffset(ZoneOffset.UTC));
@@ -107,6 +119,21 @@ final class EnrollmentRegistry implements SourceAuthority {
                 throw new SQLException("No coverage recorded");
             }
             return through;
+        }
+    }
+
+    @Override
+    public void recordAccepted(String credential, String topic, String topicId, AcceptedBatch batch) throws SQLException {
+        try (var conn = registry.getConnection();
+             var query = conn.prepareStatement("SELECT public.record_accepted_batch(?, ?, ?, ?, ?, ?, ?)")) {
+            query.setBytes(1, TenantTokens.digest(credential));
+            query.setString(2, topic);
+            query.setString(3, topicId);
+            query.setInt(4, batch.partition());
+            query.setArray(5, conn.createArrayOf("bigint", batch.offsets().toArray()));
+            query.setObject(6, batch.earliest().atOffset(ZoneOffset.UTC));
+            query.setObject(7, batch.latest().atOffset(ZoneOffset.UTC));
+            query.execute();
         }
     }
 
@@ -122,6 +149,7 @@ final class EnrollmentRegistry implements SourceAuthority {
 
     @Override
     public void close() {
+        coverage.close();
         registry.close();
     }
 }

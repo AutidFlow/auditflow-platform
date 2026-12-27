@@ -12,15 +12,15 @@ import org.springframework.stereotype.Component;
  * CloudWatch metrics in total:
  *
  * <ul>
- *   <li>{@code accepted} - Kafka has it.</li>
+ *   <li>{@code accepted} - Kafka has it, and the ledger says whose it is.</li>
  *   <li>{@code invalid} - malformed, or against one of the rules.</li>
  *   <li>{@code tenant_mismatch} - in a request that claimed another
  *       customer's id: a source trying to write somebody else's trail.</li>
  *   <li>{@code rate_limited} - its tenant was over its event rate.</li>
- *   <li>{@code publish_failed} - Kafka did not acknowledge it in time, or
- *       too much was waiting for Kafka already. The alarm is on this one: a
- *       sustained rate means sources are holding on to evidence that the
- *       pipeline is not taking in.</li>
+ *   <li>{@code publish_failed} - Kafka did not acknowledge it in time,
+ *       the ledger could not take it, or too much was waiting for Kafka
+ *       already. The alarm is on this one: a sustained rate means sources
+ *       are holding on to evidence that the pipeline is not taking in.</li>
  * </ul>
  *
  * <p>Every event of a refused request counts. A request refused before its

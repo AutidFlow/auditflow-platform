@@ -216,7 +216,7 @@ class EventIntakeTest {
 
     @Test
     void aTenantOverItsEventRateIsRefusedAndTheOthersAreNot() {
-        EventIntake slow = new EventIntake(VALIDATOR, publisher(kafka, Duration.ofSeconds(5)), Duration.ofDays(400), 0.5, 3, Optional.empty());
+        EventIntake slow = new EventIntake(VALIDATOR, publisher(kafka, Duration.ofSeconds(5)), Duration.ofDays(400), 0.5, 3, Optional.empty(), Optional.empty());
 
         assertThat(slow.accept(ACME, List.of(request("evt-0", "acme"), request("evt-1", "acme"))).accepted()).isEqualTo(2);
         RefusedException refusal = assertRefused(Reason.RATE_LIMITED, 2,
@@ -250,7 +250,7 @@ class EventIntakeTest {
     @Test
     void anAcknowledgementThatDoesNotComeInTimeIsNotASuccess() {
         EventIntake impatient = new EventIntake(VALIDATOR, publisher(producer(false), Duration.ofMillis(200)),
-                Duration.ofDays(400), 2000, 20000, Optional.empty());
+                Duration.ofDays(400), 2000, 20000, Optional.empty(), Optional.empty());
 
         assertRefused(Reason.NOT_STORED, 2,
                 () -> impatient.accept(ACME, List.of(request("evt-0", "acme"), request("bad id", "acme"))));
@@ -299,7 +299,7 @@ class EventIntakeTest {
 
     static EventIntake intake(MockProducer<String, AuditEvent> producer) {
         // no test here sends this many
-        return new EventIntake(VALIDATOR, publisher(producer, Duration.ofSeconds(10)), Duration.ofDays(400), 1, 1_000_000, Optional.empty());
+        return new EventIntake(VALIDATOR, publisher(producer, Duration.ofSeconds(10)), Duration.ofDays(400), 1, 1_000_000, Optional.empty(), Optional.empty());
     }
 
     private static EventPublisher publisher(MockProducer<String, AuditEvent> producer, Duration ackTimeout) {
