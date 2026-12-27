@@ -14,9 +14,10 @@ import java.time.Instant;
  * @param text     the statement, or what the server has to say about a login
  * @param cut      whether the statement went on after {@code text}, and what the rest can do
  * @param zoned    whether all of it, as MySQL has it, can set a time zone
+ * @param defines  whether one that was cut off and is zoned can define a routine, trigger or event
  */
 record LogRow(String id, Instant time, String userHost, long threadId, boolean own, String command, String text,
-              Cut cut, boolean zoned) {
+              Cut cut, boolean zoned, boolean defines) {
 
     /** What MySQL says of a statement that is longer than the collector reads. It looks at all that the log has of it. */
     enum Cut {

@@ -61,14 +61,14 @@ The rows are in the order in which they were written. The collector compares eac
 
 To end these gaps, find the account in the misdated events and the client that sets `time_zone`. Remove that setting, for example `forceConnectionTimeZoneToSession` or an initial statement of a connection pool. Set `default_time_zone = '+00:00'` on the server, and reconnect all clients including the collector. Gaps that are there already stay.
 
-**The order alone cannot show every shift.** A row looks right if nothing else was logged for as long as it is off. While the collector reads, its own queries are in the log every 15 seconds, so there is no such silence. It reads nothing while it is stopped, and also while ingestion is unavailable or a delivery waits for its next attempt. After more than 30 seconds without any row, a session with a time zone of its own can have written one that looks right. The collector therefore remembers whether a statement that names `time_zone` and has the word `SET` was logged since the server started. MySQL searches the whole statement, and one that only looks like it, such as an `UPDATE` of a column with that name, counts too. Once there was one, each such silence becomes a `TIMES_UNCERTAIN` gap, whether or not a row was misdated. A quiet server on which nobody set a time zone gets no gap. An `agent.poll-ms` of 30 seconds or more makes every pause between two readings such a silence.
+**The order alone cannot show every shift.** A row looks right if nothing else was logged for as long as it is off. While the collector reads, its own queries are in the log every 15 seconds, so there is no such silence. It reads nothing while it is stopped, and also while ingestion is unavailable or a delivery waits for its next attempt. After more than 30 seconds without any row, a session with a time zone of its own can have written one that looks right. The collector therefore remembers whether a statement that names `time_zone` and has the word `SET` was logged since the server started. It searches the whole statement, and one that only looks like it, such as an `UPDATE` of a column with that name, counts too. Once there was one, each such silence becomes a `TIMES_UNCERTAIN` gap, whether or not a row was misdated. A quiet server on which nobody set a time zone gets no gap. An `agent.poll-ms` of 30 seconds or more makes every pause between two readings such a silence.
 
-A restart of the server ends this. It cannot be seen that a session has another time zone if
+A restart of the server ends this, except after a `CREATE` or `ALTER` of a routine, trigger or event with such a statement in it. Whoever calls it has that time zone afterwards, and MySQL logs only the call. So each such silence becomes a gap for the rest of the enrollment, also after the object is dropped. It cannot be seen that a session has another time zone if
 
 - the statement is older than the oldest row that is still in the log at enrollment, or was lost with a replaced log or while the log was off
-- the session calls a routine that sets it, and the routine was created before the last restart of the server or puts the statement together from parts. MySQL logs the `CALL` and not what the routine does. Search `information_schema.routines` for `time_zone` and for `PREPARE`.
+- the session calls a routine that sets it, and the routine is older than the oldest row that was in the log at enrollment or puts the statement together from parts. MySQL logs the `CALL` and not what the routine does. Search `information_schema.routines` for `time_zone` and for `PREPARE`.
 
-MySQL 9 does log the statement that `init_connect` runs and the final text of a prepared one, and a `SET_VAR` hint does not change how rows are dated.
+MySQL 9 does log the statement that `init_connect` runs, at each login and also after a restart, and the final text of a prepared one. After `SET PERSIST time_zone` and a restart all sessions have the same zone again. A `SET_VAR` hint does not change how rows are dated.
 
 If the clock was ahead and steps back, the period confirmed last can end up to five minutes in the future. A break found before that time has come gets a gap that also reaches back over those five minutes. A break found only after it cannot be told from one that happened later, so its gap starts where that period ended. Correct a clock gradually, and check the logging settings after any step.
 
@@ -79,14 +79,14 @@ If the clock was ahead and steps back, the period confirmed last can end up to f
 | Seen in the log or the server's settings | Coverage starts again |
 | --- | --- |
 | Somebody set `sql_log_off` globally, or a session set its own | After a restart of the server, which ends those sessions |
-| A statement that can set it, although it failed. MySQL logs a refused attempt just like a successful one. Any account that can log in can therefore end coverage. | After a restart of the server |
+| Any other statement that names it, unless [it is certain that it cannot set it](#statements-that-only-mention-it). It counts although it failed, because MySQL logs a refused attempt just like a successful one. Any account that can log in can therefore end coverage. | After a restart of the server |
 | A statement that is longer than the collector reads and names `sql_log_off` anywhere, also in its data. The collector reads a sixteenth of its memory at most. MySQL searches the rest, so other long statements, such as a large `INSERT`, end nothing. | After a restart of the server |
 | Any statement of 16 MB or more. The log itself cuts it there, so nobody can say what followed. | After a restart of the server |
 | Any statement of 16 MB or more that starts with `CREATE` or `ALTER` and does not show that it is about something else, such as a `TABLE`, or that is cut before it shows what it does. One with a comment that only some servers run, `/*! ... */` or `/*M! ... */`, does not show it either. With `log_raw` the same goes for each statement in it. | Never for this enrollment, as below |
-| One of these long ones that also has the word `CREATE` or `ALTER`, and `PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT`. With `log_raw` a routine can stand behind a harmless first statement. | Never for this enrollment, as below |
-| `CREATE` or `ALTER` of a routine, trigger or event whose text names `sql_log_off`. What it does later is not logged, and a restart does not remove it. | Never for this enrollment. A server UUID has one enrollment for its lifetime, so it takes a new server with its own UUID, without that object. |
+| One of these long ones that also has the word `CREATE` or `ALTER`, and `PROCEDURE`, `FUNCTION`, `TRIGGER`, `EVENT` or `LIBRARY`. With `log_raw` a routine can stand behind a harmless first statement. | Never for this enrollment, as below |
+| `CREATE` or `ALTER` of a routine, trigger, event or library whose text names `sql_log_off`, also inside of a `PREPARE`. What it does later is not logged, and a restart does not remove it. | Never for this enrollment. A server UUID has one enrollment for its lifetime, so it takes a new server with its own UUID, without that object. |
 
-Each statement is delivered as an `AUDIT_CONFIG_CHANGE` or with its own verb, with the account that sent it. Restrict who may set `sql_log_off` and who may create routines.
+A statement that the collector has all of is delivered as an `AUDIT_CONFIG_CHANGE`, a longer one can have its own verb. Both name the account that sent it. Restrict who may set `sql_log_off` and who may create routines.
 
 Rows are dated in the time zone of the session that wrote them, up to 28 hours from what the server would write. A statement dated less than that before the last restart counts as one from after it, and then takes another restart.
 
@@ -99,6 +99,21 @@ At the first enrollment, without a checkpoint and after an upgrade the collector
 - With `log_raw`, a routine, trigger or event behind another statement, if the words that define it come after the 16 MB that the log keeps or after what the collector can read with certainty. Such a statement ends coverage, but only until the next restart. Search again before that restart.
 
 [The runbooks](RECOVERY.md) say what to do about each of these gaps. None of them closes one.
+
+#### Statements that only mention it
+
+What an application stores, searches for or reads ends nothing, whatever its users typed:
+
+- `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CALL`, `SHOW` and other statements that neither set a variable nor run their data
+- `CREATE` and `ALTER` of something that does not act later, such as a `TABLE`, `VIEW` or `USER`
+- `SET` of nothing but user variables to plain values, as in `SET @note = '...'`.
+
+That holds only if it is certain how MySQL reads the statement. These end coverage if they name the setting, even in a string:
+
+- one with a comment that only some servers run, `/*! ... */` or `/*M! ... */`, outside of strings
+- one that is a `SET`, `CREATE` or `ALTER`, or has a semicolon that something follows, also in a string, if the end of a string or name depends on the session: a backslash before a quote, or a character that is not ASCII before a backtick or before a backslash and a quote. If an application writes a quote as `\'`, a user who types a quote, a semicolon and the name of the setting can therefore end coverage. Let the driver send parameters or double the quotes.
+
+MySQL ignores accents in the name, so `sql_lög_off` counts as well. In a long statement that is not valid UTF-8 the collector cannot see such a spelling.
 
 ## Check event attribution
 

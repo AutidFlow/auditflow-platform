@@ -24,7 +24,7 @@ class CheckpointStoreTest {
     }
 
     private Checkpoint saved(long position) {
-        return new Checkpoint(position, "mysql-" + position, WHEN, new LogState(true, "TABLE", WHEN, WHEN, null, false, WHEN), WHEN);
+        return new Checkpoint(position, "mysql-" + position, WHEN, new LogState(true, "TABLE", WHEN, WHEN, null, false, WHEN, false), WHEN);
     }
 
     @Test

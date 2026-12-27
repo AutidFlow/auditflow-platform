@@ -3,12 +3,14 @@ package com.auditflow.agent.collector;
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.sql.SqlRedactor;
 
-import java.util.HashSet;
+import java.text.Normalizer;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 /**
  * What a statement is to an auditor: a type, a verb and its text without the
@@ -36,8 +38,9 @@ final class StatementClassifier {
      * @param silence whether it can take a session out of the log. A value is data, and a statement that fails is
      *                logged like any other, so this says neither which value it set nor whether it did
      * @param lasting whether it leaves something behind that can do so later, unseen and also after a restart
+     * @param defines whether it can define a routine, trigger or event. Only known of a whole statement
      */
-    record Finding(EventType type, String action, String query, boolean silence, boolean lasting) {
+    record Finding(EventType type, String action, String query, boolean silence, boolean lasting, boolean defines) {
     }
 
     /** From harmless to serious. */
@@ -89,16 +92,39 @@ final class StatementClassifier {
             "USE " + NAME), Pattern.CASE_INSENSITIVE);
 
     /** What decides whether statements are logged, and where. */
-    private static final String LOGGING = "(?:general_log(?:_file)?|log_output|sql_log_off|log_raw)\\b";
-    private static final Pattern SILENCE = Pattern.compile("sql_log_off", Pattern.CASE_INSENSITIVE);
+    private static final String LOGGING = "(?:" + named("general_log", "") + "(?:_file)?|" + named("log_output", "") + "|"
+            + named("sql_log_off", "") + "|" + named("log_raw", "") + ")\\b";
+    /** In a session with another character set, a letter with an accent is not UTF-8. Nobody can say which one it was. */
+    private static final String UNREADABLE = "|(?=\ufffd)[\ufffd\\d]{1,6}";
+    private static final Pattern SILENCE = Pattern.compile(named("sql_log_off", UNREADABLE), Pattern.CASE_INSENSITIVE);
+    /** From its middle, because long binary data is full of letters that nobody can read. */
+    private static final Pattern TIME_ZONE = Pattern.compile("_(?<=" + named("time_", UNREADABLE) + ")"
+            + named("zone", UNREADABLE) + "(?![\\w$])", Pattern.CASE_INSENSITIVE);
+    private static final Pattern SET = Pattern.compile("SET(?![\\w$])", Pattern.CASE_INSENSITIVE);
     private static final Pattern DEFINES = Pattern.compile("(?:CREATE|ALTER)\\b", Pattern.CASE_INSENSITIVE);
-    private static final Pattern ROUTINE = Pattern.compile("(?:PROCEDURE|FUNCTION|TRIGGER|EVENT)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ROUTINE = Pattern.compile("(?:PROCEDURE|FUNCTION|TRIGGER|EVENT|LIBRARY)\\b", Pattern.CASE_INSENSITIVE);
     /** {@code user} can be the name of a definer, so a kind counts only where the grammar has it. */
     private static final String DEFINER = "DEFINER ?= ?(?:`|\\?|[\\w$]+)(?: ?@ ?(?:`|\\?|[\\w$.]+))?(?: ?\\( ?\\))?(?: |(?<=[`?)]))";
     private static final Pattern CANNOT_ACT_LATER = Pattern.compile("^[ (]*(?:CREATE|ALTER) (?:OR REPLACE |TEMPORARY |IGNORE "
-            + "|UNIQUE |FULLTEXT |SPATIAL |UNDO |ALGORITHM ?= ?\\w+ |SQL SECURITY \\w+ |JSON |RELATIONAL |DUALITY |MATERIALIZED |" + DEFINER + ")*+(?:TABLE|INDEX|VIEW|LIBRARY"
+            + "|UNIQUE |FULLTEXT |SPATIAL |UNDO |ALGORITHM ?= ?\\w+ |SQL SECURITY \\w+ |JSON |RELATIONAL |DUALITY |MATERIALIZED |" + DEFINER + ")*+(?:TABLE|INDEX|VIEW"
             + "|USER|ROLE|DATABASE|SCHEMA|SERVER|TABLESPACE|LOGFILE|INSTANCE|RESOURCE|REFERENCE)\\b", Pattern.CASE_INSENSITIVE);
-    private static final Pattern LOGGING_WORD = Pattern.compile("\\b" + LOGGING, Pattern.CASE_INSENSITIVE);
+    /** These can carry data and read a setting, but they neither run the one nor change the other. */
+    private static final Set<String> CANNOT_SILENCE = Set.of((
+            "ANALYZE BEGIN CALL CHECK CHECKSUM COMMIT DELETE DESC DESCRIBE DO DROP EXPLAIN FLUSH GRANT HANDLER HELP INSERT KILL "
+            + "LOAD LOCK OPTIMIZE RELEASE RENAME REPAIR REPLACE REVOKE ROLLBACK SAVEPOINT SELECT SHOW START TABLE TRUNCATE "
+            + "UNLOCK UPDATE USE VALUES WITH").split(" "));
+    private static final String TO_DATA = "@(?:[\\p{L}\\p{N}_$.]+|`[^`]+`) ?:?= ?\\?";
+    private static final Pattern SETS_OWN_VARIABLES = Pattern.compile("SET " + TO_DATA + "(?: ?, ?" + TO_DATA + ")*+ ?",
+            Pattern.CASE_INSENSITIVE);
+    /**
+     * What ends in another place for the server than for {@link SqlRedactor}. Any control character makes a comment of
+     * two dashes. In some character sets a quote or backslash can be the second half of the character before it.
+     */
+    private static final Pattern OTHER_BOUNDARY = Pattern.compile("--[^\\x00-\\x7e]|[^\\x00-\\x7f](?:`|\\\\+['\"])");
+    private static final Pattern ANOTHER_STATEMENT = Pattern.compile(";[\\s;]*+\\S");
+    /** A digit in front is the version in an executable comment. */
+    private static final String WORD = "(?<![A-Za-z_$])";
+    private static final Pattern LOGGING_WORD = Pattern.compile(WORD + LOGGING, Pattern.CASE_INSENSITIVE);
     /** Not {@code app.general_log}, a table of the customer's own, nor {@code @log_output}, a variable of the session's. */
     private static final Pattern LOGGING_NAME =
             Pattern.compile("(?<![\\w$.@])(?:mysql\\.|@@(?:\\w+\\.)?)?" + LOGGING, Pattern.CASE_INSENSITIVE);
@@ -110,9 +136,12 @@ final class StatementClassifier {
     private static final Pattern PERMISSION = Pattern.compile(
             "^[ (]*(?:(?:CREATE|ALTER|DROP|RENAME) USER|(?:CREATE|DROP) ROLE|SET (?:PASSWORD|ROLE|DEFAULT ROLE))\\b"
             + "|\\b(?:GRANT|REVOKE)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PERMISSION_WORD = Pattern.compile(WORD + "(?:GRANT|REVOKE)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern CHANGES = Pattern.compile(WORD + "(?:CREATE|ALTER|DROP|RENAME|SET)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ACCOUNT = Pattern.compile(WORD + "(?:USER|ROLE|PASSWORD)\\b", Pattern.CASE_INSENSITIVE);
 
     private static final Pattern EXPORT = Pattern.compile("\\bINTO (?:OUT|DUMP)FILE\\b", Pattern.CASE_INSENSITIVE);
-    private static final Pattern EXPORT_WORD = Pattern.compile("\\b(?:OUT|DUMP)FILE\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern EXPORT_WORD = Pattern.compile(WORD + "(?:OUT|DUMP)FILE\\b", Pattern.CASE_INSENSITIVE);
     private static final Set<String> CANNOT_EXPORT = Set.of("INSERT", "REPLACE", "UPDATE", "DELETE", "LOAD");
 
     private static final Pattern FIRST_WORD = Pattern.compile("^[ (]*(\\w+)");
@@ -132,42 +161,78 @@ final class StatementClassifier {
     static Optional<Finding> classify(String statement, LogRow.Cut cut) {
         var redaction = SqlRedactor.MYSQL.inspect(statement);
         String query = redaction.query();
+        boolean executable = redaction.executableComment();
+        boolean bounded = !redaction.ambiguousQuote() && !executable && !OTHER_BOUNDARY.matcher(statement).find();
         // Whether a backslash can end a string is up to the session. The
         // redactor cannot know, and a "?" it leaves may then stand for code.
-        boolean certain = statement.indexOf('\\') < 0;
+        boolean certain = bounded && statement.indexOf('\\') < 0;
         boolean whole = cut == LogRow.Cut.NO;
-        if (whole && (query.isEmpty() || certain && CHATTER.matcher(query).matches())) {
+        if (whole && (bounded && query.isEmpty() || certain && CHATTER.matcher(query).matches())) {
             return Optional.empty();
         }
         Judgement worst = judge(query, certain);
-        Set<String> verbs = new HashSet<>(Set.of(worst.verb));
         // log_raw puts everything a client sends at once into one row
         for (String part : query.split(";")) {
-            Judgement judged = judge(part, certain);
-            verbs.add(judged.verb);
-            worst = worst.or(judged);
+            worst = worst.or(judge(part, certain));
         }
-        boolean unseen = redaction.ambiguousQuote() || query.length() > SqlRedactor.MAX_LENGTH;
-        if (unseen) {
-            worst = worst.or(judgeUnseen(statement, worst.verb));
+        if (!bounded || query.length() > SqlRedactor.MAX_LENGTH) {
+            worst = worst.or(judgeUnseen(statement, worst.verb, executable));
         } else if (statement.indexOf('"') >= 0) {
             // with ANSI_QUOTES, which any session can set, "general_log" is a name and not a string
             worst = worst.or(judge(SqlRedactor.MYSQL.redact(statement.replace('"', '`')), certain));
         }
-        boolean auditing = worst.kind == Kind.AUDITING;
         boolean lasting = cut == LogRow.Cut.LASTING;
         boolean silence = !whole && cut != LogRow.Cut.HARMLESS;
         if (cut == LogRow.Cut.UNKNOWN) {
             // What such a comment says can be no part of the statement, and hide what is
-            lasting = redaction.executableComment() || SqlRedactor.MYSQL.anyStatement(statement, StatementClassifier::canActLater);
+            lasting = executable || SqlRedactor.MYSQL.anyStatement(statement, StatementClassifier::canActLater);
         }
-        if (whole && SILENCE.matcher(statement).find()) {
-            // A routine can keep the statement in a string and run it from there, and that is not logged
-            lasting = (unseen || verbs.contains("CREATE") || verbs.contains("ALTER")) && definesRoutine(statement);
-            silence = lasting || auditing;
+        boolean names = whole && SILENCE.matcher(statement).find();
+        boolean defines = whole && inOrder(statement, DEFINES, ROUTINE);
+        if ((names || defines) && !provenHarmless(statement, bounded, executable)) {
+            silence = names;
+            lasting = names && defines;
+            worst = names ? worst.or(new Judgement(Kind.AUDITING, worst.verb)) : worst;
+        } else {
+            defines = false;
         }
-        return Optional.of(new Finding(worst.kind.type, auditing ? AUDIT_CONFIG_CHANGE : worst.verb,
-                query.isEmpty() ? null : query, silence, lasting));
+        return Optional.of(new Finding(worst.kind.type, worst.kind == Kind.AUDITING ? AUDIT_CONFIG_CHANGE : worst.verb,
+                query.isEmpty() ? null : query, silence, lasting, defines));
+    }
+
+    /** Whether a whole statement can set a time zone. Drivers ask for it, and the time zone tables have longer names. */
+    static boolean canSetTimeZone(String statement) {
+        return TIME_ZONE.matcher(statement).find() && SET.matcher(statement).find();
+    }
+
+    /** MySQL finds a variable whatever accents its letters have. */
+    private static String named(String variable, String orElse) {
+        return variable.chars().mapToObj(letter -> letter == '_' ? "_"
+                : IntStream.rangeClosed(0x80, 0x1eff).filter(other -> isAccented(other, letter)).mapToObj(Character::toString)
+                .collect(Collectors.joining("", "(?:[" + (char) letter, "]" + orElse + ")"))).collect(Collectors.joining());
+    }
+
+    private static boolean isAccented(int other, int letter) {
+        return other == '\u00df' && letter == 's' || other == '\u0131' && letter == 'i' || Character.isLetter(other)
+                && Normalizer.normalize(Character.toString(other), Normalizer.Form.NFKD).toLowerCase(Locale.ROOT).charAt(0) == letter;
+    }
+
+    /**
+     * Whether this can neither take a session out of the log nor leave something behind that does, whatever its data
+     * says. Data can be what somebody typed into an application.
+     *
+     * @param bounded whether it is certain where its strings and comments end. If not, the verb of the first statement
+     *                still is, because nothing before it can be a string
+     */
+    private static boolean provenHarmless(String statement, boolean bounded, boolean executable) {
+        return !executable && (bounded || !ANOTHER_STATEMENT.matcher(statement).find())
+                && !SqlRedactor.MYSQL.anyStatement(statement, redacted -> canSilence(redacted, bounded));
+    }
+
+    private static boolean canSilence(String redacted, boolean bounded) {
+        String code = redacted.replaceAll("`[^`]*`", "`");
+        return !redacted.isEmpty() && !CANNOT_SILENCE.contains(verb(code, false))
+                && !(bounded && (SETS_OWN_VARIABLES.matcher(redacted).matches() || CANNOT_ACT_LATER.matcher(code).find()));
     }
 
     /** Whether a statement that nobody has the end of can turn out to define a routine, trigger or event. */
@@ -180,9 +245,9 @@ final class StatementClassifier {
         return verb.equals(OTHER) && NO_VERB.matcher(code).find();
     }
 
-    private static boolean definesRoutine(String statement) {
-        Matcher defines = DEFINES.matcher(statement);
-        return defines.find() && ROUTINE.matcher(statement).find(defines.end());
+    private static boolean inOrder(String statement, Pattern first, Pattern then) {
+        Matcher found = first.matcher(statement);
+        return found.find() && then.matcher(statement).find(found.end());
     }
 
     private static Judgement judge(String redacted, boolean certain) {
@@ -202,12 +267,16 @@ final class StatementClassifier {
      * Padding beyond {@link SqlRedactor#MAX_LENGTH} or an ambiguous quote
      * can hide the part that matters. Search the original, including strings
      * and comments, but return only a classification and the known verb.
+     * With an executable comment, not even that is what the server runs.
      */
-    private static Judgement judgeUnseen(String statement, String verb) {
-        if (couldContain(statement, LOGGING_WORD, CHANGES_LOGGING.contains(verb))) {
+    private static Judgement judgeUnseen(String statement, String verb, boolean executable) {
+        if (couldContain(statement, LOGGING_WORD, executable || CHANGES_LOGGING.contains(verb))) {
             return new Judgement(Kind.AUDITING, verb);
         }
-        boolean export = couldContain(statement, EXPORT_WORD, !CANNOT_EXPORT.contains(verb));
+        if (executable && (PERMISSION_WORD.matcher(statement).find() || inOrder(statement, CHANGES, ACCOUNT))) {
+            return new Judgement(Kind.PERMISSION, verb);
+        }
+        boolean export = couldContain(statement, EXPORT_WORD, executable || !CANNOT_EXPORT.contains(verb));
         return new Judgement(export ? Kind.EXPORT : Kind.ORDINARY, verb);
     }
 

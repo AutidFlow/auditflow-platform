@@ -148,14 +148,18 @@ about planned restarts and keep them short.
 `RECORDING_OFF` shows as a gap of a single moment, at the last proven time,
 until recording is back. One that stays open although the log is on has
 [another cause](SOURCES.md#sessions-outside-the-log): a session may have left
-the log, or somebody tried to. The `AUDIT_CONFIG_CHANGE` event of that source
-says which account it was. If none does, a statement was too long for the log
-or for the collector, and its event has its own verb.
+the log, or a statement named `sql_log_off` and
+[was not certain to be harmless](SOURCES.md#statements-that-only-mention-it).
+The `AUDIT_CONFIG_CHANGE` event of that source says which account it was. If
+none does, a statement was too long for the log or for the collector, and its
+event has its own verb.
 
 `TIMES_UNCERTAIN` is no loss. Some rows are dated with another time than when
 they were written, so their events are listed in another period. Or a session has
 set a time zone and nobody read the log for a while, so nothing shows whether that
 happened. Expect one after each stop of such a source's collector or of intake.
+A restart of the source server ends that, unless a routine, trigger or event sets
+the time zone.
 [Give the server and its sessions one time zone](SOURCES.md#rows-with-another-time).
 The steps below do not apply to it.
 

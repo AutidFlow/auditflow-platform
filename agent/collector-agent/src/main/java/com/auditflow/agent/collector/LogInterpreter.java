@@ -62,18 +62,20 @@ final class LogInterpreter {
      * @param latest  the latest time of a statement that can have done it to its own session, or null
      * @param lasting whether a routine, trigger or event can do it later
      * @param zoned   the latest time of a statement that can have set a time zone, or null
+     * @param zonedLasting whether a routine, trigger or event can set one later
      */
-    record Silence(Instant latest, boolean lasting, Instant zoned) {
+    record Silence(Instant latest, boolean lasting, Instant zoned, boolean zonedLasting) {
 
-        static final Silence NONE = new Silence(null, false, null);
+        static final Silence NONE = new Silence(null, false, null, false);
 
         static Silence of(LogRow row, StatementClassifier.Finding found) {
             return new Silence(found.silence() ? row.time() : null, found.lasting(),
-                    row.zoned() ? row.time() : null);
+                    row.zoned() ? row.time() : null, row.zoned() && (row.defines() || found.defines()));
         }
 
         Silence and(Silence other) {
-            return new Silence(later(latest, other.latest), lasting || other.lasting, later(zoned, other.zoned));
+            return new Silence(later(latest, other.latest), lasting || other.lasting, later(zoned, other.zoned),
+                    zonedLasting || other.zonedLasting);
         }
 
         private static Instant later(Instant one, Instant other) {

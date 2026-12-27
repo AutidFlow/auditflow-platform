@@ -18,9 +18,10 @@ import java.time.Instant;
  * @param lasting   whether a routine, trigger or event can take sessions out of the log. A restart does not remove it.
  *                  Null when nobody has looked at the rows before the first one that was read
  * @param zonedRun  like {@code silentRun}, the run of the server on which a session can have set its time zone
+ * @param zonedLasting like {@code lasting}, whether a routine, trigger or event can set the time zone of a session
  */
 record LogState(boolean recording, String settings, Instant changedAt, Instant startedAt, Instant silentRun,
-                Boolean lasting, Instant zonedRun) {
+                Boolean lasting, Instant zonedRun, Boolean zonedLasting) {
 
     /**
      * @param known     the run that was saved, or null
@@ -35,6 +36,11 @@ record LogState(boolean recording, String settings, Instant changedAt, Instant s
             return known;
         }
         return known.equals(Instant.EPOCH) ? startedAt : null;
+    }
+
+    /** Whether a session can have a time zone of its own. */
+    boolean zoned() {
+        return zonedRun != null || Boolean.TRUE.equals(zonedLasting);
     }
 
     /** @param before what was reported last, or null when nothing ever was */

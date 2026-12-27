@@ -25,7 +25,7 @@ class MySqlGeneralLogCollectorTest {
 
     private static LogRow row(String command, String text) {
         return new LogRow(LogRow.id(NOW, 42, text), NOW, "springstudent[springstudent] @ localhost [127.0.0.1]",
-                42, false, command, text, Cut.NO, false);
+                42, false, command, text, Cut.NO, false, false);
     }
 
     @Test
@@ -102,6 +102,75 @@ class MySqlGeneralLogCollectorTest {
         }
     }
 
+    /** MySQL runs every one of these, and the session is outside of the log after it. */
+    @Test
+    void aStatementThatNamesSqlLogOffTakesASessionOutUnlessItIsProvenHarmless() {
+        for (String statement : List.of("/*!99999 SELECT */ SET sql_log_off=1", "/*M!#*/SET sql_log_off=1", "/*M! SELECT */ SET sql_log_off=1",
+                "/*!99999 SELECT /* x */ */ SET sql_log_off=1", "/* /*! */ SET sql_log_off=1", "/*/ SELECT 1 */ SET sql_log_off=1",
+                "SET autocommit=/*!1/*!,sql_log_off=1*/", "SET NAMES utf8mb4, sql_log_off=1", "DO 1; SET sql_log_off=1",
+                "--\u007f'\nSET sql_log_off=1 -- '", "SELECT 1 --\u007f'\n; SET sql_log_off=1 -- '",
+                "SELECT 1 --\ufffd'\n; SET sql_log_off=1 -- '", "SET\ufffdsql_log_off=1", "SET \u015fql_log_off=1",
+                "SET sql_l\u00f6g_off=1", "SET sql_l\ufffdg_off=1", "SET sql_l\ufffd0\ufffd2g_off=1", "SET\"sql_log_off\"=1",
+                "PREPARE s FROM 'SET sql_log_off=1'", "SELECT 'a\\'; SET sql_log_off=1 -- '",
+                "SELECT 1 AS \"a`\"; SET sql_log_off=1; SELECT 1 AS \"`\"", "SELECT 1 AS \"a\\\"; SET sql_log_off=1 -- \"",
+                // the last byte of a character can be a quote or a backslash in the character set of the session
+                "SELECT 1 AS `\u4f60`` ; SET sql_log_off=1 -- `", "SELECT '\u4f60\\\\' , ' ; SET sql_log_off=1 -- '",
+                "USE `\ufffd`; SET sql_log_off=1 -- `",
+                "SET @a = 1" + ", @a = 1".repeat(400) + ", sql_log_off = 1", "SELECT " + "1, ".repeat(900) + "1; SET sql_log_off=1")) {
+            var finding = StatementClassifier.classify(statement, Cut.NO).orElseThrow();
+            assertThat(finding.silence()).as(statement).isTrue();
+            assertThat(finding.lasting()).as(statement).isFalse();
+            assertThat(finding.action()).as(statement).isEqualTo("AUDIT_CONFIG_CHANGE");
+        }
+        for (String statement : List.of("/*!99999 SELECT */ CREATE PROCEDURE p() SET sql_log_off=1",
+                "/*M! SELECT */ ALTER EVENT e DO SET sql_l\u00f6g_off=1", "PREPARE s FROM 'CREATE EVENT e DO SET sql_log_off=1'",
+                "CREATE LIBRARY l LANGUAGE JAVASCRIPT AS $$ ' $$; SET sql_log_off=1 -- '",
+                "CREATE DEFINER=`a\ufffd`@`PROCEDURE p() SET sql_log_off=1 -- ` VIEW v AS SELECT 1")) {
+            var finding = StatementClassifier.classify(statement, Cut.NO).orElseThrow();
+            assertThat(finding.lasting() && finding.silence()).as(statement).isTrue();
+        }
+    }
+
+    /** Otherwise anybody who fills in a form could end the coverage of a customer. */
+    @Test
+    void whatAnApplicationStoresAboutSqlLogOffIsHarmless() {
+        String typed = "a 'CREATE PROCEDURE p() SET sql_log_off=1; -- /*!99999 x */ \u00e9";
+        String quoted = "'" + typed.replace("'", "''") + "'";
+        for (String statement : List.of("INSERT INTO notes (body) VALUES (" + quoted + ")", "UPDATE t SET note = " + quoted + ";",
+                "INSERT INTO notes VALUES " + ("(1, " + quoted + "), ").repeat(500) + "(1, '')",
+                "INSERT INTO notes VALUES (\"" + typed + "\")", "REPLACE INTO notes VALUES (" + quoted + ")",
+                "INSERT INTO notes VALUES ('it\\'s about sql_log_off, C:\\\\')", "INSERT INTO `\u540d` VALUES ('sql_log_off')",
+                "WITH a AS (SELECT 1) SELECT * FROM notes WHERE body LIKE " + quoted, "DELETE FROM notes WHERE body = " + quoted,
+                "CALL add_note(" + quoted + ")", "SET @note = " + quoted + ", @`b` := 1", "(SELECT " + quoted + " FROM t)",
+                "SELECT 1; INSERT INTO notes VALUES (" + quoted + ")", "SELECT @@sql_log_off, t.a FROM t",
+                "INSERT INTO settings SELECT @@session.sql_log_off", "CREATE TABLE t (a INT COMMENT " + quoted + ")",
+                "SELECT /* sql_log_off */ 1 FROM t", "EXPLAIN SELECT " + quoted + " FROM t")) {
+            var finding = StatementClassifier.classify(statement, Cut.NO).orElseThrow();
+            assertThat(finding.silence()).as(statement).isFalse();
+            assertThat(finding.lasting()).as(statement).isFalse();
+        }
+        assertThat(StatementClassifier.classify("SHOW VARIABLES LIKE 'sql_log_off'", Cut.NO)).isEmpty();
+        assertThat(StatementClassifier.classify("SELECT @@sql_log_off", Cut.NO)).isEmpty();
+    }
+
+    @Test
+    void whatOnlySomeServersRunRulesNothingOut() {
+        for (String statement : List.of("/*!99999 SELECT */ GRANT ALL ON *.* TO a", "/*!99999 INSERT */ CREATE USER a",
+                "/*M! SELECT */ SET ROLE admin", "/*!80000GRANT*/ ALL ON *.* TO a", "SELECT /*!1/*!; DROP USER a*/")) {
+            assertThat(StatementClassifier.classify(statement, Cut.NO).orElseThrow().type()).as(statement)
+                    .isEqualTo(EventType.PERMISSION_CHANGE);
+        }
+        for (String statement : List.of("/*!99999 INSERT */ SELECT 1 /*!1/*!INTO OUTFILE 'a'*/", "SELECT 1 INTO/*!80000OUTFILE*/ 'a'")) {
+            assertThat(StatementClassifier.classify(statement, Cut.NO).orElseThrow().type()).as(statement)
+                    .isEqualTo(EventType.DATA_EXPORT);
+        }
+        for (String statement : List.of("/*!99999 SELECT */ SET GLOBAL general_log = 0", "SET autocommit=/*!1/*!,GLOBAL general_log=0*/",
+                "/*!99999 INSERT */ TRUNCATE mysql.general_log")) {
+            assertThat(StatementClassifier.classify(statement, Cut.NO).orElseThrow().action()).as(statement)
+                    .isEqualTo("AUDIT_CONFIG_CHANGE");
+        }
+    }
+
     /** Whatever is visible, those who saw all of it decide. */
     @Test
     void aStatementThatWasCutOffIsNeverChatter() {
@@ -142,7 +211,7 @@ class MySqlGeneralLogCollectorTest {
 
     private static LogRow login(String command, String userHost, String text, int second) {
         Instant time = NOW.plusSeconds(second);
-        return new LogRow(LogRow.id(time, 42, text), time, userHost, 42, false, command, text, Cut.NO, false);
+        return new LogRow(LogRow.id(time, 42, text), time, userHost, 42, false, command, text, Cut.NO, false, false);
     }
 
     /** A page can end after any row, and another one when the log is read again. */

@@ -907,6 +907,9 @@ class CoverageTest {
             "true  | SET @padding = '%s', time_zone = '-03:00'",
             "true  | /*!40103 SET TIME_ZONE='-03:00' */",
             "true  | SET GLOBAL time_zone = 'SYSTEM'",
+            "true  | SET sql_mode = 'ANSI_QUOTES'; SET\"time_zone\"='-03:00'",
+            "true  | SET t\u00eeme_zone = '-03:00'",
+            "true  | SET @padding = '%s', t\u00eeme_zone='-03:00'",
             "true  | SET @s = CONCAT('SET time_', 'zone = ''-03:00'''); PREPARE s FROM @s; EXECUTE s",
             "true  | CREATE PROCEDURE shop.elsewhere() SET time_zone = '-03:00'",
             "false | SELECT @@time_zone AS time_zone, @@character_set_client AS character_set_client",
@@ -947,6 +950,45 @@ class CoverageTest {
         acme.afterAnHourOfSilence();
         acme.poll();
         assertThat(acme.spans()).hasSameSizeAs(before);
+    }
+
+    /** The caller has that time zone afterwards, and MySQL logs only the call. */
+    @Test
+    void aRoutineThatSetsATimeZoneIsRememberedAfterARestart() throws Exception {
+        acme.db.execute("CREATE PROCEDURE shop.elsewhere() SET time_zone = '-03:00'");
+        beta.db.execute("CREATE TABLE IF NOT EXISTS shop.typed (body TEXT)");
+        beta.db.execute("INSERT INTO shop.typed VALUES ('CREATE PROCEDURE p() SET time_zone = 1')");
+        try {
+            for (Source source : List.of(acme, beta)) {
+                source.poll();
+                source.restartServer();
+                source.db.execute("TRUNCATE TABLE mysql.general_log");
+                source.poll();
+                List<Span> before = source.spans();
+                source.afterAnHourOfSilence();
+                source.poll();
+                assertThat(source.spans()).hasSize(before.size() + (source == acme ? 1 : 0));
+            }
+            assertThat(acme.reasons()).last().isEqualTo("TIMES_UNCERTAIN");
+        } finally {
+            acme.db.execute("DROP PROCEDURE shop.elsewhere");
+        }
+    }
+
+    /** The release before did not look for one. */
+    @Test
+    void aRoutineThatAnOlderCheckpointPassedIsRemembered() throws Exception {
+        acme.poll();
+        acme.db.execute("CREATE PROCEDURE shop.elsewhere() SET @padding = '" + "x".repeat(15 << 20) + "', time_zone = '-03:00'");
+        try {
+            acme.poll();
+            Files.writeString(acme.checkpoint, acme.saved().replaceAll(",\"zonedLasting\":[^,}]+", ""));
+            acme.restart();
+            acme.poll();
+            assertThat(acme.saved()).contains("\"zonedLasting\":true");
+        } finally {
+            acme.db.execute("DROP PROCEDURE shop.elsewhere");
+        }
     }
 
     @Test
@@ -1257,7 +1299,8 @@ class CoverageTest {
         List<Span> before = acme.spans();
         List<String> forms = List.of("SET SESSION sql_log_off = 1", "SET sql_log_off = ON", "SET LOCAL sql_log_off = TRUE",
                 "SET @@session.sql_log_off = 1", "set @@SQL_LOG_OFF := 1", "SET @a = 1, SESSION `sql_log_off` = 1",
-                "SET /* x */ SESSION /*!80000 sql_log_off */ = 1", "PREPARE s FROM 'SET SESSION sql_log_off = 1'; EXECUTE s",
+                "SET /* x */ SESSION /*!80000 sql_log_off */ = 1", "/*!99999 SELECT */ SET sql_log_off = 1",
+                "SET autocommit=/*!1/*!,sql_log_off=1*/", "SET sql_l\u00f6g_off = 1", "PREPARE s FROM 'SET SESSION sql_log_off = 1'; EXECUTE s",
                 "SET @s = 'SET sql_log_off = 1'; PREPARE s FROM @s; EXECUTE s");
         try {
             for (String form : forms) {
@@ -1278,8 +1321,8 @@ class CoverageTest {
             acme.restart();
             acme.poll();
             assertThat(delivered).as("each statement is evidence").filteredOn(event -> event.customer.equals("acme")
-                    && event.query.toUpperCase().startsWith("SET ") && event.query.toLowerCase().contains("sql_log_off"))
-                    .hasSize(forms.size());
+                    && event.action.equals("AUDIT_CONFIG_CHANGE") && !event.query.startsWith("PREPARE")
+                    && !event.query.startsWith("general_log")).hasSize(forms.size());
             assertThat(acme.received("hidden_marker")).isEmpty();
             assertThat(acme.received("visible_marker")).hasSize(1);
             assertOpenGap(before);
@@ -1376,10 +1419,28 @@ class CoverageTest {
         }
     }
 
-    /** An enrollment skips those rows, but a session that they silenced can still be there. */
+    /** An application writes what its users type. */
     @Test
-    void anAttemptFromBeforeTheEnrollmentCounts() {
-        tryToLeaveTheLog("SET SESSION sql_log_off = 1");
+    void textAboutTheSettingEndsNothing() {
+        acme.poll();
+        acme.db.execute("CREATE TABLE IF NOT EXISTS shop.typed (body TEXT)");
+        for (String typed : List.of("SET sql_log_off = 1", "it's CREATE EVENT e DO SET sql_log_off = 1; /*!99999 \u00e9 */")) {
+            acme.db.update("INSERT INTO shop.typed VALUES (?)", typed);
+            acme.db.queryForList("SELECT * FROM shop.typed WHERE body = ?", typed);
+        }
+        acme.db.queryForList("SHOW VARIABLES LIKE 'sql_log_off'");
+        Instant after = acme.now();
+        acme.poll();
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
+        assertThat(acme.spans().get(0).to).isAfterOrEqualTo(after);
+    }
+
+    /** An enrollment skips those rows, but a session that they silenced can still be there. */
+    @ParameterizedTest
+    @ValueSource(strings = {"SET SESSION sql_log_off = 1", "SET SESSION sql_l\u00f6g_off = 1"})
+    void anAttemptFromBeforeTheEnrollmentCounts(String statement) {
+        tryToLeaveTheLog(statement);
         acme.poll();
         acme.poll();
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF");
@@ -1421,6 +1482,7 @@ class CoverageTest {
     @ParameterizedTest
     @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
             "15 | false | SET @padding = '%s', SESSION SQL_Log_Off = 1",
+            "15 | false | SET @padding = '%s', SESSION sql_l\u00f6g_off = 1",
             "15 | true  | create /* TABLE %s */ Procedure shop.leave() SET Sql_Log_Off = 1",
             "16 | true  | CREATE /* TABLE %s */ PROCEDURE shop.leave() SET sql_log_off = 1",
             "16 | true  | CREATE /*M! TABLE */ /* %s */ PROCEDURE shop.leave() SET sql_log_off = 1",
