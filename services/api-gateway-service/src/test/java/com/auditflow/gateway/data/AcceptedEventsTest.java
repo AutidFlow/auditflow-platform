@@ -105,7 +105,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                     "INSERT INTO accepted_batches (topic) VALUES ('t')",
                     "SELECT accept_replaced_topic('audit-events', '" + NEW_TOPIC + "', now())", "SELECT refresh_earliest_events()",
                     "SELECT accept_lost_log('audit-events', now())", "SELECT lose_accepted('t', 't', 0, 0, 1, now())",
-                    "SELECT note_interruption(now(), 'RECORDS_EXPIRED')")) {
+                    "SELECT is_stored(1, now(), 2, now())", "SELECT note_interruption(now(), 'RECORDS_EXPIRED')")) {
                 denied(db, sql);
             }
             if (!workload.equals("ingestion")) {

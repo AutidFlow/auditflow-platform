@@ -892,9 +892,29 @@ class ReportCoverageTest extends DatabaseTest {
                 .allSatisfy((code, text) -> assertThat(text).doesNotContain(code));
     }
 
+    /** What the downloaded report says below each status. */
+    private Map<String, String> meanings() throws Exception {
+        Map<String, String> meanings = new TreeMap<>();
+        source("acme-db", "acme", "mysql", BEFORE, null);
+        explain(meanings);
+        span("acme-db", "acme", 1, BEFORE, AFTER, "FIRST_ENROLLMENT");
+        explain(meanings);
+        insert("processing_interruptions", "to_at", AFTER, "reason", "RECORDS_EXPIRED");
+        explain(meanings);
+        assertThat(meanings).containsOnlyKeys("COMPLETE", "UNVERIFIED", "INCOMPLETE");
+        return meanings;
+    }
+
+    private void explain(Map<String, String> meanings) throws Exception {
+        List<String> lines = download("acme", "text").andReturn().getResponse().getContentAsString().lines().toList();
+        String status = lines.stream().filter(line -> line.startsWith("Coverage: ")).findFirst().orElseThrow();
+        meanings.put(status.substring("Coverage: ".length()), lines.get(lines.indexOf(status) + 1));
+    }
+
     /** The console and the drills have the sentences too. A build of the back end alone does not have those files. */
     @ParameterizedTest
-    @CsvSource({"frontend/src/pages/ReportCoverage.tsx,const REASONS", "docker/recovery/drill.mjs,const phrases"})
+    @CsvSource({"frontend/src/pages/ReportCoverage.tsx,const REASONS", "frontend/src/pages/ReportCoverage.tsx,const MEANING",
+            "docker/recovery/drill.mjs,const phrases"})
     void everybodyExplainsAReasonInTheSameWords(String file, String list) throws Exception {
         Path path = Path.of("../..", file);
         assumeTrue(Files.exists(path), file + " is not in this checkout");
@@ -903,7 +923,7 @@ class ReportCoverageTest extends DatabaseTest {
         Map<String, String> theirs = new TreeMap<>();
         Pattern.compile("([A-Z_]+): ?(?:'([^']*)'|\"([^\"]*)\")").matcher(source.substring(start, source.indexOf("};", start)))
                 .results().forEach(found -> theirs.put(found.group(1), plain(found.group(2) == null ? found.group(3) : found.group(2))));
-        Map<String, String> ours = wordings();
+        Map<String, String> ours = list.equals("const MEANING") ? meanings() : wordings();
         ours.replaceAll((code, text) -> plain(text));
         assertThat(theirs).isNotEmpty();
         assertThat(ours).containsAllEntriesOf(theirs);

@@ -432,8 +432,15 @@ END $$;
 
 -- An accepted event is stored if storage has passed its position, and if a worker
 -- found the log intact after the entry was made. Otherwise the log can have been
--- lost, and the position can be that of an older record.
---
+-- lost, and the position can be that of an older record. Null, which is not true, if
+-- the position or the check is missing. PostgreSQL puts the condition into the query
+-- that calls this, so it can use an index, but not if this has a SET or SECURITY DEFINER.
+CREATE FUNCTION ${flyway:defaultSchema}.is_stored(
+    at_offset bigint, accepted_at timestamptz, next_offset bigint, verified_at timestamptz
+) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$
+    SELECT at_offset < next_offset AND accepted_at < verified_at
+$$;
+
 -- Remove what is stored. First give a receipt that is nobody's to the customer
 -- the record was accepted from: the entry may be newer than the receipt. If another
 -- customer has the receipt, or also claims its position, the claim is disputed. So it is
@@ -452,8 +459,8 @@ BEGIN
     RETURN QUERY WITH done AS (
         SELECT b.*, CASE WHEN p.broken_at IS NULL THEN 'infinity' ELSE p.verified_at END AS claimed_by
         FROM ${flyway:defaultSchema}.processing_progress p JOIN ${flyway:defaultSchema}.accepted_batches b
-            ON b.topic = p.topic AND b.topic_id = p.topic_id AND b.partition = p.partition AND b.last_offset < p.next_offset
-               AND b.accepted_at < p.verified_at
+            ON b.topic = p.topic AND b.topic_id = p.topic_id AND b.partition = p.partition
+               AND ${flyway:defaultSchema}.is_stored(b.last_offset, b.accepted_at, p.next_offset, p.verified_at)
         WHERE NOT b.lost AND NOT b.disputed LIMIT batch_size FOR UPDATE OF b SKIP LOCKED
     ), claims AS (
         SELECT d.id, d.customer_id, d.source_id, CASE WHEN d.earliest = d.latest THEN d.earliest END AS occurred_at,
@@ -510,7 +517,7 @@ BEGIN
             ON p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition
         CROSS JOIN LATERAL unnest(b.offsets) AS o(at)
         WHERE b.customer_id = tenant AND b.latest >= window_from AND b.earliest < window_to
-          AND (b.lost OR (o.at < p.next_offset AND b.accepted_at < p.verified_at) IS NOT TRUE
+          AND (b.lost OR ${flyway:defaultSchema}.is_stored(o.at, b.accepted_at, p.next_offset, p.verified_at) IS NOT TRUE
                -- Set aside, but its receipt does not say so to this customer yet
                OR EXISTS (SELECT FROM ${flyway:defaultSchema}.set_aside_events s
                           WHERE s.consumer = 'enrichment' AND s.topic = b.topic AND s.topic_id = b.topic_id
@@ -588,7 +595,7 @@ CREATE FUNCTION ${flyway:defaultSchema}.lose_accepted(
 ) RETURNS bigint LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
     WITH events AS (
         SELECT b.id, o.at, o.at >= first_gone AND o.at < first_left
-                           AND (o.at < p.next_offset AND b.accepted_at < p.verified_at) IS NOT TRUE AS gone
+                           AND ${flyway:defaultSchema}.is_stored(o.at, b.accepted_at, p.next_offset, p.verified_at) IS NOT TRUE AS gone
         FROM ${flyway:defaultSchema}.accepted_batches b
         LEFT JOIN ${flyway:defaultSchema}.processing_progress p
             ON p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition
@@ -670,7 +677,7 @@ BEGIN
                offsets = ARRAY(SELECT o FROM unnest(b.offsets) o WHERE NOT EXISTS (
                    SELECT FROM ${flyway:defaultSchema}.processing_progress p
                     WHERE p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition
-                      AND o < p.next_offset AND b.accepted_at < p.verified_at) ORDER BY o)
+                      AND ${flyway:defaultSchema}.is_stored(o, b.accepted_at, p.next_offset, p.verified_at)) ORDER BY o)
          WHERE b.topic = replaced AND b.topic_id <> new_topic_id AND NOT b.lost AND NOT b.disputed
         RETURNING cardinality(b.offsets) AS n
     )
@@ -750,6 +757,7 @@ REVOKE ALL ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, 
     ${flyway:defaultSchema}.confirm_processing(timestamptz), ${flyway:defaultSchema}.refresh_earliest_events(),
     ${flyway:defaultSchema}.record_accepted_batch(bytea, text, text, integer, bigint[], timestamptz, timestamptz),
     ${flyway:defaultSchema}.owner_of_damaged(text, text, integer, bigint, timestamptz),
+    ${flyway:defaultSchema}.is_stored(bigint, timestamptz, bigint, timestamptz),
     ${flyway:defaultSchema}.settle_accepted_batches(integer),
     ${flyway:defaultSchema}.outstanding_events(text, timestamptz, timestamptz),
     ${flyway:defaultSchema}.note_interruption(timestamptz, text),

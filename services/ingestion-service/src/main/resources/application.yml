@@ -67,7 +67,8 @@ audit:
     # this has to stay below server.tomcat.threads.max: the difference is
     # what answers the health probes while a broker is down.
     max-in-flight: 150
-    # For all of a body. What is not complete by then is a 503, and sent again.
+    # For all of a body. By then, events that are not complete are a 503 and a
+    # coverage claim is a 408. Both are sent again.
     body-timeout: 20s
     # An event older than this is refused. It is the retention of the
     # audit_events table: the next nightly purge would delete an older one
