@@ -34,6 +34,7 @@ import static com.auditflow.ingestion.TestEvents.event;
 import static com.auditflow.ingestion.TestEvents.json;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.awaitility.Awaitility.await;
 
 /** Two independent servers, one authoritative registry, no client-side grant cache. */
 @Testcontainers(disabledWithoutDocker = true)
@@ -104,12 +105,15 @@ class SourceEnrollmentTest {
     }
 
     private static ConfigurableApplicationContext replica() {
-        return SpringApplication.run(IngestionServiceApplication.class,
+        var app = SpringApplication.run(IngestionServiceApplication.class,
                 "--server.port=0", "--spring.kafka.bootstrap-servers=" + KAFKA.getBootstrapServers(),
                 "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
                 "--spring.datasource.username=source_reader", "--spring.datasource.password=synthetic",
                 "--audit.ingestion.tenant-rate-limit.burst=5",
                 "--audit.ingestion.tenant-rate-limit.events-per-second=0.001");
+        // It accepts nothing before it has read the ID of its topic
+        await().until(() -> new HttpSource(port(app), null).get("/actuator/health/readiness").statusCode() == 200);
+        return app;
     }
 
     private static int port(ConfigurableApplicationContext app) {

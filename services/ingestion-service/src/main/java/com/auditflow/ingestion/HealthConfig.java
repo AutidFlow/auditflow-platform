@@ -2,11 +2,15 @@ package com.auditflow.ingestion;
 
 import com.auditflow.common.health.KafkaClusterHealthIndicator;
 import com.auditflow.common.kafka.KafkaConnection;
+import com.auditflow.ingestion.intake.AcceptedLedger;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.time.Duration;
+import java.util.Optional;
 
 /**
  * Ingestion's health indicators. The bean name is the indicator id:
@@ -26,5 +30,11 @@ public class HealthConfig {
             KafkaConnection kafka,
             @Value("${audit.health.kafka-timeout:3s}") Duration timeout) {
         return new KafkaClusterHealthIndicator(kafka.adminProperties(), timeout);
+    }
+
+    /** Without the ID of its topic no event is accepted. Local intake has no ledger and needs none. */
+    @Bean
+    public HealthIndicator acceptedLedgerHealthIndicator(Optional<AcceptedLedger> ledger) {
+        return () -> (ledger.isEmpty() || ledger.get().topicId() != null ? Health.up() : Health.down()).build();
     }
 }

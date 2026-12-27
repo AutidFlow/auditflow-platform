@@ -8,7 +8,7 @@ import java.util.List;
 
 /**
  * What became of the events of one request, and the body a batch is answered
- * with. Kafka has every accepted one.
+ * with. Kafka and the ledger have every accepted one.
  */
 public record Receipt(int accepted, List<Rejection> rejected) {
 

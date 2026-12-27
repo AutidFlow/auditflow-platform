@@ -1,5 +1,7 @@
 package com.auditflow.ingestion.security;
 
+import com.auditflow.ingestion.intake.AcceptedBatch;
+import com.auditflow.ingestion.intake.AcceptedLedger;
 import com.auditflow.ingestion.intake.Source;
 import org.jspecify.annotations.Nullable;
 
@@ -8,7 +10,7 @@ import java.time.Instant;
 import java.util.Optional;
 
 /** A credential proves either one approved binding or nothing. */
-public interface SourceAuthority extends AutoCloseable {
+public interface SourceAuthority extends AcceptedLedger.Registry, AutoCloseable {
 
     Optional<Source> resolve(@Nullable String presented) throws SQLException;
 
@@ -23,6 +25,12 @@ public interface SourceAuthority extends AutoCloseable {
     /** @return how far coverage reaches now */
     default Instant recordCoverage(String credential, Instant from, Instant to, @Nullable String reason) throws SQLException {
         throw new SQLException("No coverage ledger");
+    }
+
+    /** Call it once for what Kafka acknowledged. A second entry would count the events twice. */
+    @Override
+    default void recordAccepted(String credential, String topic, String topicId, AcceptedBatch batch) throws SQLException {
+        throw new SQLException("No ledger of accepted events");
     }
 
     default void checkAvailable() throws SQLException {
