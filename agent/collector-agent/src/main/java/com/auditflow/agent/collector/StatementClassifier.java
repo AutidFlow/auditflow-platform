@@ -30,8 +30,12 @@ final class StatementClassifier {
     /** The action of a statement that starts with none of the {@link #VERBS}. */
     static final String OTHER = "OTHER";
 
-    /** @param query the statement without its data */
-    record Finding(EventType type, String action, String query) {
+    /**
+     * @param query   the statement without its data
+     * @param silence whether it can take a session out of the log. A value is data, and a statement that fails is
+     *                logged like any other, so this says neither which value it set nor whether it did
+     */
+    record Finding(EventType type, String action, String query, boolean silence) {
     }
 
     /** From harmless to serious. */
@@ -84,6 +88,7 @@ final class StatementClassifier {
 
     /** What decides whether statements are logged, and where. */
     private static final String LOGGING = "(?:general_log(?:_file)?|log_output|sql_log_off|log_raw)\\b";
+    private static final Pattern SILENCE = Pattern.compile("sql_log_off", Pattern.CASE_INSENSITIVE);
     private static final Pattern LOGGING_WORD = Pattern.compile("\\b" + LOGGING, Pattern.CASE_INSENSITIVE);
     /** Not {@code app.general_log}, a table of the customer's own, nor {@code @log_output}, a variable of the session's. */
     private static final Pattern LOGGING_NAME =
@@ -129,8 +134,9 @@ final class StatementClassifier {
             // with ANSI_QUOTES, which any session can set, "general_log" is a name and not a string
             worst = worst.or(judge(SqlRedactor.MYSQL.redact(statement.replace('"', '`')), certain));
         }
-        String action = worst.kind == Kind.AUDITING ? AUDIT_CONFIG_CHANGE : worst.verb;
-        return Optional.of(new Finding(worst.kind.type, action, query));
+        boolean auditing = worst.kind == Kind.AUDITING;
+        return Optional.of(new Finding(worst.kind.type, auditing ? AUDIT_CONFIG_CHANGE : worst.verb, query,
+                auditing && SILENCE.matcher(statement).find()));
     }
 
     private static Judgement judge(String redacted, boolean certain) {

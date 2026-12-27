@@ -3,6 +3,7 @@ package com.auditflow.agent.collector;
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.model.AuditEvent;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -40,6 +41,7 @@ final class LogInterpreter {
     private final List<AuditEvent> events = new ArrayList<>();
     /** By session, the index in {@link #events} of a login that is still an attempt. */
     private final Map<Long, Integer> attempts = new HashMap<>();
+    private Instant silence;
 
     /** @param newEvent starts an event, with everything on it that is the same for each of them */
     LogInterpreter(Supplier<AuditEvent.Builder> newEvent) {
@@ -48,6 +50,11 @@ final class LogInterpreter {
 
     List<AuditEvent> events() {
         return events;
+    }
+
+    /** @return the latest time of a statement that can have taken its session out of the log, or null */
+    Instant silence() {
+        return silence;
     }
 
     void add(LogRow row) {
@@ -103,8 +110,12 @@ final class LogInterpreter {
 
     private void reportUse(LogRow row) {
         if (row.command().equals("Query") || row.command().equals("Execute")) {
-            StatementClassifier.classify(row.text())
-                    .ifPresent(found -> report(row, found.type(), found.action(), found.query()));
+            StatementClassifier.classify(row.text()).ifPresent(found -> {
+                if (found.silence() && (silence == null || row.time().isAfter(silence))) {
+                    silence = row.time();
+                }
+                report(row, found.type(), found.action(), found.query());
+            });
         } else {
             // The arguments of other protocol commands are not necessarily SQL.
             // A SQL redactor cannot recognise their secrets.

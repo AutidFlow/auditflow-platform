@@ -8,6 +8,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -69,6 +70,18 @@ class MySqlGeneralLogCollectorTest {
         var finding = StatementClassifier.classify(statement).orElseThrow();
         assertThat(finding.type()).isEqualTo(EventType.PERMISSION_CHANGE);
         assertThat(finding.action()).isEqualTo("AUDIT_CONFIG_CHANGE");
+    }
+
+    @Test
+    void onlyAStatementThatCanSetSqlLogOffTakesASessionOutOfTheLog() {
+        for (String statement : List.of("SET sql_log_off = 1", "SET @p='C:\\', @@session.sql_log_off=1",
+                "SELECT 1; SET LOCAL SQL_LOG_OFF=1", "CREATE PROCEDURE p() SET sql_log_off=1")) {
+            assertThat(StatementClassifier.classify(statement).orElseThrow().silence()).as(statement).isTrue();
+        }
+        for (String statement : List.of("SET GLOBAL general_log = 0", "SELECT @@sql_log_off FROM t",
+                "SELECT 'SET sql_log_off = 1' FROM t", "UPDATE t SET note = 'sql_log_off'")) {
+            assertThat(StatementClassifier.classify(statement).orElseThrow().silence()).as(statement).isFalse();
+        }
     }
 
     @ParameterizedTest

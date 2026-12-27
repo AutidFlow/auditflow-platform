@@ -188,12 +188,14 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                 throw e;
             }
             // The server answered, and the answer is no: a grant, the account or the table is gone.
-            if (settled == null) {
-                settled = store.load().orElse(new Checkpoint(0, null, settings.now(), null));
-            }
-            Page page = new Page(settled);
+            Checkpoint from = settled != null ? settled
+                    : store.load().orElse(new Checkpoint(0, null, settings.now(), null));
+            Page page = new Page(from);
             page.readBy = settings.now();
-            pending = finish(page, settings, new LogState(false, "mysql.general_log is unreadable", null, null), settled, false);
+            LogState state = new LogState(false, "mysql.general_log is unreadable", null, null,
+                    LogState.silentRun(from.log(), false, settings.startedAt()));
+            pending = finish(page, settings, state, from, false);
+            settled = from;
         }
         return pending;
     }
@@ -206,11 +208,21 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             page = read(jdbc, new Checkpoint(0, null, from.since(), from.log()));
         }
         page.readBy = LogSettings.clock(jdbc);
-        LogState state = new LogState(settings.toTable() && !settings.silent() && settings.startedAt() != null,
-                settings.text(), settings.changedAt(), settings.startedAt());
+        Instant silence = page.interpreter.silence();
+        Instant silentRun = LogState.silentRun(from.log(), silence != null && thisRun(silence, settings),
+                settings.startedAt());
+        LogState state = new LogState(settings.toTable() && !settings.silent() && settings.startedAt() != null
+                && silentRun == null, settings.text() + (silentRun == null ? ""
+                : ", a statement tried to set sql_log_off"),
+                settings.changedAt(), settings.startedAt(), silentRun);
         List<AuditEvent> events = finish(page, settings, state, from, rotated);
         settled = from;
         return events;
+    }
+
+    /** Whether a row can have been written since the server started. If in doubt, it was. */
+    private static boolean thisRun(Instant written, LogSettings settings) {
+        return settings.startedAt() == null || written.isAfter(settings.startedAt().minus(REPLAY));
     }
 
     /**
@@ -320,7 +332,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                 log.info("MySQL audit settings changed. {}", description);
             }
             String id = Hash.of(16, binding.source(), "|", binding.instance(), "|",
-                    resourceName, "|", from.since().toString(), "|", description);
+                    resourceName, "|", settings.now().toString(), "|", description);
             events.add(newEvent().eventId("mysql-state-" + id)
                     .timestamp(settings.now()).type(EventType.PERMISSION_CHANGE)
                     .userId(state.changedAfter(from.log()) ? Account.fitting(settings.changedBy()) : Account.UNKNOWN)
@@ -339,17 +351,25 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         if (rotated) {
             breaks.add(Reason.LOG_REPLACED);
         }
-        // Nobody can say when a log was replaced or came back on, only that it
-        // was before the page was read. So were the rows that an enrollment
-        // skips. A gap that ends earlier could be hiding a part of it.
-        collected = new Checkpoint(page.start + page.count, page.last,
-                !breaks.isEmpty() ? readBy : behind ? from.since() : settings.now(), state);
+        Instant since;
         forgotten = false;
         if (!breaks.isEmpty()) {
+            // Nobody can say when a log was replaced or came back on, only that it
+            // was before the page was read. So were the rows that an enrollment
+            // skips. A gap that ends earlier could be hiding a part of it.
+            since = readBy;
             Instant through = confirmed.confirmedThrough().orElse(null);
             forgotten = opening == null && through == null;
-            brokenFrom = brokenFrom(from.since(), through);
+            brokenFrom = brokenFrom(since, from.since(), through);
+        } else if (!state.recording() && (from.log() == null || from.log().recording())) {
+            // Nor when it went off. The rows of this page do not tell, because a session chooses how they are dated.
+            Instant proven = from.since().isBefore(readBy) ? from.since() : readBy;
+            since = brokenFrom(proven, from.since(), confirmed.confirmedThrough().orElse(null));
+        } else {
+            // Nothing is proven until it is on again, so the time stays where it went off
+            since = behind || !state.recording() ? from.since() : settings.now();
         }
+        collected = new Checkpoint(page.start + page.count, page.last, since, state);
         return List.copyOf(events);
     }
 
@@ -359,10 +379,9 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      * the clock of the server was ahead and has been corrected. Then the loss
      * is inside it, but not before the time at which it was confirmed.
      */
-    private Instant brokenFrom(Instant settledSince, Instant through) {
-        Instant since = collected.since();
-        return through == null || !through.isAfter(since) ? since
-                : Stream.of(since, settledSince, through.minus(AHEAD)).min(Comparator.naturalOrder()).get();
+    private Instant brokenFrom(Instant usually, Instant settledSince, Instant through) {
+        return through == null || !through.isAfter(readBy) ? usually
+                : Stream.of(readBy, settledSince, through.minus(AHEAD)).min(Comparator.naturalOrder()).get();
     }
 
     @Override
@@ -381,7 +400,11 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                 claims.add(new CoverageClaim(brokenFrom, since, reason));
             }
         }
-        if (breaks.isEmpty() && recording) {
+        if (!recording) {
+            // The same time until it is on again, so the registry sees one gap that is still open
+            claims.add(new CoverageClaim(since, since, Reason.RECORDING_OFF));
+        } else if (breaks.isEmpty() && (!behind || !refused.isEmpty())) {
+            // A page of a backlog proves nothing yet, and intake limits how often a source may claim.
             // The clock of a server can step back
             Instant from = since.isBefore(settled.since()) ? since : settled.since();
             claims.add(new CoverageClaim(from, refused.isEmpty() ? since : from, null));
