@@ -116,6 +116,27 @@ class MySqlGeneralLogCollectorTest {
         assertThat(StatementClassifier.classify("/* padding */", Cut.HARMLESS).orElseThrow().query()).isNull();
     }
 
+    /** The log keeps less than 16 MB. What is visible of the rest decides whether a restart is enough. */
+    @Test
+    void whatTheLogCutOffCanDefineARoutineUnlessItIsKnownToBeSomethingElse() {
+        for (String statement : List.of("CREATE   ", "create /* TABLE ", "ALTER /* x */ -- VIEW", "/* CREATE TABLE t */", "",
+                "/* padding", "SELECT 1; CREATE /* TABLE", "SELECT 1;  ", "SELECT 1; CREA", "CREATE DEFINER=user@localhost /*",
+                "CREATE DEFINER = `table`@`index` /*", "CREATE DEFINER=view /*", "CREATE AGGREGATE /*", "/*!50003 CREATE*/ /* TABLE",
+                "SELECT " + "a, ".repeat(2_000) + "b; CREATE /*", "CREATE TABLE t (a INT); ALTER /*")) {
+            var finding = StatementClassifier.classify(statement, Cut.UNKNOWN).orElseThrow();
+            assertThat(finding.lasting() && finding.silence()).as(statement).isTrue();
+        }
+        for (String statement : List.of("INSERT INTO notes VALUES ('; CREATE ", "INSERT INTO notes VALUES (1) /* ; CREATE ",
+                "INSERT INTO notes VALUES ('it\\'s; CREATE ", "SELECT 1; SET @x = 1 ", "UPDATE created SET alter_at = ",
+                "CREATE TABLE t (a INT", "create temporary table t (", "CREATE UNIQUE INDEX i ON t (", "ALTER TABLE t ADD EVENT_ID",
+                "CREATE USER a IDENTIFIED BY '", "ALTER DATABASE d /*", "CREATE OR REPLACE VIEW v AS SELECT ",
+                "CREATE ALGORITHM=MERGE DEFINER=`a`@`b` SQL SECURITY DEFINER VIEW v AS ", "CREATE DEFINER='a'@'%' VIEW v AS ")) {
+            var finding = StatementClassifier.classify(statement, Cut.UNKNOWN).orElseThrow();
+            assertThat(finding.silence()).as(statement).isTrue();
+            assertThat(finding.lasting()).as(statement).isFalse();
+        }
+    }
+
     private static LogRow login(String command, String userHost, String text, int second) {
         Instant time = NOW.plusSeconds(second);
         return new LogRow(LogRow.id(time, 42, text), time, userHost, 42, false, command, text, Cut.NO);

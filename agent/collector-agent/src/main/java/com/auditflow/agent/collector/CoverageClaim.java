@@ -24,6 +24,8 @@ public record CoverageClaim(Instant from, Instant to, Reason reason) {
          */
         RECORDING_OFF,
         /** Intake will never take an event, so it exists only in quarantine. */
-        EVENTS_REFUSED
+        EVENTS_REFUSED,
+        /** A row was dated with another time than when it was written, so its event is in a report on another period. */
+        TIMES_UNCERTAIN
     }
 }

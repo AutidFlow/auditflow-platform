@@ -172,7 +172,8 @@ recorded, they are unverified. The code tour lists
   and never from the caller. It decides whether a fresh start is really a
   lost checkpoint, and opens the first span as `LEDGER_BEHIND` when the claim
   says that it continues something. Only an active MySQL source can call it.
-  Losses with the same reason whose gaps touch share one span.
+  Losses with the same reason whose gaps touch share one span, also with spans
+  of other reasons between them, as long as none of those proves anything.
 - `accepted_batches` is the private ledger of what intake accepted and storage
   does not have yet. `record_accepted_batch` writes a row after Kafka
   acknowledged a request and before the source hears of it. It takes the

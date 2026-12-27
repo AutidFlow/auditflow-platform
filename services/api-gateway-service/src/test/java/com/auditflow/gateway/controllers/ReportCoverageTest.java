@@ -719,7 +719,7 @@ class ReportCoverageTest extends DatabaseTest {
     @Test
     void everyReasonIsExplainedInWords() throws Exception {
         assertThat(wordings()).containsOnlyKeys("CHECKPOINT_LOST", "EVENTS_REFUSED", "LEDGER_BEHIND", "LOG_REPLACED",
-                        "RECORDING_OFF", "RECORDS_EXPIRED", "TOPIC_REPLACED")
+                        "RECORDING_OFF", "RECORDS_EXPIRED", "TIMES_UNCERTAIN", "TOPIC_REPLACED")
                 .allSatisfy((code, text) -> assertThat(text).doesNotContain(code));
     }
 

@@ -108,6 +108,7 @@ const phrases = {
   RECORDING_OFF:'the database restarted, or its log was off or could not be checked',
   EVENTS_REFUSED:'events were refused',
   LEDGER_BEHIND:"the collector's confirmation is missing here, for example after a backup was restored",
+  TIMES_UNCERTAIN:'some activity was recorded with another time than when it happened, and may be listed in another period',
 };
 
 /** Every byte that a customer gets about a period, under every format. */

@@ -16,6 +16,8 @@ import java.time.Instant;
  *                 written later, except while a backlog from before a gap is still being replayed. It stands still
  *                 while the log is off
  * @param log      what was last reported about the log itself; null when nothing was
+ * @param highest  the latest time that a row of this log had. A row after it with an earlier one is misdated, or
+ *                 it was itself. Null when no row was read
  */
-record Checkpoint(long position, String lastRow, Instant since, LogState log) {
+record Checkpoint(long position, String lastRow, Instant since, LogState log, Instant highest) {
 }

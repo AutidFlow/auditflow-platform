@@ -45,12 +45,23 @@ A claim continues the previous one from the saved checkpoint. These breaks leave
 | `LOG_REPLACED` | The last row read is no longer where it was. The new log is read from its start. | When that was noticed. |
 | `RECORDING_OFF` | The log was off or unreadable, or [a session may have left it](#sessions-outside-the-log). A logging setting that changed between two polls counts too, and so does every restart of the server, because the log can have been off in between. A restart clears the record of earlier changes. | When the log was first seen working again. Until then the gap shows as the last proven moment and nothing more is claimed. |
 | `EVENTS_REFUSED` | Ingestion permanently refused an event, which is now only in quarantine. | At the time of the event. Several on one page give one gap that encloses all of them. |
+| `TIMES_UNCERTAIN` | A row of the log is dated [with another time than when it was written](#rows-with-another-time). | When its page was read. It starts at the last confirmed time. |
 
 Coverage starts at enrollment, once the first page is read. Events that `AGENT_STARTUP_LOOKBACK` finds from before are delivered, but that time stays unproven, and reports on it list the source. A first page with a refused event starts with `EVENTS_REFUSED` and can be followed by `LEDGER_BEHIND` up to the enrollment. `LEDGER_BEHIND` later on means that the registry has less than the collector confirmed, for example after restoring it from a backup. If the source was enrolled after that backup, its first span starts with this reason.
 
-If the collector stops after recording a break and before saving its checkpoint, the next start finds the break again and records a second gap next to the first. It never shows less than was lost. For a first enrollment this reads as a lost checkpoint and replays up to 28 hours from before it. Repeated gaps with the same reason that touch become one.
+If the collector stops after recording a break and before saving its checkpoint, the next start finds the break again and records a second gap next to the first. It never shows less than was lost. For a first enrollment this reads as a lost checkpoint and replays up to 28 hours from before it. Repeated gaps with the same reason that touch become one, also when gaps with other reasons touch them.
 
 Keep the clock of the source database right. The registry refuses a claim that ends more than five minutes ahead of its own clock, and the collector holds the checkpoint until that time has come. A session can date its log rows in a time zone of its own. A refused event that seems to come from the future counts at the time its page was read.
+
+### Rows with another time
+
+**Use one fixed time zone for the server and all its sessions, preferably UTC.** MySQL writes `event_time` into the log table as text, in the time zone of the session. After `SET time_zone` a row can be up to 28 hours off. A daylight saving change does the same to everybody once a year, when an hour repeats. The event keeps the time that the log gives it, so it is listed in a report on another period.
+
+The rows are in the order in which they were written. The collector compares each with the latest time before it, also across pages and restarts. A row that is more than 30 seconds behind that, or more than 30 seconds after its page was read, is misdated. The true time can only be between the last confirmed time and the reading of the page, so all of that becomes a `TIMES_UNCERTAIN` gap, whether the event was accepted or refused. A clock of the server that jumps looks the same and gets the same gap. After a jump back, it grows until the clock has caught up. Two time zones are at least a minute apart, and rows of busy sessions are out of order only by the moment that they wait for each other.
+
+To end these gaps, find the account in the misdated events and the client that sets `time_zone`. Remove that setting, for example `forceConnectionTimeZoneToSession` or an initial statement of a connection pool. Set `default_time_zone = '+00:00'` on the server, and reconnect all clients including the collector. Gaps that are there already stay.
+
+**The order cannot show every shift.** A row looks right if nothing else was logged for as long as it is off. A running collector logs its own reading every 15 seconds. While it is stopped, on a server without other activity, a row can be misdated by up to the length of that pause and nobody notices.
 
 If the clock was ahead and steps back, the period confirmed last can end up to five minutes in the future. A break found before that time has come gets a gap that also reaches back over those five minutes. A break found only after it cannot be told from one that happened later, so its gap starts where that period ended. Correct a clock gradually, and check the logging settings after any step.
 
@@ -64,7 +75,8 @@ If the clock was ahead and steps back, the period confirmed last can end up to f
 | A statement that can set it, although it failed. MySQL logs a refused attempt just like a successful one. Any account that can log in can therefore end coverage. | After a restart of the server |
 | A statement that is longer than the collector reads and names `sql_log_off` anywhere, also in its data. The collector reads a sixteenth of its memory at most. MySQL searches the rest, so other long statements, such as a large `INSERT`, end nothing. | After a restart of the server |
 | Any statement of 16 MB or more. The log itself cuts it there, so nobody can say what followed. | After a restart of the server |
-| One of these two that also has the word `CREATE` or `ALTER`, and `PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT`. With `log_raw` a routine can stand behind a harmless first statement. | Never for this enrollment, as below |
+| Any statement of 16 MB or more that starts with `CREATE` or `ALTER` and does not show that it is about something else, such as a `TABLE`, or that is cut before it shows what it does. With `log_raw` the same goes for each statement in it. | Never for this enrollment, as below |
+| One of these long ones that also has the word `CREATE` or `ALTER`, and `PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT`. With `log_raw` a routine can stand behind a harmless first statement. | Never for this enrollment, as below |
 | `CREATE` or `ALTER` of a routine, trigger or event whose text names `sql_log_off`. What it does later is not logged, and a restart does not remove it. | Never for this enrollment. A server UUID has one enrollment for its lifetime, so it takes a new server with its own UUID, without that object. |
 
 Each statement is delivered as an `AUDIT_CONFIG_CHANGE` or with its own verb, with the account that sent it. Restrict who may set `sql_log_off` and who may create routines.
@@ -77,7 +89,7 @@ At the first enrollment, without a checkpoint and after an upgrade the collector
 
 - A session that left the log before the oldest row that is still there. MySQL 9 records a change of the setting in `performance_schema.variables_info`, so there this shows until the next restart. Restart an older server right before enrolling it.
 - A routine, trigger or event that existed before the oldest row, or that builds the statement from parts so that its text does not name `sql_log_off`. Search `information_schema.routines`, `triggers` and `events` before enrollment, and restrict `CREATE ROUTINE`, `TRIGGER` and `EVENT` afterwards.
-- A routine, trigger or event in a statement of 16 MB or more, if the words that define it come after what the log keeps. Such a statement ends coverage, but only until the next restart. Search again before that restart.
+- With `log_raw`, a routine, trigger or event behind another statement, if the words that define it come after the 16 MB that the log keeps or after what the collector can read with certainty. Such a statement ends coverage, but only until the next restart. Search again before that restart.
 
 [The runbooks](RECOVERY.md) say what to do about each of these gaps. None of them closes one.
 

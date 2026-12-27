@@ -223,7 +223,8 @@ export interface ReportSummary {
 export type CoverageStatus = 'COMPLETE' | 'UNVERIFIED' | 'INCOMPLETE';
 
 /** What the ledger can hold, apart from a first enrollment. Every one needs its words in ReportCoverage.tsx. */
-export type GapReason = 'CHECKPOINT_LOST' | 'LOG_REPLACED' | 'RECORDING_OFF' | 'EVENTS_REFUSED' | 'LEDGER_BEHIND';
+export type GapReason = 'CHECKPOINT_LOST' | 'LOG_REPLACED' | 'RECORDING_OFF' | 'EVENTS_REFUSED' | 'LEDGER_BEHIND'
+  | 'TIMES_UNCERTAIN';
 export type InterruptionReason = 'RECORDS_EXPIRED' | 'TOPIC_REPLACED';
 
 /** Lists can be cut. The counts next to them say how many there are. */

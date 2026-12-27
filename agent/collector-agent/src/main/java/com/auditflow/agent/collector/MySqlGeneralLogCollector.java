@@ -73,7 +73,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                    thread_id = CONNECTION_ID() AS ours, command_type, LEFT(argument, ?) AS argument,
                    CASE WHEN LENGTH(argument) < ? THEN 'NO'
                         WHEN LENGTH(argument) < """ + LONGEST_STATEMENT + " AND NOT " + NAMES + " THEN 'HARMLESS'"
-            + " WHEN " + DEFINES + " THEN 'LASTING' ELSE 'SILENCING' END AS cut FROM mysql.general_log";
+            + " WHEN " + DEFINES + " THEN 'LASTING' WHEN LENGTH(argument) < " + LONGEST_STATEMENT
+            + " THEN 'SILENCING' ELSE 'UNKNOWN' END AS cut FROM mysql.general_log";
     private static final String READ = ROWS + " LIMIT ?, ?";
     /** The rows that can be about leaving the log. */
     private static final String SILENCING = ROWS + " WHERE command_type IN ('Query', 'Execute') AND (LENGTH(argument) >= "
@@ -103,6 +104,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
 
     /** A row says when it was written in the time zone of its session. From +14:00 to -13:59 is the most it can be off. */
     private static final Duration ZONES = Duration.ofHours(28);
+    /** Rows of busy sessions are a little out of order. Two time zones are at least a minute apart. */
+    private static final Duration DISORDER = Duration.ofSeconds(30);
     /** The registry takes no claim that is further ahead of its own clock. */
     private static final Duration AHEAD = Duration.ofMinutes(5);
 
@@ -211,7 +214,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             }
             // The server answered, and the answer is no: a grant, the account or the table is gone.
             Checkpoint from = settled != null ? settled
-                    : store.load().orElse(new Checkpoint(0, null, settings.now(), null));
+                    : store.load().orElse(new Checkpoint(0, null, settings.now(), null, null));
             Page page = new Page(from);
             page.readBy = settings.now();
             LogState state = new LogState(false, "mysql.general_log is unreadable", null, null,
@@ -230,7 +233,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         boolean rotated = !page.matches;
         if (rotated) {
             // Replaying retained rows is safe. Guessing a new offset can lose evidence.
-            page = read(jdbc, new Checkpoint(0, null, from.since(), from.log()));
+            page = read(jdbc, new Checkpoint(0, null, from.since(), from.log(), null));
         }
         page.readBy = LogSettings.clock(jdbc);
         Silence silence = earlier.and(page.interpreter.silence());
@@ -272,6 +275,10 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      *
      * <p>The same goes for a checkpoint of the last release. Its position is
      * good, but it can come after a replaced log that was never claimed.
+     *
+     * <p>After a loss, a look-back can only add to the replay. It takes one
+     * when the checkpoint was lost again with a backlog still to deliver:
+     * what is confirmed then reaches past rows that were never read.
      */
     private Checkpoint start(JdbcTemplate jdbc, Instant now) {
         Checkpoint saved = store.load().orElse(null);
@@ -284,18 +291,22 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             return saved;
         }
         if (through == null && startupLookback.isZero()) {
-            return new Checkpoint(jdbc.queryForObject(COUNT, Long.class), null, now, null);
+            return new Checkpoint(jdbc.queryForObject(COUNT, Long.class), null, now, null, null);
         }
-        Instant since = through == null ? now.minus(startupLookback) : through.minus(ZONES);
+        Instant since = now.minus(startupLookback);
+        if (through != null && through.minus(ZONES).isBefore(since)) {
+            since = through.minus(ZONES);
+        }
+        Instant first = since;
         // Stream just the times to locate the first row to replay.
         long offset = jdbc.query(TIMES, rows -> {
             long before = 0;
-            while (rows.next() && LogSettings.instant(rows.getBigDecimal("written")).isBefore(since)) {
+            while (rows.next() && LogSettings.instant(rows.getBigDecimal("written")).isBefore(first)) {
                 before++;
             }
             return before;
         });
-        return new Checkpoint(offset, null, now, null);
+        return new Checkpoint(offset, null, now, null, null);
     }
 
     private Page read(JdbcTemplate jdbc, Checkpoint start) {
@@ -322,6 +333,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                     watched++;
                 }
                 page.interpreter.add(row);
+                page.times.add(row.time());
                 page.count++;
                 page.last = row.id();
             }
@@ -348,7 +360,9 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
 
     private final class Page {
         private final LogInterpreter interpreter = new LogInterpreter(MySqlGeneralLogCollector.this::newEvent);
+        private final List<Instant> times = new ArrayList<>();
         private final long start;
+        private Instant highest;
         private String last;
         private int count;
         private boolean more;
@@ -358,6 +372,21 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         Page(Checkpoint at) {
             start = at.position();
             last = at.lastRow();
+            highest = at.highest();
+        }
+
+        /** Whether a row was dated in another time zone. The clock of the server can also have jumped. */
+        boolean misdated() {
+            boolean found = false;
+            for (Instant time : times) {
+                if (time.isAfter(readBy.plus(DISORDER))) {
+                    found = true; // and nothing to compare the next one with
+                } else {
+                    found |= highest != null && time.isBefore(highest.minus(DISORDER));
+                    highest = highest == null || time.isAfter(highest) ? time : highest;
+                }
+            }
+            return found;
         }
     }
 
@@ -390,6 +419,11 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         if (rotated) {
             breaks.add(Reason.LOG_REPLACED);
         }
+        // Such a row was written after what was proven, whatever it says. The gap of a log that is off already
+        // starts there, and the rows of a replay are from before
+        if (page.misdated() && opening == null && state.recording()) {
+            breaks.add(Reason.TIMES_UNCERTAIN);
+        }
         Instant since;
         forgotten = false;
         if (!breaks.isEmpty()) {
@@ -408,7 +442,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             // Nothing is proven until it is on again, so the time stays where it went off
             since = behind || !state.recording() ? from.since() : settings.now();
         }
-        collected = new Checkpoint(page.start + page.count, page.last, since, state);
+        collected = new Checkpoint(page.start + page.count, page.last, since, state, page.highest);
         return List.copyOf(events);
     }
 

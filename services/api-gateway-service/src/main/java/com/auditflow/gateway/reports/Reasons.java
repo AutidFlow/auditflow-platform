@@ -15,6 +15,7 @@ final class Reasons {
             "RECORDING_OFF", "the database restarted, or its log was off or could not be checked",
             "EVENTS_REFUSED", "events were refused",
             "LEDGER_BEHIND", "the collector's confirmation is missing here, for example after a backup was restored",
+            "TIMES_UNCERTAIN", "some activity was recorded with another time than when it happened, and may be listed in another period",
             "RECORDS_EXPIRED", "accepted records expired before they were stored",
             "TOPIC_REPLACED", "the queue of accepted records was replaced, perhaps before all of them were stored");
 

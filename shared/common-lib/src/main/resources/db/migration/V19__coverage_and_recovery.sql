@@ -12,7 +12,8 @@ CREATE TABLE ${flyway:defaultSchema}.source_coverage (
     covered_from timestamptz NOT NULL,
     covered_to timestamptz NOT NULL,
     opened_because text NOT NULL CHECK (opened_because IN ('FIRST_ENROLLMENT', 'CHECKPOINT_LOST', 'LOG_REPLACED',
-                                                           'RECORDING_OFF', 'EVENTS_REFUSED', 'LEDGER_BEHIND')),
+                                                           'RECORDING_OFF', 'EVENTS_REFUSED', 'LEDGER_BEHIND',
+                                                           'TIMES_UNCERTAIN')),
     -- Starts of the last two claims that made this gap. A page holds at most
     -- two with one reason, so this tells a repeated page from a new loss.
     last_starts timestamptz[] NOT NULL DEFAULT '{}',
@@ -52,12 +53,13 @@ DECLARE
     tenant text;
     source text;
     latest ${flyway:defaultSchema}.source_coverage%ROWTYPE;
+    same ${flyway:defaultSchema}.source_coverage%ROWTYPE;
 BEGIN
     -- The source's clock may run a little ahead of ours
     IF proven_from IS NULL OR proven_to IS NULL OR NOT isfinite(proven_from) OR proven_to < proven_from
        OR proven_to > clock_timestamp() + interval '5 minutes'
        OR reason NOT IN ('FIRST_ENROLLMENT', 'CHECKPOINT_LOST', 'LOG_REPLACED', 'RECORDING_OFF',
-                         'EVENTS_REFUSED', 'LEDGER_BEHIND') THEN
+                         'EVENTS_REFUSED', 'LEDGER_BEHIND', 'TIMES_UNCERTAIN') THEN
         RAISE EXCEPTION 'invalid coverage claim' USING ERRCODE = '22023';
     END IF;
     SELECT r.customer_id, r.source_id INTO tenant, source
@@ -95,16 +97,31 @@ BEGIN
         UPDATE ${flyway:defaultSchema}.source_coverage c
            SET covered_to = greatest(c.covered_to, proven_to), confirmed_at = clock_timestamp()
          WHERE c.customer_id = tenant AND c.source_id = source AND c.span = latest.span;
-    ELSIF latest.opened_because = reason AND least(proven_from, latest.covered_to) <= latest.covered_from THEN
-        -- The new gap touches the previous one. Both are one gap, or a source
-        -- that keeps failing would add a span with every claim.
+        RETURN greatest(latest.covered_to, proven_to);
+    END IF;
+
+    -- The new gap can touch one with the same reason. Both are one gap then, or a
+    -- source that keeps failing would add a span with every claim. Breaks can
+    -- also take turns, so look past every span that proves nothing.
+    IF latest.opened_because = reason AND least(proven_from, latest.covered_to) <= latest.covered_from THEN
+        same := latest;
+    ELSE
+        SELECT * INTO same FROM ${flyway:defaultSchema}.source_coverage c
+            WHERE c.customer_id = tenant AND c.source_id = source AND c.opened_because = reason
+              AND c.span > (SELECT coalesce(max(p.span), 0) FROM ${flyway:defaultSchema}.source_coverage p
+                    WHERE p.customer_id = tenant AND p.source_id = source AND p.covered_to > p.covered_from)
+            ORDER BY c.span DESC LIMIT 1;
+    END IF;
+    IF same.span IS NOT NULL THEN
+        -- The spans after it move too, because spans never overlap. Their gaps keep their starts.
         UPDATE ${flyway:defaultSchema}.source_coverage c
-           SET claimed_from = least(c.claimed_from, proven_from),
-               covered_from = greatest(c.covered_to, proven_from),
-               covered_to = greatest(c.covered_to, proven_to),
-               last_starts = ARRAY[c.last_starts[cardinality(c.last_starts)], proven_from],
+           SET claimed_from = least(c.claimed_from, CASE c.span WHEN same.span THEN proven_from ELSE same.covered_from END),
+               covered_from = greatest(latest.covered_to, proven_from),
+               covered_to = greatest(latest.covered_to, proven_from, CASE c.span WHEN latest.span THEN proven_to END),
+               last_starts = CASE c.span WHEN same.span
+                   THEN ARRAY[c.last_starts[cardinality(c.last_starts)], proven_from] ELSE c.last_starts END,
                confirmed_at = clock_timestamp()
-         WHERE c.customer_id = tenant AND c.source_id = source AND c.span = latest.span;
+         WHERE c.customer_id = tenant AND c.source_id = source AND c.span >= same.span;
     ELSE
         INSERT INTO ${flyway:defaultSchema}.source_coverage
             VALUES (tenant, source, latest.span + 1, proven_from, greatest(proven_from, latest.covered_to),
