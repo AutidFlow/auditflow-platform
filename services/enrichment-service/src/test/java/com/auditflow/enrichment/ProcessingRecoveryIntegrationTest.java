@@ -6,6 +6,7 @@ import com.auditflow.common.kafka.KafkaConnection;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.sql.SqlRedactor;
 import com.auditflow.enrichment.EnrichmentPipelineIntegrationTest.Checkpoint;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.RecordsToDelete;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -42,13 +43,16 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.UUID;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
@@ -77,6 +81,8 @@ class ProcessingRecoveryIntegrationTest {
 
     private static final String RAW = "audit-events";
     private static final String DEAD = "audit-events.DLT";
+    private static final String ENRICHED = "audit-events-enriched";
+    private static final Instant T = Instant.parse("2026-09-01T12:00:00Z");
 
     @Container
     static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.1");
@@ -107,6 +113,8 @@ class ProcessingRecoveryIntegrationTest {
     private KafkaListenerEndpointRegistry listeners;
     @Autowired
     private KafkaConnection kafka;
+    @Autowired
+    private MeterRegistry meters;
 
     private final String customer = "customer-" + UUID.randomUUID().toString().substring(0, 8);
     private final String neighbour = customer + "-next";
@@ -117,24 +125,55 @@ class ProcessingRecoveryIntegrationTest {
     }
 
     @Test
-    void aRecordThatIsSetAsideLeavesAReceiptAndProgressPassesIt() {
+    void aRecordThatIsSetAsideLeavesAReceiptForWhoeverItWasAcceptedFrom(CapturedOutput log) {
         AuditEvent poison = event(customer, "shared").sourceId("crm").resource("\u0000").build();
         AuditEvent theirs = poison.toBuilder().customerId(neighbour).sourceId("erp").build();
         String misrouted = json(event(neighbour, "misrouted").build());
+        long next = progress().get(2);
+        accepted(neighbour, "erp", T, T, 2, next + 5);
+        accepted(customer, "crm", T, T.plusSeconds(1), 2, next + 6, next + 8);
+        double unknown = unattributed();
 
         List<RecordMetadata> sent = publish(
                 record(2, event(customer, "before").build()), record(2, poison), record(2, theirs),
                 raw(2, customer, "private-malformed"), raw(2, customer, misrouted),
+                raw(2, customer, "private-malformed"), raw(2, "no key", "private-malformed"),
+                raw(2, "no key", "private-malformed"),
                 record(2, event(customer, "after").build()));
 
+        assertThat(sent.get(0).offset()).isEqualTo(next);
         await().untilAsserted(() -> assertThat(rows(customer)).containsExactly("after", "before"));
-        await().untilAsserted(() -> assertThat(progress().get(2)).isEqualTo(sent.get(5).offset() + 1));
-        assertThat(receipts(sent.get(0).offset())).containsExactly(
-                receipt(sent.get(1), customer, "shared", "crm", poison.getTimestamp()),
-                receipt(sent.get(2), neighbour, "shared", "erp", poison.getTimestamp()),
-                // Neither the key nor the payload proves whose these are
-                receipt(sent.get(3), null, null, null, null),
-                receipt(sent.get(4), null, null, null, null));
+        await().untilAsserted(() -> assertThat(progress().get(2)).isEqualTo(sent.get(8).offset() + 1));
+        assertThat(receipts(next)).containsExactly(
+                receipt(sent.get(1), customer, "shared", "crm", T),
+                receipt(sent.get(2), neighbour, "shared", "erp", T),
+                // Only the key says whose these are. It does not say when they happened.
+                receipt(sent.get(3), customer, null, null, null),
+                receipt(sent.get(4), customer, null, null, null),
+                // The ledger knows better than a key
+                receipt(sent.get(5), neighbour, null, "erp", T),
+                // One of two events, so its time is not known
+                receipt(sent.get(6), customer, null, "crm", null),
+                receipt(sent.get(7), null, null, null, null));
+        await().untilAsserted(() -> assertThat(unattributed()).isEqualTo(unknown + 1));
+        assertThat(log.getOut()).contains("Nobody is known to have sent audit-events-2@" + sent.get(7).offset())
+                .doesNotContain("private-malformed", "no key");
+        assertThat(letters(neighbour)).hasSize(2);
+    }
+
+    @Test
+    void theLedgerIsEmptiedBehindTheWorkerAndNamesTheOwnerOfAnEarlierReceipt() {
+        RecordMetadata sent = publish(raw(2, "no key", "damaged")).get(0);
+        await().untilAsserted(() -> assertThat(receipts(sent.offset())).containsExactly(receipt(sent, null, null, null, null)));
+
+        // Intake writes that an event is accepted after Kafka has it. The worker can be faster.
+        accepted(customer, "crm", T, T, 2, sent.offset());
+        accepted(neighbour, "erp", T, T, 2, sent.offset() + 1);
+
+        await().untilAsserted(() -> assertThat(receipts(sent.offset())).containsExactly(receipt(sent, customer, null, "crm", T)));
+        await().untilAsserted(() -> assertThat(ledger(customer)).isEmpty());
+        assertThat(ledger(neighbour)).containsExactly("{" + (sent.offset() + 1) + "} lost=false");
+        inspector.update("DELETE FROM accepted_batches WHERE customer_id = ?", neighbour);
     }
 
     @Test
@@ -323,9 +362,39 @@ class ProcessingRecoveryIntegrationTest {
     @Test
     void aReplayWithoutExactlyOneValidCustomerDoesNotStart() {
         for (String[] args : new String[][]{{}, {"--execute"}, {"--customer="}, {"--customer=a/b"}, {"--customer=*"},
-                {"--customer=a", "--customer=b"}, {"--customer=a", "--force"}, {"a"}}) {
+                {"--customer=a", "--customer=b"}, {"--customer=a", "--force"}, {"a"},
+                {"--customer=a", "--consumer=gateway"}, {"--customer=a", "--consumer="}, {"--consumer=alerting"},
+                {"--customer=a", "--consumer=alerting", "--consumer=enrichment"}}) {
             assertThatIllegalArgumentException().isThrownBy(() -> replay(args)).withMessageStartingWith("Usage: ");
         }
+    }
+
+    @Test
+    void aReplayOfAlertingsLettersGoesBackToAlertingAndNotToStorage() throws Exception {
+        String dead = ENRICHED + ".DLT";
+        try (Admin admin = Admin.create(kafka.adminProperties())) {
+            admin.createTopics(List.of(KafkaConnection.topic(dead, 6, Duration.ofDays(1)))).all().get();
+        }
+        String mine = json(event(customer, "unchecked").sourceId("crm").tags(Map.of("z", "1", "a", "2")).rawLog(null).build());
+        String theirs = json(event(neighbour, "unchecked").rawLog(null).build());
+        publish(letter(dead, customer, mine, ENRICHED, 2), letter(dead, customer, mine, ENRICHED, 2),
+                letter(dead, neighbour, theirs, ENRICHED, 2),
+                letter(dead, customer, theirs, ENRICHED, 2),
+                letter(dead, customer, mine, RAW, 2),
+                letter(dead, customer, "{\"replayable\":false}", ENRICHED, 2));
+        Map<Integer, Long> raw = ends();
+
+        assertThat(replay("--customer=" + customer)).as("the default is enrichment's own").startsWith("Dry run: replayable=0 refused=0.");
+        assertThat(replay("--consumer=alerting", "--customer=" + customer))
+                .isEqualTo("Dry run: replayable=1 refused=3. Add --execute to republish.");
+        assertThat(read(ENRICHED)).noneMatch(record -> customer.equals(record.key()));
+        for (int run = 1; run <= 2; run++) {
+            assertThat(replay("--customer=" + customer, "--consumer=alerting", "--execute")).isEqualTo("republished=1 refused=3");
+            assertThat(read(ENRICHED).stream().filter(record -> customer.equals(record.key())).toList()).hasSize(run)
+                    .allSatisfy(record -> assertThat(new String(record.value(), StandardCharsets.UTF_8)).isEqualTo(mine));
+        }
+        assertThat(read(ENRICHED)).noneMatch(record -> neighbour.equals(record.key()));
+        assertThat(ends()).isEqualTo(raw);
     }
 
     private static String replay(String... args) {
@@ -334,7 +403,11 @@ class ProcessingRecoveryIntegrationTest {
 
     /** As {@code AuditDeadLetters} writes one, except for what the test got wrong on purpose. */
     private static ProducerRecord<String, byte[]> letter(String key, String value, String origin, int partition) {
-        var letter = new ProducerRecord<>(DEAD, 2, key, value.getBytes(StandardCharsets.UTF_8));
+        return letter(DEAD, key, value, origin, partition);
+    }
+
+    private static ProducerRecord<String, byte[]> letter(String topic, String key, String value, String origin, int partition) {
+        var letter = new ProducerRecord<>(topic, 2, key, value.getBytes(StandardCharsets.UTF_8));
         letter.headers().add("kafka_dlt-original-topic", origin.getBytes(StandardCharsets.UTF_8))
                 .add("kafka_dlt-original-partition", ByteBuffer.allocate(4).putInt(partition).array())
                 .add("kafka_dlt-original-offset", ByteBuffer.allocate(8).putLong(1).array());
@@ -344,30 +417,36 @@ class ProcessingRecoveryIntegrationTest {
     @Test
     void recordsThatExpiredUnreadAreAnInterruptionAndTheRestIsStored() throws Exception {
         listeners.stop();
+        inspector.update("DELETE FROM processing_interruptions");
         List<RecordMetadata> sent = publish(record(0, event(customer, "lost").build()));
         Thread.sleep(5);
         List<RecordMetadata> kept = publish(record(0, event(customer, "kept").build()));
+        accepted(customer, "crm", T, T, 0, sent.get(0).offset(), kept.get(0).offset());
         expire(0, kept.get(0).offset());
         listeners.start();
 
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(rows(customer)).containsExactly("kept"));
         assertThat(sent.get(0).timestamp()).isLessThan(kept.get(0).timestamp());
-        assertThat(interruptions()).contains(new Timestamp(kept.get(0).timestamp() + 300_000));
+        // The day, and not when somebody's event arrived
+        assertThat(interruptions()).containsExactly(endOfDay(kept.get(0).timestamp()));
+        await().untilAsserted(() -> assertThat(ledger(customer)).containsExactly("{" + sent.get(0).offset() + "} lost=true"));
 
         // Nothing retained at all: any time up to now
         listeners.stop();
+        inspector.update("DELETE FROM processing_interruptions");
         publish(record(0, event(customer, "lost-too").build()));
         expire(0, ends().get(0));
         Timestamp before = now();
         listeners.start();
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(progress()).isEqualTo(ends()));
-        assertThat(interruptions()).anySatisfy(to -> assertThat(to).isAfterOrEqualTo(new Timestamp(before.getTime() + 300_000)));
+        assertThat(interruptions()).singleElement().isIn(endOfDay(before.getTime()), endOfDay(now().getTime()));
         assertThat(receipts(0, 0)).isEmpty();
     }
 
     @Test
     void recordsThatExpiredBeforeTheFirstStartAreAnInterruptionToo() throws Exception {
         listeners.stop();
+        inspector.update("DELETE FROM processing_interruptions");
         publish(record(4, event(customer, "lost").build()));
         Thread.sleep(5);
         RecordMetadata kept = publish(record(4, event(customer, "kept").build())).get(0);
@@ -379,7 +458,7 @@ class ProcessingRecoveryIntegrationTest {
         listeners.start();
 
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(rows(customer)).containsExactly("kept"));
-        assertThat(interruptions()).contains(new Timestamp(kept.timestamp() + 300_000));
+        assertThat(interruptions()).containsExactly(endOfDay(kept.timestamp()));
     }
 
     @Test
@@ -401,6 +480,57 @@ class ProcessingRecoveryIntegrationTest {
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(rows(customer)).containsExactly("1"));
         Timestamp now = now();
         await().untilAsserted(() -> assertThat(through()).isAfter(now));
+    }
+
+    /** The new topic is longer than the old one was. By their offsets its first events look stored. */
+    @Test
+    void aTopicThatTookTheNameOfAnotherIsHeldUntilTheOwnerAcceptsIt(CapturedOutput log) throws Exception {
+        publish(record(4, event(customer, "old").build()));
+        await().untilAsserted(() -> assertThat(rows(customer)).containsExactly("old"));
+        await().untilAsserted(() -> assertThat(progress()).isEqualTo(ends()));
+        for (boolean running : List.of(false, true)) {
+            if (!running) {
+                listeners.stop();
+            }
+            List<String> stored = rows(customer);
+            long held = progress().get(4);
+            // Accepted into the old topic and never stored
+            accepted(neighbour, "erp", T, T, 4, held);
+            replaceTopic();
+            publish(IntStream.rangeClosed(0, (int) held).mapToObj(i -> record(4, event(customer, running + "-" + i).build()))
+                    .<ProducerRecord<String, byte[]>>toArray(ProducerRecord[]::new));
+            int logged = log.getOut().length();
+            Timestamp stopped = stalled();
+            listeners.start();
+
+            await().atMost(Duration.ofSeconds(60)).until(() -> log.getOut().substring(logged).contains("audit-events was replaced"));
+            Thread.sleep(3_000);
+            assertThat(rows(customer)).isEqualTo(stored);
+            assertThat(progress().get(4)).isEqualTo(held);
+            assertThat(through()).isEqualTo(stopped);
+            assertThat(letters(customer)).isEmpty();
+            assertThat(receipts(4, 0)).noneMatch(receipt -> customer.equals(receipt.get("customer_id")));
+            assertThat(ledger(neighbour)).containsExactly("{" + held + "} lost=false");
+
+            assertThat(inspector.queryForObject("SELECT accept_replaced_topic(?, ?, clock_timestamp())", Long.class, RAW, topicId()))
+                    .isOne();
+            await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> assertThat(progress()).isEqualTo(ends()));
+            assertThat(rows(customer)).hasSize(stored.size() + (int) held + 1).contains(running + "-0");
+            assertThat(ledger(neighbour)).containsExactly("{" + held + "} lost=true");
+            Timestamp now = now();
+            await().untilAsserted(() -> assertThat(through()).isAfter(now));
+            inspector.update("DELETE FROM accepted_batches WHERE customer_id = ?", neighbour);
+        }
+    }
+
+    private void replaceTopic() throws Exception {
+        try (Admin admin = Admin.create(kafka.adminProperties())) {
+            admin.deleteTopics(List.of(RAW)).all().get();
+            await().atMost(Duration.ofSeconds(30)).ignoreExceptions().until(() -> {
+                admin.createTopics(List.of(KafkaConnection.topic(RAW, 6, Duration.ofDays(1)))).all().get();
+                return true;
+            });
+        }
     }
 
     @Test
@@ -496,6 +626,37 @@ class ProcessingRecoveryIntegrationTest {
         }
     }
 
+    /** As intake notes what it accepted, for a source that the registry does not need to know here. */
+    private void accepted(String customer, String source, Instant earliest, Instant latest, int partition, long... offsets) {
+        inspector.update("""
+                INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest)
+                VALUES (?, ?, ?, ?::bigint[], ?, ?, ?, ?)
+                """, RAW, topicId(), partition, Arrays.toString(offsets).replace('[', '{').replace(']', '}'),
+                customer, source, Timestamp.from(earliest), Timestamp.from(latest));
+    }
+
+    private static List<String> ledger(String customer) {
+        return inspector.queryForList("SELECT offsets::text || ' lost=' || lost FROM accepted_batches WHERE customer_id = ?"
+                + " ORDER BY last_offset", String.class, customer);
+    }
+
+    private String topicId() {
+        try (Admin admin = Admin.create(kafka.adminProperties())) {
+            return admin.describeTopics(List.of(RAW)).allTopicNames().get().get(RAW).topicId().toString();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private double unattributed() {
+        return meters.counter("auditflow.enrichment.unattributed").count();
+    }
+
+    /** An event can be dated up to five minutes after the broker got it. */
+    private static Timestamp endOfDay(long brokerTime) {
+        return Timestamp.from(Instant.ofEpochMilli(brokerTime).plusSeconds(300).truncatedTo(ChronoUnit.DAYS).plus(1, ChronoUnit.DAYS));
+    }
+
     private static List<Timestamp> interruptions() {
         return inspector.queryForList("SELECT to_at FROM processing_interruptions WHERE reason = 'RECORDS_EXPIRED'", Timestamp.class);
     }
@@ -555,15 +716,15 @@ class ProcessingRecoveryIntegrationTest {
         }, RAW);
     }
 
-    private static List<Map<String, Object>> receipts(long from) {
+    private List<Map<String, Object>> receipts(long from) {
         return receipts(2, from);
     }
 
-    private static List<Map<String, Object>> receipts(int partition, long from) {
+    private List<Map<String, Object>> receipts(int partition, long from) {
         return inspector.queryForList("""
                 SELECT consumer, topic, partition, record_offset, customer_id, event_id, source_id, occurred_at, broker_at
-                FROM set_aside_events WHERE partition = ? AND record_offset >= ? ORDER BY record_offset
-                """, partition, from);
+                FROM set_aside_events WHERE topic_id = ? AND partition = ? AND record_offset >= ? ORDER BY record_offset
+                """, topicId(), partition, from);
     }
 
     private static Map<String, Object> receipt(RecordMetadata sent, String customer, String event, String source, Instant at) {

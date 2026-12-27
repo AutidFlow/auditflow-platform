@@ -1,13 +1,14 @@
 package com.auditflow.enrichment.adapters;
 
 import com.auditflow.common.kafka.KafkaRetries;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.OffsetAndTimestamp;
 import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -34,6 +35,11 @@ import java.util.TreeMap;
  * position proves nothing either, whatever the broker says: the backup may
  * be older than this table. Then everything that is retained is read again.
  *
+ * <p>An offset means something only in one topic. Another one under the same
+ * name has the same offsets for other events, so with every batch the broker
+ * is asked for the ID. If it is not the one storage was filled from, nothing
+ * is processed until the owner has called {@code accept_replaced_topic}.
+ *
  * <p>Nothing writes to the raw topic in transactions and nothing
  * compacts it, so its offsets have no holes: a record further on than
  * storage expects means that some are missing.
@@ -45,20 +51,54 @@ class ProcessingProgress implements KafkaConsumerAdapter.Progress {
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
-    private final String topic;
+    private final RawTopic topic;
+    private final Counter replaced;
+    /** The ID of the topic that this consumer thread's batch was read from. */
+    private final ThreadLocal<String> followed = new ThreadLocal<>();
 
-    ProcessingProgress(JdbcTemplate jdbc, @Value("${audit.ingestion.topic}") String topic) {
+    ProcessingProgress(JdbcTemplate jdbc, RawTopic topic, MeterRegistry registry) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
         this.topic = topic;
+        this.replaced = Counter.builder("auditflow.enrichment.topic.replaced")
+                .description("Times that work was refused because the raw topic is not the one storage was filled from")
+                .register(registry);
     }
 
-    /** @return next offset per partition */
-    Map<Integer, Long> stored() {
+    /**
+     * @param topicId of the topic that has the name now
+     * @return next offset per partition, without those that no topic was recorded for
+     */
+    Map<Integer, Long> stored(String topicId) {
         Map<Integer, Long> stored = new TreeMap<>();
-        jdbc.query("SELECT partition, next_offset FROM processing_progress WHERE topic = ?",
-                row -> { stored.put(row.getInt(1), row.getLong(2)); }, topic);
+        jdbc.query("SELECT partition, next_offset, topic_id FROM processing_progress WHERE topic = ? AND topic_id IS NOT NULL",
+                row -> {
+                    if (!topicId.equals(row.getString(3))) {
+                        replaced.increment();
+                        log.error("{} was replaced: its ID is {}, storage was filled from {}. Nothing is processed or confirmed",
+                                topic.name(), topicId, row.getString(3));
+                        throw new KafkaRetries.Held("The topic was replaced");
+                    }
+                    stored.put(row.getInt(1), row.getLong(2));
+                }, topic.name());
         return stored;
+    }
+
+    /** What this thread passes from now on is from this topic. */
+    Map<Integer, Long> follow(String topicId) {
+        followed.remove();
+        Map<Integer, Long> stored = stored(topicId);
+        followed.set(topicId);
+        return stored;
+    }
+
+    /** @return the ID of the topic that this thread's batch is from */
+    String followed() {
+        String topicId = followed.get();
+        if (topicId == null) {
+            throw new KafkaRetries.Held("The topic was not verified");
+        }
+        return topicId;
     }
 
     @Override
@@ -67,7 +107,7 @@ class ProcessingProgress implements KafkaConsumerAdapter.Progress {
         if (next.isEmpty()) {
             return true;
         }
-        Map<Integer, Long> stored = stored();
+        Map<Integer, Long> stored = follow(topic.id());
         Map<TopicPartition, Long> back = new HashMap<>();
         next.forEach((partition, position) -> {
             // Zero moves nothing, but creates a missing row and returns it
@@ -76,8 +116,7 @@ class ProcessingProgress implements KafkaConsumerAdapter.Progress {
             if (held < position) {
                 back.put(partition, goBack(partition, position, held, consumer));
             } else if (held > position && held > consumer.endOffsets(List.of(partition)).get(partition)) {
-                // Another topic under the same name, or a broker that lost records. Nobody
-                // can tell which of the events in storage this offset stands for.
+                // A broker that lost records. Nobody can tell which of the events in storage this offset stands for.
                 log.error("Storage is at {}, beyond the end of {}. Nothing is processed or confirmed", held, partition);
                 throw new KafkaRetries.Held("Storage is beyond the end of the topic");
             }
@@ -99,13 +138,11 @@ class ProcessingProgress implements KafkaConsumerAdapter.Progress {
         }
         // The first record that is left. What is gone came before it.
         OffsetAndTimestamp first = consumer.offsetsForTimes(Map.of(partition, 0L)).get(partition);
-        transaction.executeWithoutResult(status -> {
-            jdbc.queryForList("SELECT record_processing_interruption(least(?, clock_timestamp()), 'RECORDS_EXPIRED')",
-                    first == null ? null : new Timestamp(first.timestamp()));
-            record(partition.partition(), earliest);
-        });
+        long next = jdbc.queryForObject("SELECT record_expired_records(?, ?, ?, ?, least(?, clock_timestamp()))", Long.class,
+                topic.name(), followed(), partition.partition(), earliest,
+                first == null ? null : new Timestamp(first.timestamp()));
         log.error("Records {} to {} of {} expired before they were stored", held, earliest - 1, partition);
-        return earliest;
+        return next;
     }
 
     @EventListener
@@ -144,6 +181,7 @@ class ProcessingProgress implements KafkaConsumerAdapter.Progress {
     }
 
     private long record(int partition, long next) {
-        return jdbc.queryForObject("SELECT record_processing_progress(?, ?, ?)", Long.class, topic, partition, next);
+        return jdbc.queryForObject("SELECT record_processing_progress(?, ?, ?, ?)", Long.class,
+                topic.name(), followed(), partition, next);
     }
 }

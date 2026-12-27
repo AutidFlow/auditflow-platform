@@ -92,7 +92,7 @@ class KafkaConsumerConfig {
         // in order and an operator can find the record.
         AuditDeadLetters deadLetters = new AuditDeadLetters(
                 new KafkaTemplate<>(deadLetterProducerFactory), deadLetterTopic, deliveryTimeout,
-                jdbc, "alerting", record -> { });
+                jdbc, "alerting", () -> "", record -> { }, meterRegistry);
 
         // An alarm in the infra repo reads this counter: any non-zero minute
         // means events nobody checked against the rules.

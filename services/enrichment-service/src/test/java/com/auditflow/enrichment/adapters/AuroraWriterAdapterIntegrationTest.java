@@ -238,7 +238,7 @@ class AuroraWriterAdapterIntegrationTest {
                 .query("SELECT 'literal-marker'").rawLog("raw-marker").build();
         AuditEvent replay = first.toBuilder().riskLevel(RiskLevel.HIGH).anomalous(true)
                 .tags(Map.of("risk.reason", "classification changed")).query("SELECT 'different value'").build();
-        AuditEvent conflict = first.toBuilder().sourceId("two").build();
+        AuditEvent conflict = first.toBuilder().sourceId("two").timestamp(first.getTimestamp().plusSeconds(1)).build();
         AuditEvent other = first.toBuilder().customerId("other").build();
         AuditEvent last = event("another", "acme").sourceId("one").build();
         EvidenceBatch batch = EvidenceBatch.of(List.of(first, other, replay, conflict, conflict, last));
@@ -264,6 +264,9 @@ class AuroraWriterAdapterIntegrationTest {
                     = (p.customer_id, sent.id, sent.key, sent.digest)
                 WHERE p.xmin = e.xmin
                 """, Integer.class)).isEqualTo(3);
+        // Its own time, so that the period it is missing from can say so
+        assertThat(jdbc.queryForObject("SELECT occurred_at FROM event_conflicts", Timestamp.class).toInstant())
+                .isEqualTo(Instant.parse("2026-09-01T10:15:31.123456Z"));
         String payload = jdbc.queryForObject("""
                 SELECT convert_from(payload, 'UTF8') FROM event_publications WHERE customer_id='acme'
                 """, String.class);

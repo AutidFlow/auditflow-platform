@@ -28,21 +28,23 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Puts one customer's set-aside events back on the raw topic. A one-shot job
- * with no Spring application, HTTP listener or event workers.
+ * Puts one customer's set-aside events back on the topic that enrichment, or
+ * alerting, reads. A one-shot job with no Spring application, HTTP listener or
+ * event workers.
  *
  * <p>It republishes the dead letter's own bytes under the customer's key, so
- * the event has the same source digest as before, and storage takes one
- * that it already has for a replay. Running it again is safe.
+ * the event has the same digest as before. Storage takes one that it already
+ * has for a replay, and alerting has one alert per rule and event. Running it
+ * again is safe.
  *
  * <p>What it cannot attribute to the customer beyond doubt it refuses. It
  * counts only letters under this customer's key and says nothing of others.
  */
 public final class Replay {
 
-    private static final String USAGE = "Usage: --customer=<id> [--execute]";
-    private static final String RAW = "audit-events";
-    private static final String DEAD_LETTERS = "audit-events.DLT";
+    private static final String USAGE = "Usage: --customer=<id> [--consumer=enrichment|alerting] [--execute]";
+    /** What each consumer reads. Its dead letters are in the topic with .DLT behind the name. */
+    private static final Map<String, String> TOPICS = Map.of("enrichment", "audit-events", "alerting", "audit-events-enriched");
     private static final Duration PATIENCE = Duration.ofSeconds(30);
 
     private Replay() {
@@ -56,17 +58,21 @@ public final class Replay {
 
     static String run(String[] args, Map<String, String> environment) {
         String customer = null;
+        String consumer = null;
         boolean execute = false;
         for (String arg : args) {
             if (arg.equals("--execute")) {
                 execute = true;
             } else if (customer == null && arg.startsWith("--customer=")) {
                 customer = arg.substring("--customer=".length());
+            } else if (consumer == null && arg.startsWith("--consumer=")) {
+                consumer = arg.substring("--consumer=".length());
             } else {
                 throw new IllegalArgumentException(USAGE);
             }
         }
-        if (!Identifiers.isValid(customer)) {
+        String topic = TOPICS.get(consumer == null ? "enrichment" : consumer);
+        if (!Identifiers.isValid(customer) || topic == null) {
             throw new IllegalArgumentException(USAGE);
         }
         String brokers = environment.get("KAFKA_BOOTSTRAP_SERVERS");
@@ -74,19 +80,19 @@ public final class Replay {
             throw new IllegalArgumentException("Missing KAFKA_BOOTSTRAP_SERVERS");
         }
         boolean aws = List.of(environment.getOrDefault("SPRING_PROFILES_ACTIVE", "").split(",")).contains("aws");
-        return replay(new KafkaConnection(brokers, aws), customer, execute);
+        return replay(new KafkaConnection(brokers, aws), topic, customer, execute);
     }
 
-    private static String replay(KafkaConnection kafka, String customer, boolean execute) {
+    private static String replay(KafkaConnection kafka, String topic, String customer, boolean execute) {
         var producers = kafka.evidenceProducer(PATIENCE);
         try (Consumer<String, byte[]> letters = kafka.reader()) {
-            List<TopicPartition> partitions = letters.partitionsFor(DEAD_LETTERS).stream()
-                    .map(info -> new TopicPartition(DEAD_LETTERS, info.partition())).toList();
+            List<TopicPartition> partitions = letters.partitionsFor(topic + ".DLT").stream()
+                    .map(info -> new TopicPartition(info.topic(), info.partition())).toList();
             letters.assign(partitions);
             letters.seekToBeginning(partitions);
             // Fixed now: what fails again must not come round in the same run
             Map<TopicPartition, Long> end = letters.endOffsets(partitions);
-            KafkaTemplate<String, byte[]> raw = new KafkaTemplate<>(producers);
+            KafkaTemplate<String, byte[]> target = new KafkaTemplate<>(producers);
             Set<String> seen = new HashSet<>();
             int refused = 0;
             long deadline = System.nanoTime() + PATIENCE.toNanos();
@@ -98,14 +104,14 @@ public final class Replay {
                             || letter.offset() >= end.get(new TopicPartition(letter.topic(), letter.partition()))) {
                         continue;
                     }
-                    if (!isReplayable(letter, customer)) {
+                    if (!isReplayable(letter, topic, customer)) {
                         refused++;
                     } else if (seen.add(EvidenceJson.sha256(letter.value()))) {
                         events.add(letter.value());
                     }
                 }
                 if (execute) {
-                    publish(raw, customer, events);
+                    publish(target, topic, customer, events);
                 }
                 if (!polled.isEmpty()) {
                     deadline = System.nanoTime() + PATIENCE.toNanos();
@@ -120,9 +126,9 @@ public final class Replay {
         }
     }
 
-    private static void publish(KafkaTemplate<String, byte[]> raw, String customer, List<byte[]> events) {
+    private static void publish(KafkaTemplate<String, byte[]> target, String topic, String customer, List<byte[]> events) {
         // All of a customer's events go to one partition, in this order
-        var sends = events.stream().map(event -> raw.send(new ProducerRecord<>(RAW, customer, event)))
+        var sends = events.stream().map(event -> target.send(new ProducerRecord<>(topic, customer, event)))
                 .toArray(CompletableFuture[]::new);
         try {
             CompletableFuture.allOf(sends).get(PATIENCE.toSeconds() + 5, TimeUnit.SECONDS);
@@ -134,11 +140,11 @@ public final class Replay {
         }
     }
 
-    /** Exactly what AuditDeadLetters writes for an event of this customer that came from the raw topic. */
-    private static boolean isReplayable(ConsumerRecord<String, byte[]> letter, String customer) {
+    /** Exactly what AuditDeadLetters writes for an event of this customer that came from this topic. */
+    private static boolean isReplayable(ConsumerRecord<String, byte[]> letter, String topic, String customer) {
         Header[] headers = letter.headers().toArray();
         if (headers.length != 3
-                || !isHeader(headers[0], "kafka_dlt-original-topic", RAW.getBytes(StandardCharsets.UTF_8))
+                || !isHeader(headers[0], "kafka_dlt-original-topic", topic.getBytes(StandardCharsets.UTF_8))
                 || !isHeader(headers[1], "kafka_dlt-original-partition",
                         ByteBuffer.allocate(4).putInt(letter.partition()).array())
                 || !headers[2].key().equals("kafka_dlt-original-offset")

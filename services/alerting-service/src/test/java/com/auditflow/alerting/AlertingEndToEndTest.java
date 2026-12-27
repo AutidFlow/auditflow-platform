@@ -290,6 +290,7 @@ class AlertingEndToEndTest {
         save(rule("everything", "acme", "slack"));
         awaitRule("acme", "everything");
         double droppedBefore = events("dropped");
+        double unattributed = meters.counter("auditflow.alerting.unattributed").count();
         // ingestion refuses an id this long, so nothing after it has room for one
         AuditEvent tooLong = event("x".repeat(65), "acme").build();
         String wrongTenant = AuditJson.mapper().writeValueAsString(event("misrouted", "globex").build());
@@ -300,19 +301,21 @@ class AlertingEndToEndTest {
         publish(tooLong);
         publishBytes("acme", wrongTenant);
         publishBytes("acme", null);
+        publishBytes("no key", "{\"not\": \"an event\"}");
         publish(savedEvent("third", "acme"));
 
         await().atMost(Duration.ofSeconds(20)).until(() -> alertsFor("third").size() == 1);
         awaitSent("first");
         assertThat(alertsFor("second")).hasSize(1);
-        assertThat(events("dropped")).isEqualTo(droppedBefore + 4);
+        await().untilAsserted(() -> assertThat(events("dropped")).isEqualTo(droppedBefore + 5));
+        assertThat(meters.counter("auditflow.alerting.unattributed").count()).isEqualTo(unattributed + 1);
         assertThat(deadLetters("acme", 4)).hasSize(4).containsOnly("{\"replayable\":false}");
-        // Only the event with the long ID proves whose it is. No receipt names the other tenant.
+        // The key says whose they are. No receipt names an event it cannot prove, or the other tenant.
         assertThat(jdbc().queryForList("""
                 SELECT concat_ws('/', consumer, topic, coalesce(customer_id, '-'), coalesce(event_id, '-'))
-                FROM set_aside_events ORDER BY record_offset
-                """, String.class)).containsExactly("alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/acme/-",
-                "alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/-/-");
+                FROM set_aside_events ORDER BY customer_id
+                """, String.class)).containsExactly("alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/acme/-",
+                "alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/-/-");
     }
 
     @Test
@@ -367,9 +370,15 @@ class AlertingEndToEndTest {
                     AuditJson.mapper().writeValueAsString(event));
         });
 
-        // put back where it came from, it alerts after all
-        publishBytes("globex", deadLetters("globex", 1).get(0));
+        // The replay puts these bytes back where they came from. However often, one person is told once.
+        double before = events("processed");
+        String letter = deadLetters("globex", 1).get(0);
+        publishBytes("globex", letter);
         awaitSent("e1");
+        publishBytes("globex", letter);
+        await().atMost(Duration.ofSeconds(20)).until(() -> events("processed") == before + 2);
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(1)).until(() -> GLOBEX.requests().size() == 1);
+        assertThat(alertsFor("e1")).singleElement().satisfies(alert -> assertThat(alert).containsEntry("attempts", 1));
     }
 
     /**

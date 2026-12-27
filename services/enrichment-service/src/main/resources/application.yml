@@ -88,7 +88,8 @@ audit:
       max-interval: 8s
       max-retries: 8
     # How often to publish the time through which everything accepted is
-    # stored or set aside. Reports call nothing after it covered.
+    # stored or set aside, for operators, and to empty the ledger of accepted
+    # events behind storage.
     confirm-interval: 5s
   storage:
     s3:
