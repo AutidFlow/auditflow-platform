@@ -17,6 +17,11 @@ public class AlertHistoryRepository {
     public record AlertFilter(String ruleId, String delivery, Instant from, Instant to) {
 
         public static final AlertFilter NONE = new AlertFilter(null, null, null, null);
+
+        /** No index finds a customer's alerts by delivery, and the suppressed ones can be as many as the events. */
+        boolean indexed() {
+            return delivery == null;
+        }
     }
 
     /**
@@ -58,8 +63,7 @@ public class AlertHistoryRepository {
 
     /** Newest first; {@code olderThan} is the id of the last alert already seen, or null. */
     public List<AlertRow> find(String customerId, AlertFilter filter, String olderThan, int limit) {
-        // No index finds a customer's alerts by delivery, and the suppressed ones can be as many as the events
-        return filter.delivery() == null ? list(customerId, filter, olderThan, limit)
+        return filter.indexed() ? list(customerId, filter, olderThan, limit)
                 : heavy.lookUp(customerId, () -> list(customerId, filter, olderThan, limit));
     }
 
@@ -68,17 +72,19 @@ public class AlertHistoryRepository {
             Query query = new Query(SELECT, customerId)
                     .and("h.rule_id = ?", filter.ruleId())
                     .and("h.delivery = ?", filter.delivery())
-                    .and("h.triggered_at >= ?", filter.from())
-                    .and("h.triggered_at < ?", filter.to());
-            if (olderThan != null) {
+                    .and("h.triggered_at >= ?", filter.from());
+            if (olderThan == null) {
+                query.and("h.triggered_at < ?", filter.to());
+            } else {
                 List<Instant> at = jdbc.query("SELECT triggered_at FROM alert_history WHERE customer_id = ? AND alert_id = ?",
                         (rs, i) -> rs.getTimestamp(1).toInstant(), customerId, olderThan);
                 if (at.isEmpty()) {
                     return List.of();
                 }
-                query.olderThan("h.triggered_at", at.get(0), "h.alert_id", olderThan);
+                query.olderThan("h.triggered_at", at.get(0), "h.alert_id", olderThan, filter.to());
             }
-            return query.add(" ORDER BY h.triggered_at DESC, h.alert_id DESC LIMIT ?", limit).list(jdbc, ALERT);
+            query.add(" ORDER BY h.triggered_at DESC, h.alert_id DESC LIMIT ?", limit);
+            return filter.indexed() ? query.page(jdbc, ALERT) : query.list(jdbc, ALERT);
         });
     }
 

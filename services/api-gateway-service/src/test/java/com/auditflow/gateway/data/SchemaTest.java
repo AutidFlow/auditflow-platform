@@ -302,8 +302,10 @@ class SchemaTest extends DatabaseTest {
     void theRedundantSingleColumnCustomerIndexesAreGone() {
         List<String> indexes = jdbc.queryForList("SELECT indexname FROM pg_indexes WHERE schemaname = 'public'", String.class);
 
-        assertThat(indexes).doesNotContain("idx_audit_events_customer_id", "idx_alert_history_customer_id")
-                .contains("idx_audit_events_customer_occurred", "idx_alert_history_customer_triggered")
+        assertThat(indexes).doesNotContain("idx_audit_events_customer_id", "idx_alert_history_customer_id",
+                        "idx_audit_events_customer_occurred", "idx_audit_events_customer_user",
+                        "idx_alert_history_customer_triggered", "idx_alert_history_customer_rule")
+                .contains("idx_audit_events_newest", "idx_alert_history_newest")
                 .as("retention deletes by time across all customers").contains("idx_audit_events_occurred_at")
                 .as("for ON DELETE SET NULL").contains("idx_alert_history_rule_id");
     }

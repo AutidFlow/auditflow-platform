@@ -27,10 +27,17 @@ class QueryTest {
         Instant at = Instant.parse("2026-09-01T00:00:00Z");
         assertThat(sent(new Query("SELECT 1 WHERE a = ?", "' OR 1=1 --")
                 .andOneOf("b", List.of("x", "y", "z"))
-                .olderThan("at", at, "id", "evt-1")
+                .olderThan("at", at, "id", "evt-1", at.plusSeconds(1))
                 .add(" LIMIT ?", 10)))
-                .containsExactly("SELECT 1 WHERE a = ? AND b IN (?, ?, ?) AND at <= ? AND (at < ? OR id < ?) LIMIT ?",
-                        "' OR 1=1 --", "x", "y", "z", Timestamp.from(at), Timestamp.from(at), "evt-1", 10);
+                .containsExactly("SELECT 1 WHERE a = ? AND b IN (?, ?, ?) AND (at, id) < (?, ?) LIMIT ?",
+                        "' OR 1=1 --", "x", "y", "z", Timestamp.from(at), "evt-1", 10);
+    }
+
+    @Test
+    void aPeriodThatEndsBeforeTheRowIsTheOnlyBound() {
+        Instant at = Instant.parse("2026-09-01T00:00:00Z");
+        assertThat(sent(new Query("SELECT 1 WHERE true").olderThan("at", at, "id", "evt-1", at)))
+                .containsExactly("SELECT 1 WHERE true AND at < ?", Timestamp.from(at));
     }
 
     @Test

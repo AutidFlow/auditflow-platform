@@ -1,3 +1,16 @@
+-- A customer chooses the times of its events. If many share one instant, an index
+-- that ends at the time leaves all of them to be sorted for every page. These end
+-- where the order of the lists does and replace the old ones, which go last.
+-- First, because this takes the longest and nothing below may keep intake waiting for it.
+CREATE INDEX idx_audit_events_newest
+    ON ${flyway:defaultSchema}.audit_events (customer_id, occurred_at DESC, event_id DESC);
+CREATE INDEX idx_audit_events_user_newest
+    ON ${flyway:defaultSchema}.audit_events (customer_id, user_id, occurred_at DESC, event_id DESC);
+CREATE INDEX idx_alert_history_newest
+    ON ${flyway:defaultSchema}.alert_history (customer_id, triggered_at DESC, alert_id DESC);
+CREATE INDEX idx_alert_history_rule_newest
+    ON ${flyway:defaultSchema}.alert_history (customer_id, rule_id, triggered_at DESC, alert_id DESC);
+
 -- Why a source's coverage can have a gap. The collector gives all of them but
 -- LEDGER_BEHIND, which only we can see.
 CREATE FUNCTION ${flyway:defaultSchema}.gap_reasons()
@@ -900,6 +913,10 @@ GRANT SELECT ON ${flyway:defaultSchema}.processing_confirmed TO auditflow_enrich
 ALTER TABLE ${flyway:defaultSchema}.processing_confirmed ENABLE ROW LEVEL SECURITY;
 CREATE POLICY pipeline ON ${flyway:defaultSchema}.processing_confirmed FOR SELECT
     TO auditflow_enrichment, auditflow_reconciliation USING (true);
+
+-- Last, because this stops readers too until the end of the migration
+DROP INDEX ${flyway:defaultSchema}.idx_audit_events_customer_occurred, ${flyway:defaultSchema}.idx_audit_events_customer_user,
+    ${flyway:defaultSchema}.idx_alert_history_customer_triggered, ${flyway:defaultSchema}.idx_alert_history_customer_rule;
 
 CREATE FUNCTION ${flyway:defaultSchema}.auditflow_require_schema_19(active_schema name)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$

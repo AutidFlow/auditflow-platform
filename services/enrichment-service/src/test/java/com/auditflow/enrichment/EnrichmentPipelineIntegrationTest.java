@@ -539,6 +539,29 @@ class EnrichmentPipelineIntegrationTest {
         assertThat(meters.get("auditflow.enrichment.events").tag("result", "dead_lettered").counter().count()).isPositive();
     }
 
+    /**
+     * What a source may send can cost more than an ordinary batch, but never
+     * so much that the partition stops: a batch that misses its deadline is
+     * not given up on. Every day is an object of its own.
+     */
+    @Test
+    void theWidestBatchThatIntakeAcceptsLetsTheNextCustomerThrough() {
+        String longest = "\ud83d\ude00".repeat(2000);
+        Instant now = Instant.now();
+        List<ProducerRecord<String, byte[]>> batch = new ArrayList<>(IntStream.range(0, 500).mapToObj(i -> record(0,
+                event(String.valueOf(i)).timestamp(now.minus(Duration.ofDays(i % 399))).query(longest).rawLog(null)
+                        .resource(longest.substring(0, 512)).userAgent(longest.substring(0, 512)).action(longest.substring(0, 128))
+                        .userId(longest.substring(0, 64)).sessionId(longest.substring(0, 64)).build())).toList());
+        String next = customer + "-next";
+        batch.add(record(0, event("next").customerId(next).build()));
+        publish(batch);
+
+        await().untilAsserted(() -> assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM audit_events WHERE customer_id = ?", Integer.class, next)).isEqualTo(1));
+        assertThat(rows()).hasSize(500);
+        assertThat(deadLettered()).isEmpty();
+    }
+
     @Test
     void anEventThatIsStuckHoldsUpOnlyTheConsumerThatHasIt() throws Exception {
         String other = customer + "-elsewhere";

@@ -25,10 +25,17 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 import static com.auditflow.ingestion.TestEvents.event;
 import static com.auditflow.ingestion.TestEvents.json;
@@ -105,12 +112,16 @@ class SourceEnrollmentTest {
     }
 
     private static ConfigurableApplicationContext replica() {
-        var app = SpringApplication.run(IngestionServiceApplication.class,
+        return replica("--audit.ingestion.tenant-rate-limit.burst=5",
+                "--audit.ingestion.tenant-rate-limit.events-per-second=0.001");
+    }
+
+    private static ConfigurableApplicationContext replica(String... limits) {
+        var app = SpringApplication.run(IngestionServiceApplication.class, Stream.concat(Stream.of(
                 "--server.port=0", "--spring.kafka.bootstrap-servers=" + KAFKA.getBootstrapServers(),
                 "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
-                "--spring.datasource.username=source_reader", "--spring.datasource.password=synthetic",
-                "--audit.ingestion.tenant-rate-limit.burst=5",
-                "--audit.ingestion.tenant-rate-limit.events-per-second=0.001");
+                "--spring.datasource.username=source_reader", "--spring.datasource.password=synthetic"),
+                Stream.of(limits)).toArray(String[]::new));
         // It accepts nothing before it has read the ID of its topic
         await().until(() -> new HttpSource(port(app), null).get("/actuator/health/readiness").statusCode() == 200);
         return app;
@@ -207,17 +218,21 @@ class SourceEnrollmentTest {
     private static final String COVERAGE = "/api/v1/source/coverage";
 
     private record Database(int port, String source, String customer, String instance, String token) {
-        HttpRequest.Builder request() {
-            return new HttpSource(port, token).request(COVERAGE).header("X-Audit-Instance", instance)
+        HttpRequest.Builder request(String path) {
+            return new HttpSource(port, token).request(path).header("X-Audit-Instance", instance)
                     .header("X-Audit-Source", source).header("X-Audit-Customer", customer);
         }
 
         HttpResponse<String> state() {
-            return new HttpSource(port, token).send(request().GET()).join();
+            return new HttpSource(port, token).send(request(COVERAGE).GET()).join();
         }
 
         HttpResponse<String> claim(String json) {
-            return new HttpSource(port, token).send(request().POST(HttpRequest.BodyPublishers.ofString(json))).join();
+            return post(COVERAGE, json).join();
+        }
+
+        CompletableFuture<HttpResponse<String>> post(String path, String json) {
+            return new HttpSource(port, token).send(request(path).POST(HttpRequest.BodyPublishers.ofString(json)));
         }
     }
 
@@ -334,6 +349,67 @@ class SourceEnrollmentTest {
             }
             assertThat(other.claim(claim).statusCode()).isEqualTo(200);
         }
+    }
+
+    private static final Instant FIRST = Instant.parse("2026-01-01T00:00:00Z");
+
+    /** A second of coverage after a break. */
+    private static String claim(Instant from) {
+        return "{\"from\":\"" + from + "\",\"to\":\"" + from.plusSeconds(1) + "\",\"reason\":\"EVENTS_REFUSED\"}";
+    }
+
+    /**
+     * Claims and new earliest times of one source wait for each other in the
+     * database, with a connection each, and two claims take all that there
+     * are for claims. Those waits have to stay short, or whoever has several
+     * sources keeps the others out.
+     */
+    @Test
+    void oneCustomersManySourcesLeaveTheOthersAConnection() throws Exception {
+        try (var app = replica("--audit.ingestion.topic=busy-events", "--audit.ingestion.rate-limit.enabled=false",
+                "--audit.ingestion.coverage-rate-limit.requests-per-second=100000")) {
+            Database beta = database(port(app), "calm", "beta");
+            AtomicBoolean enough = new AtomicBoolean();
+            AtomicLong asked = new AtomicLong();
+            Instant now = Instant.now();
+            Set<Integer> claims = ConcurrentHashMap.newKeySet();
+            Set<Integer> events = ConcurrentHashMap.newKeySet();
+            List<CompletableFuture<Void>> running = new ArrayList<>();
+            for (int i = 0; i < 12; i++) {
+                Database acme = database(port(app), "busy-" + i, "acme");
+                running.add(askUntil(enough, claims, () -> acme.post(COVERAGE, claim(FIRST.plusSeconds(10 * asked.incrementAndGet())))));
+                for (int j = 0; j < 10; j++) {
+                    running.add(askUntil(enough, events, () -> {
+                        long next = asked.incrementAndGet();
+                        return acme.post(EVENTS, json(event("early-" + next, "acme", "occurredAt", now.minusMillis(next))));
+                    }));
+                }
+            }
+            Duration longest = Duration.ZERO;
+            try {
+                await().until(() -> claims.contains(200) && events.contains(202));
+                for (int round = 0; round < 60; round++) {
+                    Instant start = Instant.now();
+                    assertThat(beta.claim(claim(FIRST.plusSeconds(10 * round))).statusCode()).isEqualTo(200);
+                    Instant claimed = Instant.now();
+                    assertThat(beta.post(EVENTS, json(event("calm-" + round, "beta"))).join().statusCode()).isEqualTo(202);
+                    longest = Collections.max(List.of(longest, Duration.between(start, claimed), Duration.between(claimed, Instant.now())));
+                }
+            } finally {
+                enough.set(true);
+                running.forEach(CompletableFuture::join);
+            }
+            // Without a connection a request fails after two seconds
+            assertThat(longest).isLessThan(Duration.ofSeconds(1));
+        }
+    }
+
+    private static CompletableFuture<Void> askUntil(AtomicBoolean enough, Set<Integer> answers,
+                                                    Supplier<CompletableFuture<HttpResponse<String>>> request) {
+        return request.get().thenCompose(answer -> {
+            answers.add(answer.statusCode());
+            return enough.get() ? CompletableFuture.completedFuture(null) : askUntil(enough, answers, request);
+        });
     }
 
     // Acknowledgement is the provisioning client's return from the committed operation.

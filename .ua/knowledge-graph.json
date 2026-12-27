@@ -983,7 +983,7 @@
       "type": "file",
       "name": "Query.java",
       "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/data/Query.java",
-      "summary": "Builds parameterized filters and time-and-ID cursors for ordered queries.",
+      "summary": "Builds parameterized filters and time-and-ID cursors for ordered queries. A page is read in the order of an index, however many rows share one time.",
       "tags": [
         "gateway",
         "postgres",
@@ -1833,7 +1833,7 @@
       "type": "table",
       "name": "V19__coverage_and_recovery.sql",
       "filePath": "shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
-      "summary": "Adds source coverage spans, the private ledger of accepted events and where it begins, stored positions per topic ID, set-aside receipts, interruptions and the retention horizon, each behind row policies or functions.",
+      "summary": "Adds source coverage spans, the private ledger of accepted events and where it begins, stored positions per topic ID, set-aside receipts, interruptions and the retention horizon, each behind row policies or functions. Replaces the indexes of the event and alert lists by ones that end with the ID.",
       "tags": [
         "schema",
         "coverage",

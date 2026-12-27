@@ -155,7 +155,7 @@ Add a new migration for any change to an applied version.
 
 | Question | Where to look |
 | --- | --- |
-| What happened just before this event? | `AuditLogRepository` and `Query.olderThan` order by time and ID. Event, alert and access-log lists use the last ID as a cursor. |
+| What happened just before this event? | `AuditLogRepository` and `Query.olderThan` order by time and ID, as the indexes do. So a page reads only its own rows, also among many events of one instant. Event, alert and access-log lists use the last ID as a cursor. |
 | Why was that alert raised? | `AlertHistoryRepository` joins the source event by tenant, event ID, evidence key and digest. Alerts can outlive purged events. |
 | Did the rule change? | `AlertRuleRepository` writes the change and the access entry in one transaction. `RuleDryRun` limits evaluation and returns a completeness flag. |
 | How busy was this period? | `StatsRepository` combines alerts and `EventCounts`. V3 triggers maintain hourly and daily counters. Partial buckets use actual events. |

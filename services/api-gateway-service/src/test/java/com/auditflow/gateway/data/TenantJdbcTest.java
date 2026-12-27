@@ -245,13 +245,17 @@ class TenantJdbcTest extends DatabaseTest {
         assertThat(plan("""
                 SELECT event_id FROM audit_events WHERE customer_id = 'customer-0'
                 ORDER BY occurred_at DESC, event_id DESC LIMIT 50"""))
-                .as("the first page").contains("idx_audit_events_customer_occurred").doesNotContain("Seq Scan", "Bitmap");
+                .as("the first page").contains("idx_audit_events_newest").doesNotContain("Seq Scan", "Bitmap");
         assertThat(plan("""
                 SELECT event_id FROM audit_events WHERE customer_id = 'customer-0'
-                AND occurred_at <= now() - interval '1 day' AND (occurred_at < now() - interval '1 day' OR event_id < 'e-7')
+                AND (occurred_at, event_id) < (now() - interval '1 day', 'e-7')
                 ORDER BY occurred_at DESC, event_id DESC LIMIT 50"""))
                 .as("the next page starts where the last one ended")
-                .contains("idx_audit_events_customer_occurred", "occurred_at <=").doesNotContain("Seq Scan", "Bitmap");
+                .contains("idx_audit_events_newest", "ROW(occurred_at").doesNotContain("Seq Scan", "Bitmap");
+        assertThat(plan("""
+                SELECT event_id FROM audit_events WHERE customer_id = 'customer-0'
+                AND occurred_at >= now() - interval '1 day' AND occurred_at < now() ORDER BY occurred_at, event_id"""))
+                .as("a report finds its period").contains("idx_audit_events_newest").doesNotContain("Seq Scan");
         assertThat(plan("""
                 SELECT event_id FROM audit_events WHERE customer_id = 'customer-0' AND risk_level = 'CRITICAL'
                 ORDER BY occurred_at DESC, event_id DESC LIMIT 50"""))
@@ -259,7 +263,7 @@ class TenantJdbcTest extends DatabaseTest {
         assertThat(plan("""
                 SELECT alert_id FROM alert_history WHERE customer_id = 'customer-0'
                 ORDER BY triggered_at DESC, alert_id DESC LIMIT 50"""))
-                .contains("idx_alert_history_customer_triggered").doesNotContain("Seq Scan", "Bitmap");
+                .contains("idx_alert_history_newest").doesNotContain("Seq Scan", "Bitmap");
     }
 
     private String plan(String sql) {

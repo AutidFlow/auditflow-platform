@@ -245,7 +245,10 @@ notifications and failed deliveries. Quotas and concurrency limits apply per
 instance. Size the total database connection budget across replicas. In each
 gateway a customer gets one download, one dry run and two look-ups at a time.
 Look-ups are report summaries, the dashboard's statistics, and lists of events or
-alerts with a filter that no index serves: text, type, risk, anomaly or delivery. All customers together get
+alerts with a filter that no index serves: text, type, risk, anomaly or delivery.
+Lists of events by person and period, of alerts by rule and period, and of access records have no such limit.
+An index has them in the order of the list, down to the ID, so a page reads a few hundred rows
+even if all events of a customer have the same time. All customers together get
 `audit.database.heavy-requests` (4) of the first two and
 `audit.database.look-ups` (4) of the others. The gateway does not start unless
 both together are fewer than `AUDIT_DATABASE_POOL` (10). Beyond that a request

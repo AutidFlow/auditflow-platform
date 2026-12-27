@@ -46,7 +46,7 @@ class SharedPoolTest extends DatabaseTest {
     @Test
     void oneCustomersSlowSummariesLeaveTheOthersAConnection() throws Exception {
         manySpansAndConflicts("acme");
-        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/reports/soc2/summary?" + WINDOW)).isLessThan(ORDINARY);
+        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/reports/soc2/summary?" + WINDOW, 200, 429)).isLessThan(ORDINARY);
     }
 
     /** Without a match these read every event of their period. The statistics do so for the part of a day at either end. */
@@ -62,11 +62,29 @@ class SharedPoolTest extends DatabaseTest {
                 INSERT INTO alert_history (alert_id, customer_id, event_id, triggered_at, delivery)
                 SELECT 'a-' || i, 'acme', 'e-' || i, ?::timestamptz + i * interval '1 second', 'SUPPRESSED'
                 FROM generate_series(1, 150000) i""", FROM.toString());
-        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/" + path + "&from=" + FROM.plusSeconds(1800) + "&to=" + TO)).isLessThan(ORDINARY);
+        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/" + path + "&from=" + FROM.plusSeconds(1800) + "&to=" + TO, 200, 429)).isLessThan(ORDINARY);
     }
 
-    /** @return the longest that one ordinary request of another customer took */
-    private Duration othersWaitWhileAcmeAsksFor(String path) throws Exception {
+    /** No limit holds these back, so each of them has to be cheap, also when all their rows share one instant. */
+    @ParameterizedTest
+    @ValueSource(strings = {"audit-logs?", "audit-logs?userId=user-1", "audit-logs?olderThan=e-75000", "alerts?",
+            "alerts?ruleId=rule-1", "alerts?olderThan=a-75000"})
+    void oneCustomersPlainListsLeaveTheOthersAConnection(String path) throws Exception {
+        insert("alert_rules", "rule_id", "rule-1", "customer_id", "acme", "name", "Any");
+        jdbc.update("""
+                INSERT INTO audit_events (event_id, customer_id, occurred_at, event_type, user_id)
+                SELECT 'e-' || i, 'acme', ?::timestamptz, 'AUTH_EVENT', 'user-1' FROM generate_series(1, 150000) i""", FROM.toString());
+        jdbc.update("""
+                INSERT INTO alert_history (alert_id, customer_id, event_id, rule_id, triggered_at)
+                SELECT 'a-' || i, 'acme', 'e-' || i, 'rule-1', ?::timestamptz FROM generate_series(1, 150000) i""", FROM.toString());
+        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/" + path + "&" + WINDOW, 200)).isLessThan(ORDINARY);
+    }
+
+    /**
+     * @param expected every status that acme gets
+     * @return the longest that one ordinary request of another customer took
+     */
+    private Duration othersWaitWhileAcmeAsksFor(String path, Integer... expected) throws Exception {
         event("e-1", "other-co", FROM.plusSeconds(60), "controls", "SOC2:CC6.1");
         AtomicBoolean enough = new AtomicBoolean();
         Set<Integer> answers = ConcurrentHashMap.newKeySet();
@@ -92,7 +110,7 @@ class SharedPoolTest extends DatabaseTest {
             running.forEach(CompletableFuture::join);
         }
         // It gets its own answers too, and hears when to come back for the rest
-        assertThat(answers).containsExactlyInAnyOrder(200, 429);
+        assertThat(answers).containsExactlyInAnyOrder(expected);
         return longest;
     }
 

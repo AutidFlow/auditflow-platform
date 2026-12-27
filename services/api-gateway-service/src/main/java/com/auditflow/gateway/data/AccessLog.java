@@ -116,9 +116,9 @@ public class AccessLog {
                 if (at.isEmpty()) {
                     return List.of();
                 }
-                query.olderThan("at", at.get(0), "entry_id", olderThan);
+                query.olderThan("at", at.get(0), "entry_id", olderThan, null);
             }
-            return query.add(" ORDER BY at DESC, entry_id DESC LIMIT ?", limit).list(jdbc, ENTRY);
+            return query.add(" ORDER BY at DESC, entry_id DESC LIMIT ?", limit).page(jdbc, ENTRY);
         });
     }
 

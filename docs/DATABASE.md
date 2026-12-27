@@ -163,6 +163,27 @@ only fills in `earliest_event_at`, and it makes no claim about earlier periods. 
 recorded, they are unverified. The code tour lists
 [how a report uses them](CODE-TOUR.md#what-a-report-can-prove).
 
+### What V19 locks
+
+V19 is one transaction, so every lock lasts until its end.
+
+1. It first builds four indexes on `audit_events` and `alert_history` that end with the ID,
+   so that a list reads only its page even if all events have the same time. Nobody can write
+   to these tables from then on. Reading goes on. This takes most of the time: 7 and 11 seconds
+   in two runs with 2,000,000 events (740 MB) and 1,000,000 alerts, on PostgreSQL 16 on one laptop. It grows a
+   little faster than the tables. Measure it on a copy of realistic size.
+2. Then it changes `ingestion_sources`, `event_conflicts` and `retired_events`. Until the end nobody
+   can read them either, so ingestion cannot check a credential. In this part it reads all events
+   once, to find the earliest of each source (half a second in that measurement).
+3. Last it drops the four indexes that the new ones replace. From here to the end nobody can
+   read events or alerts.
+
+It needs free space for the new indexes before the old ones go: about 180 bytes per
+event and per alert with IDs of 36 characters. Both tables have as many indexes afterwards as
+before, but the new ones hold the ID too. For events they took twice the space of the old ones.
+
+### Tables
+
 - `source_coverage` holds spans per database source. A hole between two spans
   is a gap, and `opened_because` on the later span says why. Two spans can
   touch when the lost period cannot be dated. That is still a gap. When a
