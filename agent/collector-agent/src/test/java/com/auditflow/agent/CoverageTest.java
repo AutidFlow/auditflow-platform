@@ -1080,6 +1080,26 @@ class CoverageTest {
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LEDGER_BEHIND", "EVENTS_REFUSED");
     }
 
+    /** What the registry lost has its own reason, also when the first page after its restore finds another break. */
+    @ParameterizedTest
+    @ValueSource(strings = {"TIMES_UNCERTAIN", "LOG_REPLACED"})
+    void aBreakDoesNotCoverUpThatTheLedgerIsBehind(String reason) throws Exception {
+        acme.poll();
+        acme.runIn("+00:00", "marker");
+        acme.poll();
+        Instant settled = acme.spans().get(0).to;
+        ledger.update("UPDATE source_coverage SET covered_from = covered_from - interval '1 hour', "
+                + "claimed_from = claimed_from - interval '1 hour', covered_to = covered_to - interval '1 hour'");
+        if (reason.equals("LOG_REPLACED")) {
+            acme.db.execute("TRUNCATE TABLE mysql.general_log");
+        } else {
+            acme.afterAnHourOfSilence();
+        }
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LEDGER_BEHIND", reason);
+        assertThat(acme.spans().get(1).from).isEqualTo(settled);
+    }
+
     /**
      * Enrolled after the backup that the registry came back from. The
      * checkpoint proves that this is no first enrollment, and it dates the loss.

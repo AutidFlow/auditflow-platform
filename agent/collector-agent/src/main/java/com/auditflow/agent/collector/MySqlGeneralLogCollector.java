@@ -146,7 +146,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private List<Reason> breaks;
     /** Where the losses behind {@link #breaks} can start. Only matters when it is before what is confirmed. */
     private Instant brokenFrom;
-    /** The registry has no history although we have a checkpoint. It was restored from before the enrollment. */
+    /** The registry has less than the checkpoint, or nothing. It was restored from a backup. */
     private boolean forgotten;
     /** By the clock of the database, a time after the last row of the pending page was written. */
     private Instant readBy;
@@ -464,7 +464,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             // skips. A gap that ends earlier could be hiding a part of it.
             since = readBy;
             Instant through = confirmed.confirmedThrough().orElse(null);
-            forgotten = opening == null && through == null;
+            forgotten = opening == null && (through == null || through.isBefore(from.since()));
             brokenFrom = brokenFrom(since, from.since(), through);
         } else if (!state.recording() && (from.log() == null || from.log().recording())) {
             // Nor when it went off. The rows of this page do not tell, because a session chooses how they are dated.
@@ -496,7 +496,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         boolean first = breaks.contains(Reason.FIRST_ENROLLMENT);
         List<CoverageClaim> claims = new ArrayList<>();
         if (forgotten) {
-            // A gap needs something before it, or the time since the checkpoint would look like none
+            // First what the registry lost, up to the checkpoint. It must not pass for a part of the break
             claims.add(new CoverageClaim(settled.since(), settled.since(), null));
         }
         for (Reason reason : breaks) {
