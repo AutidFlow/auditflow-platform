@@ -50,48 +50,13 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
 
     private static final Logger log = LoggerFactory.getLogger(MySqlGeneralLogCollector.class);
 
-    private static final String INSTANCE = "SELECT @@global.server_uuid";
-    private static final String FIXTURE = """
-            SELECT @@global.server_uuid, customer_id, mysql_instance
-            FROM auditflow_fixture.synthetic_source LIMIT 2""";
-    /** In bytes. The log itself cuts what is longer. */
-    private static final long LONGEST_STATEMENT = (1 << 24) - 1;
-    /** All of a statement. As latin1 any bytes are text, and case does not matter. */
-    private static final String WHOLE = "CONVERT(argument USING latin1)";
-    private static final String NAMES = names("sql|_log|_off");
-    /**
-     * Whether it can define a routine. {@code created_at} is no CREATE, so what can follow the word is spelled out. A
-     * regular expression would be shorter, but MySQL gives up on one in a long text, and the page could never be read.
-     */
-    private static final String DEFINES = contains("PROCEDURE", "FUNCTION", "TRIGGER", "EVENT", "LIBRARY") + " AND "
-            + contains(Stream.concat(ended("CREATE", ""), ended("ALTER", "")).toArray(String[]::new));
-    /** Whether it can set a time zone. The first condition spares a long statement the others. */
-    private static final String ZONED = "(" + names("time|_zone") + " AND "
-            + contains(ended("SET", "@`\"").toArray(String[]::new)) + ")";
-    /** In another character set, or with a picture in it. Then MySQL cannot search it for a name with accents. */
-    private static final String UNREADABLE = "(CONVERT(argument USING utf8mb4) IS NULL)";
-    /** See {@link LogRow.Cut}. MySQL stops at the first case that applies, so only a long statement is searched. */
-    private static final String ROWS = """
-            SELECT event_time, UNIX_TIMESTAMP(event_time) AS written, user_host, thread_id, @@global.server_uuid AS instance_id,
-                   thread_id = CONNECTION_ID() AS ours, command_type, LEFT(argument, ?) AS argument,
-                   CASE WHEN LENGTH(argument) < ? THEN 'NO'
-                        WHEN LENGTH(argument) < """ + LONGEST_STATEMENT + " AND NOT " + NAMES + " THEN 'HARMLESS'"
-            + " WHEN " + DEFINES + " THEN 'LASTING' WHEN LENGTH(argument) < " + LONGEST_STATEMENT
-            + " THEN 'SILENCING' ELSE 'UNKNOWN' END AS cut, " + ZONED + " AS zoned, " + UNREADABLE + " AS unreadable, ("
-            + ZONED + " OR " + UNREADABLE + ") AND " + DEFINES + " AS defines FROM mysql.general_log";
-    private static final String READ = ROWS + " LIMIT ?, ?";
-    /** The rows that can be about leaving the log or about a time zone. {@link StatementClassifier} knows better. */
-    private static final String SILENCING = ROWS + " WHERE command_type IN ('Query', 'Execute') AND (LENGTH(argument) >= "
-            + LONGEST_STATEMENT + " OR " + NAMES + " OR " + ZONED + " OR " + UNREADABLE + ")";
-    private static final String COUNT = "SELECT COUNT(*) FROM mysql.general_log";
-    private static final String TIMES =
-            "SELECT event_time, UNIX_TIMESTAMP(event_time) AS written FROM mysql.general_log";
     /** From the driver, when it connects. The rest of what it sends is chatter to anybody. */
     private static final String DRIVER = "SET character_set_results = NULL";
 
     private static final Set<String> OWN =
-            Stream.of(INSTANCE, FIXTURE, READ, SILENCING, COUNT, TIMES, DRIVER, LogSettings.CLOCK, LogSettings.SETTINGS,
-                            LogSettings.START, LogSettings.LAST_CHANGE,
+            Stream.of(GeneralLogSql.INSTANCE, GeneralLogSql.FIXTURE, GeneralLogSql.READ, GeneralLogSql.SILENCING,
+                            GeneralLogSql.COUNT, GeneralLogSql.TIMES, DRIVER,
+                            LogSettings.CLOCK, LogSettings.SETTINGS, LogSettings.START, LogSettings.LAST_CHANGE,
                             "SET net_write_timeout=600", "SET net_write_timeout = 600")
                     .map(SqlRedactor.MYSQL::redact).collect(Collectors.toUnmodifiableSet());
 
@@ -104,7 +69,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      * and hide everything after it, so only as much is read as there is room
      * for.
      */
-    private static final long MAX_STATEMENT = Math.min(LONGEST_STATEMENT, Runtime.getRuntime().maxMemory() / 16);
+    private static final long MAX_STATEMENT = Math.min(GeneralLogSql.LONGEST_STATEMENT, Runtime.getRuntime().maxMemory() / 16);
 
     /** Rows of busy sessions are a little out of order. Two time zones are at least a minute apart. */
     private static final Duration DISORDER = Duration.ofSeconds(30);
@@ -112,22 +77,6 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private static final Duration SILENCE = Duration.ofMinutes(1).minus(DISORDER);
     /** The registry takes no claim that is further ahead of its own clock. */
     private static final Duration AHEAD = Duration.ofMinutes(5);
-
-    private static String contains(String... words) {
-        return Stream.of(words).map(word -> WHOLE + " LIKE '%" + word + "%' ESCAPE '|'")
-                .collect(Collectors.joining(" OR ", "(", ")"));
-    }
-
-    /** MySQL finds a variable whatever accents its letters have. */
-    private static String names(String variable) {
-        return "(" + contains(variable) + " OR COALESCE(CONVERT(argument USING utf8mb4) COLLATE utf8mb4_general_ci LIKE '%"
-                + variable + "%' ESCAPE '|', FALSE))";
-    }
-
-    /** The word with each character that can end it in SQL. The last two are spaces in some character sets. */
-    private static Stream<String> ended(String word, String others) {
-        return (" \t\n\u000b\f\r/*#-\u00a0\u00ff" + others).chars().mapToObj(next -> word + (char) next);
-    }
 
     private final DataSource database;
     private final ConfirmedCoverage confirmed;
@@ -141,19 +90,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
 
     /** How far the log is delivered; null until the server was reached for the first time. */
     private Checkpoint settled;
-    private Checkpoint collected;
-    private List<AuditEvent> pending;
-    private boolean behind;
-    /** Why the pending page does not continue what was proven before it. Empty when it does. */
-    private List<Reason> breaks;
-    /** Where the losses behind {@link #breaks} can start. Only matters when it is before what is confirmed. */
-    private Instant brokenFrom;
-    /** The registry has less than the checkpoint, or nothing. It was restored from a backup. */
-    private boolean forgotten;
-    /** By the clock of the database, a time after the last row of the pending page was written. */
-    private Instant readBy;
-    /** What the first page after a start without a proven checkpoint is; null for any other. */
-    private Reason opening;
+    /** The last page, null before the first. It is still to be delivered while {@link #settled} is not its end. */
+    private CollectedPage collected;
 
     public MySqlGeneralLogCollector(DataSource database,
                                     SourceBinding binding,
@@ -185,7 +123,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         try (var connection = database.getConnection()) {
             JdbcTemplate jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
             jdbc.setFetchSize(Integer.MIN_VALUE);
-            binding = binding.onServer(local ? fixtureInstance(jdbc) : jdbc.queryForObject(INSTANCE, String.class));
+            binding = binding.onServer(local ? fixtureInstance(jdbc) : jdbc.queryForObject(GeneralLogSql.INSTANCE, String.class));
             if (store == null) {
                 store = new CheckpointStore(checkpoint, binding);
             }
@@ -199,7 +137,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         // Require one marker on every poll, even after a UUID was pinned or
         // a previous page was held for a delivery retry.
         try {
-            return jdbc.queryForObject(FIXTURE, (row, index) -> {
+            return jdbc.queryForObject(GeneralLogSql.FIXTURE, (row, index) -> {
                 String actual = row.getString(1);
                 if (!binding.customer().equals(row.getString(2)) || !actual.equals(row.getString(3))) {
                     throw new IllegalStateException("Synthetic MySQL fixture does not match the configured source");
@@ -214,34 +152,43 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private List<AuditEvent> collectPage(JdbcTemplate jdbc) {
         // Do not re-interpret a partly delivered page. A rotation, or even a
         // later row resolving a login, could change it between attempts.
-        if (pending != null) {
-            return pending;
+        if (isPending()) {
+            return collected.events();
         }
         LogSettings settings = LogSettings.of(jdbc);
+        // Keep a new start only with its page. After a failure in between,
+        // the log can be another one, and nothing would show it.
+        Checkpoint saved = settled != null ? settled : store.load().orElse(null);
+        Instant through = null;
+        Reason opening = null;
+        if (settled == null && !provesWhatFollows(saved)) {
+            through = confirmed.confirmedThrough().orElse(null);
+            opening = through == null ? Reason.FIRST_ENROLLMENT : Reason.CHECKPOINT_LOST;
+        }
         try {
-            // Keep a new start only with its page. After a failure in between,
-            // the log can be another one, and nothing would show it.
-            Checkpoint from = settled == null ? start(jdbc, settings.now()) : settled;
-            pending = collect(jdbc, settings, from);
+            Checkpoint from = saved != null ? saved : start(jdbc, settings.now(), through);
+            collected = collect(jdbc, settings, from, opening);
         } catch (DataAccessException e) {
             if (!(e.getMostSpecificCause() instanceof SQLException sql)
                     || sql.getSQLState() == null || !sql.getSQLState().startsWith("42")) {
                 throw e;
             }
             // The server answered, and the answer is no: a grant, the account or the table is gone.
-            Checkpoint from = settled != null ? settled
-                    : store.load().orElse(new Checkpoint(0, null, settings.now(), null, null));
+            Checkpoint from = saved != null ? saved : new Checkpoint(0, null, settings.now(), null, null);
             Page page = new Page(from, settings.startedAt());
             page.readBy = settings.now();
             LogState state = new LogState(false, "mysql.general_log is unreadable", null, null,
                     earlierTraces(from, settings));
-            pending = finish(page, settings, state, from, false);
-            settled = from;
+            collected = finish(page, settings, state, from, opening, false);
         }
-        return pending;
+        return collected.events();
     }
 
-    private List<AuditEvent> collect(JdbcTemplate jdbc, LogSettings settings, Checkpoint from) {
+    private boolean isPending() {
+        return collected != null && settled != collected.end();
+    }
+
+    private CollectedPage collect(JdbcTemplate jdbc, LogSettings settings, Checkpoint from, Reason opening) {
         Traces earlier = earlierTraces(from, settings);
         if (earlier == null) {
             earlier = search(jdbc, settings.startedAt());
@@ -259,9 +206,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                 + (traces.logOff().run() == null ? "" : ", a statement tried to set sql_log_off")
                 + (traces.logOff().lasting() ? ", a routine, trigger or event can set sql_log_off" : ""),
                 settings.changedAt(), settings.startedAt(), traces);
-        List<AuditEvent> events = finish(page, settings, state, from, rotated);
-        settled = from;
-        return events;
+        return finish(page, settings, state, from, opening, rotated);
     }
 
     /** What is left of the traces that were saved, null when nobody has looked for any. */
@@ -271,7 +216,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
 
     /** What the rows that no page has can say about it. One that was already read by the last release is one of them. */
     private Traces search(JdbcTemplate jdbc, Instant startedAt) {
-        return jdbc.query(SILENCING, rows -> {
+        return jdbc.query(GeneralLogSql.SILENCING, rows -> {
             Traces found = Traces.NONE;
             while (rows.next()) {
                 LogRow row = row(rows);
@@ -290,23 +235,22 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      *
      * <p>The same goes for a checkpoint of the last release. Its position is
      * good, but it can come after a replaced log that was never claimed.
-     *
-     * <p>After a loss, a look-back can only add to the replay. It takes one
-     * when the checkpoint was lost again with a backlog still to deliver:
-     * what is confirmed then reaches past rows that were never read.
      */
-    private Checkpoint start(JdbcTemplate jdbc, Instant now) {
-        Checkpoint saved = store.load().orElse(null);
-        if (saved != null && !(saved.log().recording() && saved.log().startedAt() == null)) {
-            return saved;
-        }
-        Instant through = confirmed.confirmedThrough().orElse(null);
-        opening = through == null ? Reason.FIRST_ENROLLMENT : Reason.CHECKPOINT_LOST;
-        if (saved != null) {
-            return saved;
-        }
+    private static boolean provesWhatFollows(Checkpoint saved) {
+        return saved != null && !(saved.log().recording() && saved.log().startedAt() == null);
+    }
+
+    /**
+     * Where to read from without a checkpoint. After a loss, a look-back can
+     * only add to the replay. It takes one when the checkpoint was lost again
+     * with a backlog still to deliver: what is confirmed then reaches past
+     * rows that were never read.
+     *
+     * @param through how far the registry has confirmed coverage, null when it never did
+     */
+    private Checkpoint start(JdbcTemplate jdbc, Instant now, Instant through) {
         if (through == null && startupLookback.isZero()) {
-            return new Checkpoint(jdbc.queryForObject(COUNT, Long.class), null, now, null, null);
+            return new Checkpoint(jdbc.queryForObject(GeneralLogSql.COUNT, Long.class), null, now, null, null);
         }
         Instant since = now.minus(startupLookback);
         if (through != null && through.minus(Traces.ZONES).isBefore(since)) {
@@ -314,7 +258,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         }
         Instant first = since;
         // Stream just the times to locate the first row to replay.
-        long offset = jdbc.query(TIMES, rows -> {
+        long offset = jdbc.query(GeneralLogSql.TIMES, rows -> {
             long before = 0;
             while (rows.next() && LogSettings.instant(rows.getBigDecimal("written")).isBefore(first)) {
                 before++;
@@ -328,7 +272,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         boolean overlap = start.position() > 0;
         // Verify the anchor in the same read as the next page so rotation
         // between two queries cannot silently skip the new table's first rows.
-        return jdbc.query(READ, rows -> {
+        return jdbc.query(GeneralLogSql.READ, rows -> {
             Page page = new Page(start, startedAt);
             if (overlap) {
                 if (!rows.next()) {
@@ -421,7 +365,9 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         }
     }
 
-    private List<AuditEvent> finish(Page page, LogSettings settings, LogState state, Checkpoint from, boolean rotated) {
+    /** @param opening what the first page after a start without a proven checkpoint is; null for any other */
+    private CollectedPage finish(Page page, LogSettings settings, LogState state, Checkpoint from, Reason opening,
+                                 boolean rotated) {
         List<AuditEvent> events = page.interpreter.events();
         if (rotated || state.isNewsAfter(from.log())) {
             String description = (rotated ? "Log replaced or truncated. " : "") + state.settings();
@@ -437,9 +383,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                     .userId(state.changedAfter(from.log()) ? Account.fitting(settings.changedBy()) : Account.UNKNOWN)
                     .action(StatementClassifier.AUDIT_CONFIG_CHANGE).query(description).build());
         }
-        behind = page.more;
-        readBy = page.readBy;
-        breaks = new ArrayList<>();
+        Instant readBy = page.readBy;
+        List<Reason> breaks = new ArrayList<>();
         if (opening != null) {
             breaks.add(opening);
         }
@@ -456,7 +401,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             breaks.add(Reason.TIMES_UNCERTAIN);
         }
         Instant since;
-        forgotten = false;
+        Instant brokenFrom = null;
+        boolean forgotten = false;
         if (!breaks.isEmpty()) {
             // Nobody can say when a log was replaced or came back on, only that it
             // was before the page was read. So were the rows that an enrollment
@@ -464,17 +410,17 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             since = readBy;
             Instant through = confirmed.confirmedThrough().orElse(null);
             forgotten = opening == null && (through == null || through.isBefore(from.since()));
-            brokenFrom = brokenFrom(since, from.since(), through);
+            brokenFrom = brokenFrom(since, from.since(), through, readBy);
         } else if (!state.recording() && (from.log() == null || from.log().recording())) {
             // Nor when it went off. The rows of this page do not tell, because a session chooses how they are dated.
             Instant proven = from.since().isBefore(readBy) ? from.since() : readBy;
-            since = brokenFrom(proven, from.since(), confirmed.confirmedThrough().orElse(null));
+            since = brokenFrom(proven, from.since(), confirmed.confirmedThrough().orElse(null), readBy);
         } else {
             // Nothing is proven until it is on again, so the time stays where it went off
-            since = behind || !state.recording() ? from.since() : settings.now();
+            since = page.more || !state.recording() ? from.since() : settings.now();
         }
-        collected = new Checkpoint(page.start + page.count, page.last, since, state, page.highest);
-        return List.copyOf(events);
+        Checkpoint end = new Checkpoint(page.start + page.count, page.last, since, state, page.highest);
+        return new CollectedPage(List.copyOf(events), from, end, page.more, List.copyOf(breaks), brokenFrom, forgotten, readBy);
     }
 
     /**
@@ -483,60 +429,21 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      * the clock of the server was ahead and has been corrected. Then the loss
      * is inside it, but not before the time at which it was confirmed.
      */
-    private Instant brokenFrom(Instant usually, Instant settledSince, Instant through) {
+    private static Instant brokenFrom(Instant usually, Instant settledSince, Instant through, Instant readBy) {
         return through == null || !through.isAfter(readBy) ? usually
                 : Stream.of(readBy, settledSince, through.minus(AHEAD)).min(Comparator.naturalOrder()).get();
     }
 
     @Override
     public List<CoverageClaim> coverage(List<Instant> refused) {
-        Instant since = collected.since();
-        boolean recording = collected.log().recording();
-        boolean first = breaks.contains(Reason.FIRST_ENROLLMENT);
-        List<CoverageClaim> claims = new ArrayList<>();
-        if (forgotten) {
-            // First what the registry lost, up to the checkpoint. It must not pass for a part of the break
-            claims.add(new CoverageClaim(settled.since(), settled.since(), null));
-        }
-        for (Reason reason : breaks) {
-            // Repeated after a refusal, a first enrollment would read as a loss
-            if (reason != Reason.FIRST_ENROLLMENT || refused.isEmpty()) {
-                claims.add(new CoverageClaim(brokenFrom, since, reason));
-            }
-        }
-        if (!recording) {
-            // The same time until it is on again, so the registry sees one gap that is still open
-            claims.add(new CoverageClaim(since, since, Reason.RECORDING_OFF));
-        } else if (breaks.isEmpty() && (!behind || !refused.isEmpty())) {
-            // A page of a backlog proves nothing yet, and intake limits how often a source may claim.
-            // The clock of a server can step back
-            Instant from = since.isBefore(settled.since()) ? since : settled.since();
-            claims.add(new CoverageClaim(from, refused.isEmpty() ? since : from, null));
-        }
-        if (!refused.isEmpty()) {
-            // The gaps before these two enclose all the others. A time after
-            // the page was read comes from the time zone of a session. The
-            // event is not from the future, and the registry takes no such time.
-            List<Instant> times = refused.stream().map(at -> at.isAfter(readBy) ? readBy : at).sorted().toList();
-            Instant earliest = times.get(0);
-            Instant latest = times.get(times.size() - 1);
-            if (earliest.isBefore(latest)) {
-                claims.add(new CoverageClaim(earliest, earliest, Reason.EVENTS_REFUSED));
-            }
-            // Nothing is proven while the log is off, nor before a first enrollment
-            boolean proven = recording && !first && since.isAfter(latest);
-            claims.add(new CoverageClaim(latest, proven ? since : latest, Reason.EVENTS_REFUSED));
-        }
-        return claims;
+        return collected.coverage(refused);
     }
 
     @Override
     public void commit() {
-        if (pending != null) {
-            store.save(collected);
-            settled = collected;
-            pending = null;
-            opening = null;
+        if (isPending()) {
+            store.save(collected.end());
+            settled = collected.end();
         }
     }
 
@@ -547,7 +454,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
 
     @Override
     public boolean isBehind() {
-        return behind;
+        return collected != null && collected.behind();
     }
 
     private AuditEvent.Builder newEvent() {

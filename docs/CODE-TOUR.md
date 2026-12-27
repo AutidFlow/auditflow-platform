@@ -260,6 +260,7 @@ the receipt. It quarantines the allowed redacted fields on permanent refusal.
 identity before the agent can advance its checkpoint.
 After successful handling, the collector claims the period it delivered at
 `/api/v1/source/coverage` and then commits its position to `CheckpointStore`.
+`CollectedPage` holds one page of the log and says which period it proves.
 Without a checkpoint it asks there whether this is a first enrollment, which
 starts at the current end of the log, or a loss, which replays what is left.
 See [coverage](SOURCES.md#coverage).
