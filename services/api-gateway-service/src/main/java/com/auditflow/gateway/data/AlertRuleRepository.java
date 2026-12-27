@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Function;
 
 /**
  * One customer's alert rules. Another customer's rule id is simply not
@@ -33,10 +34,12 @@ public class AlertRuleRepository {
             "SELECT " + AlertRuleRows.COLUMNS + " FROM alert_rules WHERE customer_id = ?";
 
     private final TenantJdbc tenant;
+    private final HeavyWork heavy;
     private final AccessLog accessLog;
 
-    public AlertRuleRepository(TenantJdbc tenant, AccessLog accessLog) {
+    public AlertRuleRepository(TenantJdbc tenant, HeavyWork heavy, AccessLog accessLog) {
         this.tenant = tenant;
+        this.heavy = heavy;
         this.accessLog = accessLog;
     }
 
@@ -77,7 +80,7 @@ public class AlertRuleRepository {
 
     /** @return false when this customer has no such rule. Never creates one: ids are ours to give out. */
     public boolean replace(AlertRule rule) {
-        return tenant.write(rule.getCustomerId(), jdbc -> {
+        return change(rule.getCustomerId(), jdbc -> {
             List<AlertRule> found = lock(jdbc, rule.getCustomerId(), rule.getRuleId());
             if (found.isEmpty()) {
                 return false;
@@ -100,7 +103,7 @@ public class AlertRuleRepository {
 
     /** @return false when this customer has no such rule */
     public boolean delete(String customerId, String ruleId) {
-        return tenant.write(customerId, jdbc -> {
+        return change(customerId, jdbc -> {
             List<AlertRule> found = lock(jdbc, customerId, ruleId);
             if (found.isEmpty()) {
                 return false;
@@ -114,6 +117,10 @@ public class AlertRuleRepository {
             }
             return true;
         });
+    }
+
+    private boolean change(String customerId, Function<JdbcOperations, Boolean> work) {
+        return heavy.changeRule(customerId, () -> tenant.write(customerId, work));
     }
 
     /** The rule as it is until this transaction ends; an unreadable one is a null in the list. */

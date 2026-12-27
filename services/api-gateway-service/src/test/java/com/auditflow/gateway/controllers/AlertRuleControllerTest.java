@@ -97,6 +97,21 @@ class AlertRuleControllerTest extends DatabaseTest {
         mockMvc.perform(as("acme", "admin", delete(RULES + "/r1"))).andExpect(status().isNotFound());
     }
 
+    /** A rule can have as many alerts as there are events. Deleting it must not touch them, not even wait for the one that is being sent. */
+    @Test
+    void deletingARuleLeavesItsAlertsAlone() throws Exception {
+        ruleOf("acme", "r1");
+        insert("alert_history", "alert_id", "a1", "customer_id", "acme", "event_id", "e1", "rule_id", "r1", "rule_name", "existing");
+        try (var sender = jdbc.getDataSource().getConnection(); var statement = sender.createStatement()) {
+            sender.setAutoCommit(false);
+            statement.execute("SELECT FROM alert_history FOR UPDATE");
+            mockMvc.perform(as("acme", "admin", delete(RULES + "/r1"))).andExpect(status().isNoContent());
+            sender.rollback();
+        }
+        mockMvc.perform(as("acme", get("/api/v1/alerts"))).andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].alertId").value("a1")).andExpect(jsonPath("$[0].ruleId").doesNotExist()).andExpect(jsonPath("$[0].ruleName").value("existing"));
+    }
+
     /** One row nobody can read, from an older version or an edit by hand, must not hide the others. */
     @Test
     void anUnreadableRuleIsSkippedAndCanBeDeleted() throws Exception {

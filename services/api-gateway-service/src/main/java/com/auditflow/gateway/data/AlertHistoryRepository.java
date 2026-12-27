@@ -27,10 +27,11 @@ public class AlertHistoryRepository {
     /**
      * The rule's name and channels are the ones it had when it fired.
      * Alerts from before those were recorded fall back to the rule as it is
-     * now, if it still exists.
+     * now, if it still exists. A deleted rule has no ID here, because there
+     * is nothing to look at any more.
      */
     private static final String SELECT = """
-            SELECT h.alert_id, h.rule_id, coalesce(h.rule_name, r.name) AS rule_name, h.event_id, h.triggered_at,
+            SELECT h.alert_id, r.rule_id, coalesce(h.rule_name, r.name) AS rule_name, h.event_id, h.triggered_at,
                    coalesce(h.channels, r.notification_channels) AS rule_channels, h.notified_channels,
                    h.delivery, h.delivered_at, h.evidence_key, h.evidence_sha256,
                    e.user_id, e.session_id, e.occurred_at, e.event_type, e.resource, e.action,

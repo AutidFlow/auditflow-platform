@@ -80,17 +80,34 @@ class SharedPoolTest extends DatabaseTest {
         assertThat(othersWaitWhileAcmeAsksFor("/api/v1/" + path + "&" + WINDOW, 200)).isLessThan(ORDINARY);
     }
 
+    /** Alerting holds the rules of a whole batch until its alerts are recorded, and a change waits for that with a connection. */
+    @Test
+    void oneCustomersRuleChangesLeaveTheOthersAConnection() throws Exception {
+        insert("alert_rules", "rule_id", "rule-1", "customer_id", "acme", "name", "Any");
+        HttpRequest change = HttpRequest.newBuilder(request("acme", "/api/v1/alert-rules/rule-1"), (name, value) -> true)
+                .header("X-Roles", "admin").header("Content-Type", "application/json")
+                .PUT(HttpRequest.BodyPublishers.ofString("{\"name\":\"Any\"}")).build();
+        var alerting = CompletableFuture.runAsync(() -> jdbc.execute(
+                "WITH held AS MATERIALIZED (SELECT FROM alert_rules FOR NO KEY UPDATE) SELECT count(*), pg_sleep(8) FROM held"));
+        assertThat(othersWaitWhileAcmeAsksFor(change, 200, 429)).isLessThan(ORDINARY);
+        alerting.join();
+    }
+
+    private Duration othersWaitWhileAcmeAsksFor(String path, Integer... expected) throws Exception {
+        return othersWaitWhileAcmeAsksFor(request("acme", path), expected);
+    }
+
     /**
      * @param expected every status that acme gets
      * @return the longest that one ordinary request of another customer took
      */
-    private Duration othersWaitWhileAcmeAsksFor(String path, Integer... expected) throws Exception {
+    private Duration othersWaitWhileAcmeAsksFor(HttpRequest asked, Integer... expected) throws Exception {
         event("e-1", "other-co", FROM.plusSeconds(60), "controls", "SOC2:CC6.1");
         AtomicBoolean enough = new AtomicBoolean();
         Set<Integer> answers = ConcurrentHashMap.newKeySet();
         List<CompletableFuture<Void>> running = new ArrayList<>();
         for (int i = 0; i < AT_ONCE; i++) {
-            running.add(askUntil(enough, answers, path));
+            running.add(askUntil(enough, answers, asked));
         }
         Duration longest = Duration.ZERO;
         try {
@@ -98,9 +115,9 @@ class SharedPoolTest extends DatabaseTest {
             for (int round = 0; round < 10; round++) {
                 for (String ordinary : List.of("/api/v1/audit-logs?" + WINDOW, "/api/v1/stats?" + WINDOW,
                         "/api/v1/reports/soc2/summary?" + WINDOW, "/api/v1/audit-logs?q=nothing&" + WINDOW)) {
-                    Instant asked = Instant.now();
+                    Instant start = Instant.now();
                     HttpResponse<String> answer = http.send(request("other-co", ordinary), HttpResponse.BodyHandlers.ofString());
-                    Duration took = Duration.between(asked, Instant.now());
+                    Duration took = Duration.between(start, Instant.now());
                     assertThat(answer.statusCode()).as(ordinary + " after " + took + ": " + answer.body()).isEqualTo(200);
                     longest = took.compareTo(longest) > 0 ? took : longest;
                 }
@@ -114,10 +131,10 @@ class SharedPoolTest extends DatabaseTest {
         return longest;
     }
 
-    private CompletableFuture<Void> askUntil(AtomicBoolean enough, Set<Integer> answers, String path) {
-        return http.sendAsync(request("acme", path), HttpResponse.BodyHandlers.ofString()).thenCompose(answer -> {
+    private CompletableFuture<Void> askUntil(AtomicBoolean enough, Set<Integer> answers, HttpRequest request) {
+        return http.sendAsync(request, HttpResponse.BodyHandlers.ofString()).thenCompose(answer -> {
             answers.add(answer.statusCode());
-            return enough.get() ? CompletableFuture.completedFuture(null) : askUntil(enough, answers, path);
+            return enough.get() ? CompletableFuture.completedFuture(null) : askUntil(enough, answers, request);
         });
     }
 

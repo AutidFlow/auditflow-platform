@@ -460,13 +460,25 @@ counts as lost for everybody who claimed it, and the rows are not disputed any m
    row. Look in the logs of the broker for a restart, a new leader or a truncation
    between the two `accepted_at`. Compare the acknowledged events of all senders around
    that time with the stored rows and with what is on the topic. If events
-   are missing, others are lost too: follow [the steps after such a
-   loss](PUBLICATION.md#a-raw-topic-that-lost-its-log).
+   are missing, others can be lost too, also of customers without a dispute. The ledger has
+   settled those claims, so nothing here shows them. [Put them on record
+   again](PUBLICATION.md#events-that-are-found-missing-later).
 2. Find out from the logs of intake and of both sources who sent the record that is
    on the topic now. Tell neither customer about the other.
-3. As the owner, set `customer_id` and `source_id` of the receipt if the record
-   is proven to be somebody's. Then delete that customer's disputed row for it. The receipt
-   now stands for the event.
+3. If the record is proven to be from a customer with a disputed row, run this as the
+   owner, with the `id` of that row and the disputed offset. Never change the receipt by hand:
+
+   ```sql
+   SELECT give_disputed_record(:id, :offset);
+   ```
+
+   The receipt then stands for the event of that customer and has its time, and the claim
+   on that offset is settled. If another customer had the receipt, their event is
+   neither stored nor on the topic. Unless their own claim is still in the ledger, the function puts
+   that event on record as lost and returns the `id` of the new row. If the receipt had no
+   time, that row concerns every period up to its arrival.
+   If the record is from the customer who has the receipt already, and they have no disputed
+   row for it, change nothing here.
 4. **Never delete a claim whose event is neither stored nor on the topic.** Nothing else
    tells its customer, and the report would read complete. Mark it as lost:
 
@@ -474,9 +486,11 @@ counts as lost for everybody who claimed it, and the rows are not disputed any m
    UPDATE accepted_batches SET lost = true, disputed = false WHERE id = :id;
    ```
 
-   Do that for the whole row, even if only some of its `offsets` are gone. The
-   count is an upper bound anyway. In doubt, treat a claim like this too.
-5. Delete a claim only if it is proven that intake never accepted such an event.
+   Do that for the whole row, even if only some of its `offsets` are gone. In doubt,
+   treat a claim like this too. A disputed row has only the offsets in dispute. The other
+   events of its batch are not in it, so if they are gone, step 1 applies to them.
+5. Delete a claim, or the row that step 3 returned, only if it is proven that intake never
+   accepted such an event.
    Then somebody else used the login of ingestion. Replace that login and every instance,
    and distrust all that the ledger got since. No customer's source is to blame.
 

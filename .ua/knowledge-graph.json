@@ -1178,7 +1178,7 @@
       "type": "file",
       "name": "HeavyWork.java",
       "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/data/HeavyWork.java",
-      "summary": "Limits simultaneous reports and dry runs, and separately summaries, statistics and searches that no index serves, so that no customer can empty the connection pool. Tells only the operator which limit refused a request.",
+      "summary": "Limits simultaneous reports and dry runs, and separately summaries, statistics and searches that no index serves, and lets a customer change one rule at a time, so that no customer can empty the connection pool. Tells only the operator which limit refused a request.",
       "tags": [
         "gateway",
         "limits",
@@ -1569,7 +1569,7 @@
       "type": "table",
       "name": "V7__alert_rule_ownership.sql",
       "filePath": "shared/common-lib/src/main/resources/db/migration/V7__alert_rule_ownership.sql",
-      "summary": "Rejects a rule ID that belongs to another customer. Preserves the customer and rule snapshot after rule deletion.",
+      "summary": "Rejects a rule ID that belongs to another customer, with a foreign key that V19 replaces. Preserves the customer and rule snapshot after rule deletion.",
       "tags": [
         "schema",
         "flyway",
@@ -1833,7 +1833,7 @@
       "type": "table",
       "name": "V19__coverage_and_recovery.sql",
       "filePath": "shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
-      "summary": "Adds source coverage spans, the private ledger of accepted events and where it begins, stored positions per topic ID, set-aside receipts, interruptions and the retention horizon, each behind row policies or functions. Replaces the indexes of the event and alert lists by ones that end with the ID.",
+      "summary": "Adds source coverage spans, the private ledger of accepted events and where it begins, stored positions per topic ID, set-aside receipts, interruptions and the retention horizon, each behind row policies or functions. Replaces the indexes of the event and alert lists by ones that end with the ID, and the foreign key from alerts to rules by a check, so that deleting a rule leaves its alerts alone.",
       "tags": [
         "schema",
         "coverage",

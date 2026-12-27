@@ -26,6 +26,10 @@ import java.util.function.Supplier;
  * serves, are normally short, so a customer gets two. They have room of their own: a download does not keep
  * anyone from a summary, nor the other way round.
  *
+ * <p>A change of a rule is short too, but it can wait for alerting, which
+ * holds the rules of a whole batch. A customer waits with one connection
+ * at most.
+ *
  * <p>Per instance of the gateway, like the pool it protects.
  */
 @Component
@@ -70,11 +74,13 @@ public class HeavyWork {
         return within(lookUpRoom, "/" + customerId, LOOK_UPS_PER_CUSTOMER, work);
     }
 
+    /** For what can wait for a lock on one of the customer's rules. */
+    public <T> T changeRule(String customerId, Supplier<T> work) {
+        return limited("a rule change/" + customerId, 1, work);
+    }
+
     private <T> T within(Semaphore room, String mine, int limit, Supplier<T> work) {
-        if (!enter(mine, limit)) {
-            throw comeBack(ownLimit);
-        }
-        try {
+        return limited(mine, limit, () -> {
             if (!room.tryAcquire()) {
                 throw comeBack(sharedLimit);
             }
@@ -83,6 +89,15 @@ public class HeavyWork {
             } finally {
                 room.release();
             }
+        });
+    }
+
+    private <T> T limited(String mine, int limit, Supplier<T> work) {
+        if (!enter(mine, limit)) {
+            throw comeBack(ownLimit);
+        }
+        try {
+            return work.get();
         } finally {
             leave(mine);
         }

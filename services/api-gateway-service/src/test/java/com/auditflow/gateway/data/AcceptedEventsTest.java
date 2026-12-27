@@ -106,7 +106,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                     "SELECT accept_replaced_topic('audit-events', '" + NEW_TOPIC + "', now())", "SELECT refresh_earliest_events()",
                     "SELECT accept_lost_log('audit-events', now())", "SELECT lose_accepted('t', 't', 0, 0, 1, now())",
                     "SELECT is_stored(1, now(), 2, now())", "SELECT note_interruption(now(), 'RECORDS_EXPIRED')",
-                    "SELECT forget_ledger()")) {
+                    "SELECT forget_ledger()", "SELECT give_disputed_record(1, 5)")) {
                 denied(db, sql);
             }
             if (!workload.equals("ingestion")) {
@@ -841,9 +841,8 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         reports("UNVERIFIED pending=1", "COMPLETE");
 
         // As in the runbook. The record that is there is proven to be the third customer's
-        jdbc.update("UPDATE set_aside_events SET customer_id = 'third', source_id = 'db-third' WHERE record_offset = 5");
-        jdbc.update("DELETE FROM accepted_batches WHERE disputed AND customer_id = 'third'");
-        jdbc.update("UPDATE accepted_batches SET lost = true, disputed = false WHERE disputed AND customer_id = 'first'");
+        assertThat(give("third", 5)).as("nobody had it").isNull();
+        jdbc.update(MARK_LOST, disputed("first"));
         for (int sweep = 0; sweep < 2; sweep++) {
             reports("INCOMPLETE lost=1", "COMPLETE");
             assertThat(report("third")).isEqualTo("INCOMPLETE setAside=1");
@@ -853,6 +852,89 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         // Nothing else tells its customer. So the row must never be deleted
         jdbc.update("DELETE FROM accepted_batches WHERE customer_id = 'first'");
         reports("COMPLETE", "COMPLETE");
+    }
+
+    /**
+     * The receipt can stand for the event of the customer that has it. When the record is given to another one, that
+     * event is lost, and its time stays where it was.
+     *
+     * @param settled whether the claim that got the receipt is settled, so that nothing but the receipt knows of it
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aRecordIsGivenToItsOwnerWithoutForgettingTheEventOfWhoeverHadIt(boolean settled) throws Exception {
+        byte[] first = theLedgerIsKept();
+        Instant early = T.minusSeconds(5400);
+        accept(login("ingestion"), covered("third"), TOPIC, "{5}", early, early);
+        setAsideDamaged(5);
+        progress(TOPIC, 6);
+        if (settled) {
+            assertThat(sweep()).isOne();
+        }
+        accept(login("ingestion"), first, TOPIC, "{5}", T, T);
+        progress(TOPIC, 6);
+        sweep();
+        reports("UNVERIFIED pending=1", "COMPLETE");
+
+        Long lost = give("first", 5);
+        if (settled) {
+            assertThat(jdbc.queryForObject("SELECT customer_id FROM accepted_batches WHERE id = ? AND lost", String.class, lost)).isEqualTo("third");
+        } else {
+            assertThat(lost).as("its own claim is still there").isNull();
+            jdbc.update(MARK_LOST, disputed("third"));
+        }
+        for (int sweep = 0; sweep < 2; sweep++) {
+            reports("INCOMPLETE setAside=1", "COMPLETE");
+            assertThat(report("first", early)).as("the time of the other customer's event").isEqualTo("COMPLETE");
+            assertThat(report("third", early)).isEqualTo("INCOMPLETE lost=1");
+            assertThat(report("third")).isEqualTo("COMPLETE");
+            sweep();
+        }
+    }
+
+    @Test
+    void anEventWithoutATimeThatLosesItsReceiptIsInEveryPeriod() throws Exception {
+        byte[] first = theLedgerIsKept();
+        accept(covered("third"), TOPIC, "{5}");
+        setAsideDamaged(5);
+        progress(TOPIC, 6);
+        assertThat(sweep()).isOne();
+        accept(first, TOPIC, "{5,6}");
+        setAsideDamaged(6);
+        accept(source("second"), TOPIC, "{6}");
+        progress(TOPIC, 7);
+        sweep();
+
+        give("first", 5);
+        assertThat(report("third")).isEqualTo("INCOMPLETE lost=1");
+        assertThat(report("third", T.minusSeconds(5400))).isEqualTo("INCOMPLETE lost=1");
+        assertThat(jdbc.queryForObject("SELECT offsets::text FROM accepted_batches WHERE id = ?", String.class, disputed("first")))
+                .as("the other position is not decided").isEqualTo("{6}");
+        reports("INCOMPLETE setAside=2", "COMPLETE");
+        assertState("22023", () -> give("first", 5));
+        assertState("22023", () -> jdbc.queryForObject("SELECT give_disputed_record(?, NULL)", Long.class, disputed("first")));
+        assertState("22023", () -> jdbc.queryForObject("SELECT give_disputed_record(-1, 6)", Long.class));
+    }
+
+    /** By the time that a dispute shows such a loss, the ledger has settled the other events that are gone. */
+    @Test
+    void anAcceptedEventThatIsFoundMissingLaterIsPutOnRecordAgain() throws Exception {
+        accept(theLedgerIsKept(), TOPIC, "{5}");
+        progress(TOPIC, 6);
+        assertThat(sweep()).isOne();
+        assertThat(jdbc.update("UPDATE accepted_batches SET lost = true WHERE customer_id = 'first'")).as("nothing is left to mark").isZero();
+        reports("COMPLETE", "COMPLETE");
+
+        // As in PUBLICATION.md
+        assertThat(jdbc.update("""
+                INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, lost)
+                SELECT p.topic, p.topic_id, p.partition, '{0}', s.customer_id, s.source_id, ?::timestamptz, ?::timestamptz, true
+                  FROM ingestion_sources s, processing_progress p
+                 WHERE s.source_id = ? AND p.topic = 'audit-events' AND p.partition = ?""", T.toString(), T.toString(), "db-first", 0)).isOne();
+        for (int sweep = 0; sweep < 2; sweep++) {
+            reports("INCOMPLETE lost=1", "COMPLETE");
+            sweep();
+        }
     }
 
     /** The entries of what was stored are settled, so the ledger no longer says whose the records are that are read again. */
@@ -916,6 +998,17 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                 ON CONFLICT DO NOTHING""", TOPIC, offset, T.toString(), TOPIC, offset, T.toString());
     }
 
+    private static final String MARK_LOST = "UPDATE accepted_batches SET lost = true, disputed = false WHERE id = ?";
+
+    private long disputed(String customer) {
+        return jdbc.queryForObject("SELECT id FROM accepted_batches WHERE disputed AND customer_id = ?", Long.class, customer);
+    }
+
+    /** The owner has proven that the disputed record is this customer's. */
+    private Long give(String customer, long offset) {
+        return jdbc.queryForObject("SELECT give_disputed_record(?, ?)", Long.class, disputed(customer), offset);
+    }
+
     private void reports(String first, String foreign) throws Exception {
         assertThat(report("first")).isEqualTo(first);
         assertThat(report("foreign")).as("somebody else").isEqualTo(foreign);
@@ -923,8 +1016,13 @@ class AcceptedEventsTest extends RuntimeLoginTest {
 
     /** The status that this customer reads, and every count that is not 0. */
     private String report(String customer) throws Exception {
+        return report(customer, T);
+    }
+
+    private String report(String customer, Instant around) throws Exception {
+        boolean early = around.isBefore(T);
         String summary = mockMvc.perform(as(customer, get("/api/v1/reports/soc2/summary"))
-                        .param("from", T.minusSeconds(3600).toString()).param("to", T.plusSeconds(3600).toString()))
+                        .param("from", T.minusSeconds(early ? 7200 : 3600).toString()).param("to", T.plusSeconds(early ? -3600 : 3600).toString()))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
         Map<String, Object> coverage = JsonPath.read(summary, "$.coverage");
         var found = new StringBuilder((String) coverage.get("status"));

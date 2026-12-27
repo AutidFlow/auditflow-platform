@@ -14,7 +14,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Collection;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -45,8 +45,7 @@ public class AlertOutbox {
     /**
      * One consumer at a time decides about a rule. Kafka keys by customer,
      * so two only meet while a partition changes hands, but then both would
-     * find no recent alert and both would page. It also holds off a delete
-     * of the rule until its alerts are in.
+     * find no recent alert and both would page.
      *
      * <p>A statement of its own, because one that waits for a lock goes on
      * with the table as it was before the wait, without the very row it
@@ -54,12 +53,6 @@ public class AlertOutbox {
      */
     private static final String LOCK_RULES =
             "SELECT customer_id, rule_id FROM alert_rules WHERE rule_id = ANY (?) ORDER BY rule_id FOR NO KEY UPDATE";
-
-    private record RuleKey(String customerId, String ruleId) {
-        static RuleKey of(Match match) {
-            return new RuleKey(match.rule().getCustomerId(), match.rule().getRuleId());
-        }
-    }
 
     /**
      * After an alert its rule is quiet for the length of the cool-down. A
@@ -74,8 +67,8 @@ public class AlertOutbox {
      * it can pick the customer's time index and walk past every alert of a
      * different rule, once for every event in the batch.
      *
-     * <p>The second lookup is for a rule that is gone: that took the rule_id
-     * off its alerts, and leaves the name to know them by.
+     * <p>The second lookup is for a rule that is gone and whose ID is another
+     * customer's now. Such an alert has no rule_id, and only the name to know it by.
      */
     static final String INSERT = """
             WITH candidates AS MATERIALIZED (
@@ -228,17 +221,19 @@ public class AlertOutbox {
         transaction.executeWithoutResult(status -> {
             // Alerting holds its rules in memory, so for up to one refresh
             // interval it can match a rule the API has already deleted. Its
-            // id would violate the foreign key and lose the record of an
-            // alert that really did fire; NULL and the name do not.
-            // An ID reused in another customer's seed still counts as deleted for the old customer.
-            Set<RuleKey> existing = new HashSet<>(jdbc.query(LOCK_RULES,
-                    (rs, i) -> new RuleKey(rs.getString("customer_id"), rs.getString("rule_id")),
-                    varchars(alerts.values().stream().map(match -> match.rule().getRuleId()).distinct())));
+            // alerts keep the ID, unless a seed gave that to another customer.
+            // The database refuses such a row, and it would lose the record of
+            // an alert that really did fire.
+            Map<String, String> owners = new HashMap<>();
+            jdbc.query(LOCK_RULES, rs -> {
+                owners.put(rs.getString("rule_id"), rs.getString("customer_id"));
+            }, varchars(alerts.values().stream().map(match -> match.rule().getRuleId()).distinct()));
             jdbc.update(INSERT,
                     varchars(alerts.keySet().stream().map(Candidate::alertId)),
                     column(alerts, match -> match.rule().getCustomerId()),
                     column(alerts, match -> match.event().getEventId()),
-                    column(alerts, match -> existing.contains(RuleKey.of(match)) ? match.rule().getRuleId() : null),
+                    column(alerts, match -> match.rule().getCustomerId().equals(
+                            owners.getOrDefault(match.rule().getRuleId(), match.rule().getCustomerId())) ? match.rule().getRuleId() : null),
                     column(alerts, match -> match.rule().getName()),
                     column(alerts, match -> AlertRuleRows.joinChannels(match.rule().getNotificationChannels())),
                     varchars(alerts.keySet().stream().map(Candidate::digest)), cooldown.toMillis());

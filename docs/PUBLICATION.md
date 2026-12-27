@@ -188,11 +188,37 @@ What this cannot find:
 - A second loss right after the command above, before anything was stored again.
   Until then only the end of the topic is compared.
 
-After such an incident stop ingestion and enrichment before more is accepted.
-Compare the retained records with the stored events. As the owner set `lost` on
-the rows of `accepted_batches` that are neither stored nor on the topic any more.
+After such an incident stop ingestion and enrichment before more is accepted, and [put
+the missing events on record](#events-that-are-found-missing-later).
 A [disputed record](RECOVERY.md#damaged-records) can be the first sign of such a loss:
 the broker gave the position of a lost record to another customer's.
+
+#### Events that are found missing later
+
+Once storage has passed a position, the ledger deletes the entry within seconds. So there
+is often no row left to mark as lost, and the report of that customer reads complete.
+
+1. Compare what all senders were told is accepted with the stored events,
+   `set_aside_events`, `event_conflicts` and the records on the topic.
+2. If a missing event still has a row in `accepted_batches` that is not `lost`, set `lost = true, disputed = false`
+   on it, as the owner.
+3. For every other missing event add a row, as the owner. The source says whose it is.
+   `at` is the time of the event. The offset does not matter any more:
+
+   ```sql
+   INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, lost)
+   SELECT p.topic, p.topic_id, p.partition, '{0}', s.customer_id, s.source_id, :'at', :'at', true
+     FROM ingestion_sources s, processing_progress p
+    WHERE s.source_id = :'source' AND p.topic = 'audit-events' AND p.partition = :partition;
+   ```
+
+   It must say `INSERT 0 1`.
+4. If you cannot find out for certain whose events are missing, tell everybody. No report on
+   a period that begins no later than the end of that UTC day is complete then, for any customer:
+
+   ```sql
+   SELECT note_interruption('<latest possible time of the loss>', 'RECORDS_EXPIRED');
+   ```
 
 Never delete a position or lower one to silence the error alone.
 

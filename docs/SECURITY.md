@@ -144,8 +144,9 @@ WHERE h.rule_id IS NOT NULL AND r.rule_id IS NULL;
 Stop the upgrade and investigate any nonzero result. Preserve the original
 records. [V7](../shared/common-lib/src/main/resources/db/migration/V7__alert_rule_ownership.sql)
 validates every live reference by customer and rule together. It fails on a
-mismatch. Deleting a rule clears only the rule ID, preserving the historical
-owner and snapshot. This syntax needs PostgreSQL 15 or later. The local
+mismatch. From V7 to V18, deleting a rule clears only the rule ID, preserving the historical
+owner and snapshot. From [V19](DATABASE.md#tables) on the ID stays too, so do not run this count there: it
+finds the alerts of deleted rules. This syntax needs PostgreSQL 15 or later. The local
 stack uses 16. Plan for the table locks during constraint validation.
 
 ## Data handling and retention
@@ -251,7 +252,8 @@ An index has them in the order of the list, down to the ID, so a page reads a fe
 even if all events of a customer have the same time. All customers together get
 `audit.database.heavy-requests` (4) of the first two and
 `audit.database.look-ups` (4) of the others. The gateway does not start unless
-both together are fewer than `AUDIT_DATABASE_POOL` (10). Beyond that a request
+both together are fewer than `AUDIT_DATABASE_POOL` (10). A customer can replace or delete
+one rule at a time, because that can wait until alerting has recorded a batch. Beyond that a request
 gets 429, and the console asks once more after two seconds. The answer is the same
 whether the customer's own limit was reached or the one for all. Only the metric
 `auditflow.gateway.refused` tells them apart, with the tag `limit`. Because the

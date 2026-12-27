@@ -118,7 +118,7 @@ limits and unavailable expressions.
 
 [EnrichedEventListener](../services/alerting-service/src/main/java/com/auditflow/alerting/recording/EnrichedEventListener.java)
 records matches through `AlertOutbox`. The tenant, rule and event determine
-the alert ID. `Match` checks the event and rule owner. V7 checks ownership
+the alert ID. `Match` checks the event and rule owner. A trigger from V19 checks ownership
 again in Postgres. V17 requires a matching canonical digest and records
 the original evidence reference. History retains the rule name and configured channels
 even after rule deletion. A match during the cooldown can be `SUPPRESSED`.

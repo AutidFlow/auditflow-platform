@@ -175,12 +175,12 @@ V19 is one transaction, so every lock lasts until its end.
 2. Then it changes `ingestion_sources`, `event_conflicts` and `retired_events`. Until the end nobody
    can read them either, so ingestion cannot check a credential. In this part it reads all events
    once, to find the earliest of each source (half a second in that measurement).
-3. Last it drops the four indexes that the new ones replace. From here to the end nobody can
-   read events or alerts.
+3. Last it drops the four indexes that the new ones replace, and the foreign key from alerts
+   to rules with its index. From here to the end nobody can read events, alerts or rules.
 
 It needs free space for the new indexes before the old ones go: about 180 bytes per
-event and per alert with IDs of 36 characters. Both tables have as many indexes afterwards as
-before, but the new ones hold the ID too. For events they took twice the space of the old ones.
+event and per alert with IDs of 36 characters. Events have as many indexes afterwards as
+before and alerts one less, but the new ones hold the ID too. For events they took twice the space of the old ones.
 
 ### Tables
 
@@ -209,7 +209,13 @@ before, but the new ones hold the ID too. For events they took twice the space o
   removes settled rows with `settle_accepted_batches`. Rows marked `lost`
   stay, and so does the disclosure. A row marked `disputed` claims a set-aside
   record that is or may be another customer's, or came long after its receipt. It stays until
-  [somebody has decided](RECOVERY.md#damaged-records).
+  [somebody has decided](RECOVERY.md#damaged-records). The owner does that with
+  `give_disputed_record`, which moves the receipt and keeps the event of whoever had it as lost.
+- `alert_history.rule_id` stays when the rule is deleted. Taking it off every alert of a rule, as
+  before V19, could take longer than any request may, and alerting waited for it. There is no foreign key any more. A trigger
+  refuses an alert with the rule of another customer, and every query looks up a rule
+  by its customer and ID. The API leaves out the ID of a deleted rule. Alerts of
+  rules that were deleted before V19 have none.
 - `ledger_starts` has the first position on record in each partition of a raw
   topic. From there on `accepted_batches` names everybody who lost something, and
   a position without a row is stored, or was accepted from nobody, or intake is about to

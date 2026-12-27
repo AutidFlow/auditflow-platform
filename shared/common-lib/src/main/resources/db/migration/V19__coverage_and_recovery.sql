@@ -617,6 +617,53 @@ BEGIN
     DELETE FROM ${flyway:defaultSchema}.ledger_starts;
 END $$;
 
+-- For the owner, once the record at a disputed position is proven to be of the customer
+-- who made this claim. The receipt is theirs then, with the time of their event. The
+-- event of whoever had the receipt is neither stored nor on the topic. If their own claim is
+-- settled, only the receipt knows of it, so it goes on record as lost. Without a time it can be
+-- from any time up to its arrival. Intake needs seconds for an entry, so an hour is ample.
+-- Returns the ID of that entry, or null if there is none.
+CREATE FUNCTION ${flyway:defaultSchema}.give_disputed_record(claim_id bigint, at_offset bigint)
+RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    claim ${flyway:defaultSchema}.accepted_batches%ROWTYPE;
+    receipt ${flyway:defaultSchema}.set_aside_events%ROWTYPE;
+    lost_id bigint;
+BEGIN
+    LOCK TABLE ${flyway:defaultSchema}.accepted_batches, ${flyway:defaultSchema}.set_aside_events IN SHARE ROW EXCLUSIVE MODE;
+    SELECT * INTO claim FROM ${flyway:defaultSchema}.accepted_batches b
+        WHERE b.id = claim_id AND b.disputed AND at_offset = ANY (b.offsets);
+    SELECT * INTO receipt FROM ${flyway:defaultSchema}.set_aside_events s
+        WHERE s.consumer = 'enrichment' AND s.topic = claim.topic AND s.topic_id = claim.topic_id AND s.partition = claim.partition
+          AND s.record_offset = at_offset AND s.log_lost_at = 'infinity' AND s.event_id IS NULL;
+    IF receipt.topic IS NULL THEN
+        RAISE EXCEPTION 'no such dispute' USING ERRCODE = '22023';
+    END IF;
+    IF receipt.customer_id IS NOT NULL AND NOT EXISTS (SELECT FROM ${flyway:defaultSchema}.accepted_batches b
+            WHERE b.topic = receipt.topic AND b.topic_id = receipt.topic_id AND b.partition = receipt.partition
+              AND at_offset = ANY (b.offsets) AND NOT b.lost
+              AND b.customer_id = receipt.customer_id AND b.source_id = receipt.source_id
+              AND CASE WHEN b.earliest = b.latest THEN b.earliest END IS NOT DISTINCT FROM receipt.occurred_at) THEN
+        INSERT INTO ${flyway:defaultSchema}.accepted_batches
+            (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at, lost)
+            VALUES (receipt.topic, receipt.topic_id, receipt.partition, ARRAY[at_offset], receipt.customer_id, receipt.source_id,
+                    coalesce(receipt.occurred_at, 'epoch'), coalesce(receipt.occurred_at, receipt.recorded_at + interval '1 hour'),
+                    receipt.recorded_at, true)
+            RETURNING id INTO lost_id;
+    END IF;
+    UPDATE ${flyway:defaultSchema}.set_aside_events s
+       SET customer_id = claim.customer_id, source_id = claim.source_id,
+           occurred_at = CASE WHEN claim.earliest = claim.latest THEN claim.earliest END
+     WHERE s.consumer = 'enrichment' AND s.topic = receipt.topic AND s.topic_id = receipt.topic_id
+       AND s.partition = receipt.partition AND s.record_offset = at_offset AND s.log_lost_at = 'infinity';
+    IF cardinality(claim.offsets) = 1 THEN
+        DELETE FROM ${flyway:defaultSchema}.accepted_batches b WHERE b.id = claim_id;
+    ELSE
+        UPDATE ${flyway:defaultSchema}.accepted_batches b SET offsets = array_remove(b.offsets, at_offset) WHERE b.id = claim_id;
+    END IF;
+    RETURN lost_id;
+END $$;
+
 -- Mark accepted events in a range of positions as lost, unless they are stored.
 -- Only a part of a batch may be. Split it. Returns how many events that is.
 CREATE FUNCTION ${flyway:defaultSchema}.lose_accepted(
@@ -790,6 +837,7 @@ REVOKE ALL ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, 
     ${flyway:defaultSchema}.settle_accepted_batches(integer),
     ${flyway:defaultSchema}.outstanding_events(text, timestamptz, timestamptz),
     ${flyway:defaultSchema}.note_interruption(timestamptz, text), ${flyway:defaultSchema}.forget_ledger(),
+    ${flyway:defaultSchema}.give_disputed_record(bigint, bigint),
     ${flyway:defaultSchema}.record_expired_records(text, text, integer, bigint, timestamptz),
     ${flyway:defaultSchema}.accept_replaced_topic(text, text, timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.record_accepted_batch(
@@ -915,8 +963,26 @@ ALTER TABLE ${flyway:defaultSchema}.processing_confirmed ENABLE ROW LEVEL SECURI
 CREATE POLICY pipeline ON ${flyway:defaultSchema}.processing_confirmed FOR SELECT
     TO auditflow_enrichment, auditflow_reconciliation USING (true);
 
--- Last, because this stops readers too until the end of the migration
-DROP INDEX ${flyway:defaultSchema}.idx_audit_events_customer_occurred, ${flyway:defaultSchema}.idx_audit_events_customer_user,
+-- Last, because this stops readers too until the end of the migration.
+-- A rule can have as many alerts as there are events. The foreign key took its ID off
+-- each of them when it was deleted, while the rule was locked for alerting, which all
+-- customers share. Now they keep the ID. That it is not another customer's is
+-- checked when they are recorded. No reader takes a rule without its customer.
+ALTER TABLE ${flyway:defaultSchema}.alert_history DROP CONSTRAINT alert_history_customer_rule_fkey;
+CREATE FUNCTION ${flyway:defaultSchema}.check_alert_rules() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF EXISTS (SELECT FROM recorded a JOIN ${flyway:defaultSchema}.alert_rules r ON r.rule_id = a.rule_id
+               WHERE r.customer_id <> a.customer_id) THEN
+        RAISE EXCEPTION 'the rule is of another customer' USING ERRCODE = '23503';
+    END IF;
+    RETURN NULL;
+END $$;
+REVOKE ALL ON FUNCTION ${flyway:defaultSchema}.check_alert_rules() FROM PUBLIC;
+CREATE TRIGGER own_rules AFTER INSERT ON ${flyway:defaultSchema}.alert_history
+    REFERENCING NEW TABLE AS recorded FOR EACH STATEMENT EXECUTE FUNCTION ${flyway:defaultSchema}.check_alert_rules();
+DROP INDEX ${flyway:defaultSchema}.idx_alert_history_rule_id,
+    ${flyway:defaultSchema}.idx_audit_events_customer_occurred, ${flyway:defaultSchema}.idx_audit_events_customer_user,
     ${flyway:defaultSchema}.idx_alert_history_customer_triggered, ${flyway:defaultSchema}.idx_alert_history_customer_rule;
 
 CREATE FUNCTION ${flyway:defaultSchema}.auditflow_require_schema_19(active_schema name)

@@ -304,10 +304,9 @@ class SchemaTest extends DatabaseTest {
 
         assertThat(indexes).doesNotContain("idx_audit_events_customer_id", "idx_alert_history_customer_id",
                         "idx_audit_events_customer_occurred", "idx_audit_events_customer_user",
-                        "idx_alert_history_customer_triggered", "idx_alert_history_customer_rule")
+                        "idx_alert_history_customer_triggered", "idx_alert_history_customer_rule", "idx_alert_history_rule_id")
                 .contains("idx_audit_events_newest", "idx_alert_history_newest")
-                .as("retention deletes by time across all customers").contains("idx_audit_events_occurred_at")
-                .as("for ON DELETE SET NULL").contains("idx_alert_history_rule_id");
+                .as("retention deletes by time across all customers").contains("idx_audit_events_occurred_at");
     }
 
     private static Map<String, Object> count(String dimension, String value) {
