@@ -133,6 +133,10 @@ class GuestAuthenticationTest extends DatabaseTest {
                     "record_offset", customer.length(), "customer_id", customer, "event_id", "e-1",
                     "occurred_at", now.minusSeconds(120), "broker_at", now.minusSeconds(120));
         }
+        accepted("other-co", "{1}", now.minusSeconds(120), now.minusSeconds(120), true);
+        accepted(CUSTOMER, "{2,3}", now, now, false);
+        insert("event_conflicts", "customer_id", "other-co", "event_id", "e-1", "evidence_key", "customer_id=other-co/1",
+                "evidence_sha256", "a".repeat(64), "occurred_at", now.minusSeconds(120));
         event("e-1", CUSTOMER, now.minusSeconds(120), "controls", "SOC2:CC6.1");
         insert("retention_horizon", "purged_before", now.minusSeconds(900));
 
@@ -141,11 +145,15 @@ class GuestAuthenticationTest extends DatabaseTest {
                             .param("from", now.minusSeconds(600).toString()).param("to", now.minusSeconds(60).toString()))
                     .andExpect(status().isOk())
                     .andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                    .andExpect(jsonPath("$.coverage.pendingCount").value(0))
+                    .andExpect(jsonPath("$.coverage.lostCount").value(0))
+                    .andExpect(jsonPath("$.coverage.conflictCount").value(0))
                     .andExpect(jsonPath("$.coverage.sources[*].sourceId").value(contains(CUSTOMER + "-db")));
         }
         mockMvc.perform(get("/api/v1/reports/soc2").header(VIEW, "analyst").param("format", "text"))
                 .andExpect(status().isOk())
                 .andExpect(content().string(containsString("Coverage: INCOMPLETE")))
+                .andExpect(content().string(containsString("Accepted events not stored yet: up to 2\n")))
                 .andExpect(content().string(not(containsString("other-co"))));
     }
 

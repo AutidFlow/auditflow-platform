@@ -84,7 +84,7 @@ public class ReportController {
         try {
             reports.write(customerId, wanted, window.from(), window.to(), csv ? Format.CSV : Format.TEXT,
                     coverage -> {
-                        // a file with no rows has nowhere else to say it
+                        // before anyone opens the file
                         String suffix = !csv ? ".txt" : coverage == Status.COMPLETE ? ".csv"
                                 : "-" + coverage.name().toLowerCase(Locale.ROOT) + ".csv";
                         response.setHeader(HttpHeaders.CONTENT_DISPOSITION, attachment(wanted, customerId, window.from(), suffix));

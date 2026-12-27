@@ -19,9 +19,10 @@ const SOC2: ReportSummary = {
   coverage: COVERED,
 };
 const BROKEN: ReportCoverage = {
-  status: 'INCOMPLETE', confirmedThrough: '2026-09-02T06:30:00Z', processedThrough: '2026-09-09T10:15:00Z', expiredBefore: '2026-09-01T12:00:00Z',
-  setAside: 2, setAsideUndated: 1, interruptions: [{ to: '2026-09-09T00:00:00Z', reason: 'UNATTRIBUTED_RECORD' }],
-  interruptionCount: 3, sourceCount: 5,
+  status: 'INCOMPLETE', confirmedThrough: '2026-09-02T06:30:00Z', expiredBefore: '2026-09-01T12:00:00Z',
+  pendingCount: 1200, lostCount: 4, setAside: 2, setAsideUndated: 1, conflictCount: 3, conflictsUndated: 5,
+  interruptions: [{ to: '2026-09-09T00:00:00Z', reason: 'TOPIC_REPLACED' }],
+  interruptionCount: 3, gapCount: 23, sourceCount: 5,
   sources: [
     { sourceId: 'orders-db', kind: 'mysql', status: 'INCOMPLETE', coveredFrom: '2026-09-01T00:00:00Z', coveredThrough: '2026-09-08T00:00:00Z',
       gaps: [{ from: '2026-09-02T06:30:00Z', to: '2026-09-03T18:45:00Z', reason: 'CHECKPOINT_LOST' },
@@ -89,11 +90,14 @@ describe('reports', () => {
     expect(coverage).toHaveTextContent('Incomplete');
     expect(coverage).toHaveTextContent('Activity is known to be missing from this period.');
     expect(coverage).toHaveTextContent(/Confirmed through Sep 2, 2026, 06:30:00 AM UTC/);
-    expect(coverage).toHaveTextContent(/Accepted events processed through Sep 9, 2026, 10:15:00 AM UTC/);
+    expect(coverage).toHaveTextContent('Accepted events not stored yet: up to 1,200');
+    expect(coverage).toHaveTextContent('Accepted events lost before they were stored: up to 4');
+    expect(coverage).toHaveTextContent('Left out because another event has the same ID: 3');
+    expect(coverage).toHaveTextContent('Left out for the same reason at an unknown time, possibly in this period: 5');
     expect(coverage).toHaveTextContent('2 events were set aside and are not stored');
     expect(coverage).toHaveTextContent('1 event without a readable time was set aside');
     expect(coverage).toHaveTextContent(/before Sep 1, 2026, 12:00:00 PM UTC may have been removed/);
-    expect(coverage).toHaveTextContent('a record that nobody could attribute was set aside in this deployment');
+    expect(coverage).toHaveTextContent(/Any time up to Sep 9, 2026, 12:00:00 AM UTC: the queue of accepted records was replaced, perhaps before all of them were stored/);
     expect(coverage).toHaveTextContent('2 more interruptions are not listed');
     const [, gap, restarted, unconfirmed] = within(within(coverage).getByRole('table', { name: 'Collection gaps' })).getAllByRole('row');
     expect(gap).toHaveTextContent(/^orders-dbSep 2, 2026, 06:30:00 AM UTCSep 3, 2026, 06:45:00 PM UTCThe collector lost its place$/);
@@ -110,13 +114,16 @@ describe('reports', () => {
     renderApp('/reports', {
       'GET /api/v1/reports': () => jsonResponse(FRAMEWORKS),
       'GET /api/v1/reports/SOC2/summary': () => jsonResponse({ ...SOC2, coverage: {
-        ...COVERED, status: 'UNVERIFIED', confirmedThrough: null, processedThrough: null, sources: [], sourceCount: 0 } }),
+        ...COVERED, status: 'UNVERIFIED', confirmedThrough: null, sources: [], sourceCount: 0 } }),
     });
     const coverage = await screen.findByRole('region', { name: 'Coverage' });
     expect(coverage).toHaveTextContent('Unverified');
     expect(coverage).toHaveTextContent('Nothing proves that this period was fully collected');
     expect(coverage).toHaveTextContent('No part of this period is confirmed');
-    expect(coverage).toHaveTextContent('Nothing confirms how far accepted events are processed');
+    expect(coverage).toHaveTextContent('Accepted events not stored yet: 0');
+    expect(coverage).toHaveTextContent('Accepted events lost before they were stored: 0');
+    expect(coverage).toHaveTextContent('Left out because another event has the same ID: 0');
+    expect(coverage).not.toHaveTextContent('unknown time');
     expect(coverage).toHaveTextContent('No source was enrolled in this period');
     expect(within(coverage).queryByRole('table')).toBeNull();
   });

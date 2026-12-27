@@ -32,7 +32,6 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 /**
  * What a customer hands their auditor: every event in a period that is
@@ -93,11 +92,11 @@ public class EvidenceReports {
                         layout.start(customerId, framework, summary);
                         Map<String, Long> byControl = new HashMap<>();
                         long events = lines(jdbc, customerId, framework, from, to, layout, byControl);
-                        Map<String, Long> counted = summary.controls().stream().filter(control -> control.events() != 0)
-                                .collect(Collectors.toMap(ControlCount::id, ControlCount::events));
-                        if (events != summary.events() || !byControl.equals(counted)) {
-                            log.error("{} report for {} from {} to {}: {} events {}, but the counts say {} {}",
-                                    framework.id(), customerId, from, to, events, byControl, summary.events(), counted);
+                        summary.controls().forEach(control -> byControl.merge(control.id(), -control.events(), Long::sum));
+                        long disagree = byControl.values().stream().filter(difference -> difference != 0).count();
+                        if (events != summary.events() || disagree > 0) {
+                            log.error("{} report for {} from {} to {}: {} events, but the counts say {}; controls that disagree: {}",
+                                    framework.id(), customerId, from, to, events, summary.events(), disagree);
                             throw new IllegalStateException("a report's lines disagree with its totals");
                         }
                         layout.end(events);

@@ -1,28 +1,27 @@
-import type { CoverageStatus, ReportCoverage } from '../api/types';
+import type { CoverageStatus, GapReason, InterruptionReason, ReportCoverage } from '../api/types';
 import { formatDateTime, humanize } from '../util/format';
 
 const MEANING: Record<CoverageStatus, string> = {
   COMPLETE: 'Every source active in this period covered all of it, and everything accepted is stored.',
-  UNVERIFIED: 'Nothing proves that this period was fully collected. Activity may be missing.',
+  UNVERIFIED: 'Nothing proves that this period was fully collected and stored. Activity may be missing.',
   INCOMPLETE: 'Activity is known to be missing from this period.',
 };
 const BADGE: Record<CoverageStatus, string> = { COMPLETE: 'badge-low', UNVERIFIED: 'badge-warn', INCOMPLETE: 'badge-critical' };
 
-/** Keep in step with reason() in the gateway's TextLayout. */
-const REASONS: Record<string, string> = {
+/** The same words as in the gateway's Reasons, which ReportCoverageTest checks. */
+const REASONS: Record<GapReason | InterruptionReason, string> = {
   CHECKPOINT_LOST: 'The collector lost its place',
   LOG_REPLACED: 'The database log was replaced',
   RECORDING_OFF: 'The database restarted, or its log was off or could not be checked',
   EVENTS_REFUSED: 'Events were refused',
   LEDGER_BEHIND: 'The collector’s confirmation is missing here, for example after a backup was restored',
   RECORDS_EXPIRED: 'accepted records expired before they were stored',
-  UNATTRIBUTED_RECORD: 'a record that nobody could attribute was set aside in this deployment',
+  TOPIC_REPLACED: 'the queue of accepted records was replaced, perhaps before all of them were stored',
 };
 
 /** What the report can prove about its own period. The status is always a word, never a colour alone. */
 export default function Coverage({ coverage }: { coverage: ReportCoverage }) {
   const gaps = coverage.sources.flatMap((source) => source.gaps.map((gap) => ({ ...gap, sourceId: source.sourceId })));
-  const gapCount = coverage.sources.reduce((sum, source) => sum + source.gapCount, 0);
   return (
     <section aria-labelledby="coverage-title">
       <div className="card-title">
@@ -33,21 +32,25 @@ export default function Coverage({ coverage }: { coverage: ReportCoverage }) {
       <ul>
         <li>{coverage.confirmedThrough
           ? <>Confirmed through <Utc at={coverage.confirmedThrough} /></> : 'No part of this period is confirmed'}</li>
-        <li>{coverage.processedThrough
-          ? <>Accepted events processed through <Utc at={coverage.processedThrough} /></> : 'Nothing confirms how far accepted events are processed'}</li>
+        <li>Accepted events not stored yet: {atMost(coverage.pendingCount)}</li>
+        <li>Accepted events lost before they were stored: {atMost(coverage.lostCount)}</li>
         <li>{events(coverage.setAside)} set aside and {coverage.setAside === 1 ? 'is' : 'are'} not stored</li>
         {coverage.setAsideUndated > 0 && (
           <li>{events(coverage.setAsideUndated, ' without a readable time')} set aside, possibly from this period</li>
+        )}
+        <li>Left out because another event has the same ID: {coverage.conflictCount.toLocaleString()}</li>
+        {coverage.conflictsUndated > 0 && (
+          <li>Left out for the same reason at an unknown time, possibly in this period: {coverage.conflictsUndated.toLocaleString()}</li>
         )}
         {coverage.expiredBefore && (
           <li>Past retention: evidence from before <Utc at={coverage.expiredBefore} /> may have been removed</li>
         )}
         {coverage.interruptions.map(({ to, reason }) => (
-          <li key={to + reason}>Any time up to <Utc at={to} />: {REASONS[reason] ?? reason}</li>
+          <li key={to + reason}>Any time up to <Utc at={to} />: {inWords(reason)}</li>
         ))}
         <NotListed count={coverage.interruptionCount - coverage.interruptions.length} what="interruptions" />
         {coverage.sourceCount === 0 && <li>No source was enrolled in this period</li>}
-        <NotListed count={gapCount - gaps.length} what="gaps" />
+        <NotListed count={coverage.gapCount - gaps.length} what="gaps" />
         <NotListed count={coverage.sourceCount - coverage.sources.length} what="sources" />
       </ul>
       {gaps.length > 0 && (
@@ -62,7 +65,7 @@ export default function Coverage({ coverage }: { coverage: ReportCoverage }) {
                   <th scope="row"><code>{gap.sourceId}</code></th>
                   <td><Utc at={gap.from} /></td>
                   <td><Utc at={gap.to} /></td>
-                  <td>{REASONS[gap.reason] ?? gap.reason}</td>
+                  <td>{inWords(gap.reason)}</td>
                 </tr>
               ))}
             </tbody>
@@ -91,6 +94,15 @@ export default function Coverage({ coverage }: { coverage: ReportCoverage }) {
       )}
     </section>
   );
+}
+
+/** A page that is still open can meet a gateway that knows more reasons. */
+function inWords(reason: GapReason | InterruptionReason): string {
+  return REASONS[reason] ?? reason;
+}
+
+function atMost(count: number) {
+  return count === 0 ? '0' : `up to ${count.toLocaleString()}`;
 }
 
 function events(count: number, which = '') {
