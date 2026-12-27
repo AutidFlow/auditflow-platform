@@ -108,19 +108,21 @@ final class StatementClassifier {
     private static final Pattern CANNOT_ACT_LATER = Pattern.compile("^[ (]*(?:CREATE|ALTER) (?:OR REPLACE |TEMPORARY |IGNORE "
             + "|UNIQUE |FULLTEXT |SPATIAL |UNDO |ALGORITHM ?= ?\\w+ |SQL SECURITY \\w+ |JSON |RELATIONAL |DUALITY |MATERIALIZED |" + DEFINER + ")*+(?:TABLE|INDEX|VIEW"
             + "|USER|ROLE|DATABASE|SCHEMA|SERVER|TABLESPACE|LOGFILE|INSTANCE|RESOURCE|REFERENCE)\\b", Pattern.CASE_INSENSITIVE);
-    /** These can carry data and read a setting, but they neither run the one nor change the other. */
+    /**
+     * These can carry data and read a setting, but they neither run the one nor change the other. A trigger or function
+     * cannot run it either. A procedure can, so CALL is not here.
+     */
     private static final Set<String> CANNOT_SILENCE = Set.of((
-            "ANALYZE BEGIN CALL CHECK CHECKSUM COMMIT DELETE DESC DESCRIBE DO DROP EXPLAIN FLUSH GRANT HANDLER HELP INSERT KILL "
+            "ANALYZE BEGIN CHECK CHECKSUM COMMIT DELETE DESC DESCRIBE DO DROP EXPLAIN FLUSH GRANT HANDLER HELP INSERT KILL "
             + "LOAD LOCK OPTIMIZE RELEASE RENAME REPAIR REPLACE REVOKE ROLLBACK SAVEPOINT SELECT SHOW START TABLE TRUNCATE "
             + "UNLOCK UPDATE USE VALUES WITH").split(" "));
-    private static final String TO_DATA = "@(?:[\\p{L}\\p{N}_$.]+|`[^`]+`) ?:?= ?\\?";
-    private static final Pattern SETS_OWN_VARIABLES = Pattern.compile("SET " + TO_DATA + "(?: ?, ?" + TO_DATA + ")*+ ?",
-            Pattern.CASE_INSENSITIVE);
+    /** A procedure can run what is in a variable. SET is not harmless anyway. */
+    private static final Pattern KEEPS_IN_VARIABLE = Pattern.compile(":=|\\bINTO ?@", Pattern.CASE_INSENSITIVE);
     /**
-     * What ends in another place for the server than for {@link SqlRedactor}. Any control character makes a comment of
-     * two dashes. In some character sets a quote or backslash can be the second half of the character before it.
+     * What ends in another place for the server than for {@link SqlRedactor}. In some character sets a space is not
+     * ASCII, and a quote or backslash can be the second half of the character before it.
      */
-    private static final Pattern OTHER_BOUNDARY = Pattern.compile("--[^\\x00-\\x7e]|[^\\x00-\\x7f](?:`|\\\\+['\"])");
+    private static final Pattern OTHER_BOUNDARY = Pattern.compile("--[^\\x00-\\x7f]|[^\\x00-\\x7f](?:`|\\\\+['\"])");
     private static final Pattern ANOTHER_STATEMENT = Pattern.compile(";[\\s;]*+\\S");
     /** A digit in front is the version in an executable comment. */
     private static final String WORD = "(?<![A-Za-z_$])";
@@ -176,7 +178,8 @@ final class StatementClassifier {
             worst = worst.or(judge(part, certain));
         }
         if (!bounded || query.length() > SqlRedactor.MAX_LENGTH) {
-            worst = worst.or(judgeUnseen(statement, worst.verb, executable));
+            boolean open = executable || !bounded && !onlyFirst(statement, worst.verb);
+            worst = worst.or(judgeUnseen(statement, worst.verb, open));
         } else if (statement.indexOf('"') >= 0) {
             // with ANSI_QUOTES, which any session can set, "general_log" is a name and not a string
             worst = worst.or(judge(SqlRedactor.MYSQL.redact(statement.replace('"', '`')), certain));
@@ -225,14 +228,28 @@ final class StatementClassifier {
      *                still is, because nothing before it can be a string
      */
     private static boolean provenHarmless(String statement, boolean bounded, boolean executable) {
-        return !executable && (bounded || !ANOTHER_STATEMENT.matcher(statement).find())
-                && !SqlRedactor.MYSQL.anyStatement(statement, redacted -> canSilence(redacted, bounded));
+        return !executable && (bounded || !ANOTHER_STATEMENT.matcher(statement).find() && statement.indexOf('@') < 0)
+                && !SqlRedactor.MYSQL.anyStatement(statement, redacted -> !redacted.isEmpty() && canSilence(redacted, bounded));
+    }
+
+    /**
+     * Whether what is visible of a long statement shows no sign of leaving the log. MySQL cannot search one in another
+     * character set for a name with accents, and most of those are a picture that somebody stores.
+     */
+    static boolean startsHarmless(String visible) {
+        return !SqlRedactor.MYSQL.inspect(visible).executableComment()
+                && !SqlRedactor.MYSQL.anyStatement(visible, redacted -> canSilence(redacted, false));
     }
 
     private static boolean canSilence(String redacted, boolean bounded) {
         String code = redacted.replaceAll("`[^`]*`", "`");
-        return !redacted.isEmpty() && !CANNOT_SILENCE.contains(verb(code, false))
-                && !(bounded && (SETS_OWN_VARIABLES.matcher(redacted).matches() || CANNOT_ACT_LATER.matcher(code).find()));
+        return CANNOT_SILENCE.contains(verb(code, false)) ? KEEPS_IN_VARIABLE.matcher(code).find()
+                : !bounded || !CANNOT_ACT_LATER.matcher(code).find();
+    }
+
+    /** Whether a verb that is certain to be the first rules out everything else, because no other statement follows. */
+    private static boolean onlyFirst(String statement, String verb) {
+        return CANNOT_SILENCE.contains(verb) && !ANOTHER_STATEMENT.matcher(statement).find();
     }
 
     /** Whether a statement that nobody has the end of can turn out to define a routine, trigger or event. */
@@ -267,16 +284,17 @@ final class StatementClassifier {
      * Padding beyond {@link SqlRedactor#MAX_LENGTH} or an ambiguous quote
      * can hide the part that matters. Search the original, including strings
      * and comments, but return only a classification and the known verb.
-     * With an executable comment, not even that is what the server runs.
+     *
+     * @param open whether the verb rules nothing out, as with an executable comment
      */
-    private static Judgement judgeUnseen(String statement, String verb, boolean executable) {
-        if (couldContain(statement, LOGGING_WORD, executable || CHANGES_LOGGING.contains(verb))) {
+    private static Judgement judgeUnseen(String statement, String verb, boolean open) {
+        if (couldContain(statement, LOGGING_WORD, open || CHANGES_LOGGING.contains(verb))) {
             return new Judgement(Kind.AUDITING, verb);
         }
-        if (executable && (PERMISSION_WORD.matcher(statement).find() || inOrder(statement, CHANGES, ACCOUNT))) {
+        if (open && (PERMISSION_WORD.matcher(statement).find() || inOrder(statement, CHANGES, ACCOUNT))) {
             return new Judgement(Kind.PERMISSION, verb);
         }
-        boolean export = couldContain(statement, EXPORT_WORD, executable || !CANNOT_EXPORT.contains(verb));
+        boolean export = couldContain(statement, EXPORT_WORD, open || !CANNOT_EXPORT.contains(verb));
         return new Judgement(export ? Kind.EXPORT : Kind.ORDINARY, verb);
     }
 

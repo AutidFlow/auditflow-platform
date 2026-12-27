@@ -85,6 +85,16 @@ class SqlRedactorTest {
                 .isEqualTo("SELECT ? UNION SELECT ? FROM payments");
     }
 
+    /** MySQL takes any control character for the space that has to follow the dashes. */
+    @Test
+    void aControlCharacterAfterTheDashesStartsAComment() {
+        for (String control : List.of("\u0001", "\t", "\u007f")) {
+            String sql = "SELECT 1 --" + control + "'ana\nFROM payments -- '";
+            assertThat(MYSQL.redact(sql)).isEqualTo("SELECT ? FROM payments");
+            assertThat(ANY.redact(sql)).isEqualTo("SELECT ? FROM payments");
+        }
+    }
+
     /** To MySQL this is five minus minus one; to Postgres the rest of the line is a comment. */
     @Test
     void whatServersDisagreeOnNeitherLeaksNorVanishes() {

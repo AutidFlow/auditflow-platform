@@ -1321,7 +1321,7 @@ class CoverageTest {
             acme.restart();
             acme.poll();
             assertThat(delivered).as("each statement is evidence").filteredOn(event -> event.customer.equals("acme")
-                    && event.action.equals("AUDIT_CONFIG_CHANGE") && !event.query.startsWith("PREPARE")
+                    && event.action.equals("AUDIT_CONFIG_CHANGE") && !event.query.startsWith("PREPARE") && !event.query.startsWith("SET @s")
                     && !event.query.startsWith("general_log")).hasSize(forms.size());
             assertThat(acme.received("hidden_marker")).isEmpty();
             assertThat(acme.received("visible_marker")).hasSize(1);
@@ -1508,6 +1508,27 @@ class CoverageTest {
             assertThat(acme.spans()).hasSize(2);
             assertGap(acme.spans(), 1, "RECORDING_OFF", up, up);
         }
+    }
+
+    /** Neither name is UTF-8 here, so MySQL cannot search for them. A picture is not UTF-8 either. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
+            "true  | false | SET @padding = '%s', sql_l\u00f6g_off = 1",
+            "true  | false | SET @padding = '%s', t\u00eeme_zone = '-03:00'",
+            "true  | true  | CREATE PROCEDURE shop.leave() SET @padding = '%s', sql_l\u00f6g_off = 1",
+            "false | false | INSERT INTO shop.pictures VALUES (_binary'\u00ff\\'; CREATE EVENT; SET \u00f6 %s')"})
+    void aLongStatementThatNobodyCanReadIsHarmlessOnlyIfItsStartIs(boolean hidden, boolean lasting, String statement) throws Exception {
+        acme.poll();
+        try (var db = DriverManager.getConnection(acme.root.getUrl() + "?characterEncoding=ISO-8859-1", "agent", "read-only");
+             var session = db.createStatement()) {
+            session.execute(statement.formatted("x".repeat(15 << 20)));
+        } catch (SQLException refused) {
+            // it is in the log all the same
+        }
+        acme.poll();
+        assertThat(acme.reasons()).isEqualTo(hidden ? List.of("FIRST_ENROLLMENT", "RECORDING_OFF") : List.of("FIRST_ENROLLMENT"));
+        assertThat(acme.saved()).contains("\"lasting\":" + lasting, "\"zonedLasting\":" + lasting);
+        assertThat(acme.saved().matches("(?s).*\"zonedRun\":[^n].*")).isEqualTo(hidden);
     }
 
     /** With log_raw, everything that a client sends at once is one row. */

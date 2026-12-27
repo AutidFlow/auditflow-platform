@@ -36,7 +36,7 @@ import java.util.function.Predicate;
  */
 public enum SqlRedactor {
 
-    /** As MySQL and MariaDB read it: {@code #} starts a comment, {@code --} only does so before a space. */
+    /** As MySQL and MariaDB read it: {@code #} starts a comment, {@code --} only does so before a space or control character. */
     MYSQL,
 
     /**
@@ -168,7 +168,7 @@ public enum SqlRedactor {
                 return i + 2;
             }
             if (c == '-' && next == '-') {
-                boolean commentToEveryone = i + 2 >= sql.length() || sql.charAt(i + 2) <= ' ';
+                boolean commentToEveryone = i + 2 >= sql.length() || sql.charAt(i + 2) <= ' ' || sql.charAt(i + 2) == '\u007f';
                 if (commentToEveryone || SqlRedactor.this == ANY) {
                     return lineComment(i, !commentToEveryone);
                 }

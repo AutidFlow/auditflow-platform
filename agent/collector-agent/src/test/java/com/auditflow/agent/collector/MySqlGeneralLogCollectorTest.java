@@ -116,6 +116,10 @@ class MySqlGeneralLogCollectorTest {
                 // the last byte of a character can be a quote or a backslash in the character set of the session
                 "SELECT 1 AS `\u4f60`` ; SET sql_log_off=1 -- `", "SELECT '\u4f60\\\\' , ' ; SET sql_log_off=1 -- '",
                 "USE `\ufffd`; SET sql_log_off=1 -- `",
+                // a routine can run what it is given, and the log does not show it
+                "CALL sys.execute_prepared_stmt('SET sql_log_off=1')", "SET @v = 'SET sql_log_off=1'", "SELECT 'SET sql_log_off=1' INTO @v",
+                "SELECT 1, 'SET sql_log_off=1' INTO @a, @v FROM t", "SELECT id, @v := 'SET sql_log_off=1' FROM t",
+                "INSERT INTO t SELECT @v:='SET sql_log_off=1'", "SELECT 'it\\'s', 'SET sql_log_off=1' INTO @a, @v",
                 "SET @a = 1" + ", @a = 1".repeat(400) + ", sql_log_off = 1", "SELECT " + "1, ".repeat(900) + "1; SET sql_log_off=1")) {
             var finding = StatementClassifier.classify(statement, Cut.NO).orElseThrow();
             assertThat(finding.silence()).as(statement).isTrue();
@@ -141,7 +145,7 @@ class MySqlGeneralLogCollectorTest {
                 "INSERT INTO notes VALUES (\"" + typed + "\")", "REPLACE INTO notes VALUES (" + quoted + ")",
                 "INSERT INTO notes VALUES ('it\\'s about sql_log_off, C:\\\\')", "INSERT INTO `\u540d` VALUES ('sql_log_off')",
                 "WITH a AS (SELECT 1) SELECT * FROM notes WHERE body LIKE " + quoted, "DELETE FROM notes WHERE body = " + quoted,
-                "CALL add_note(" + quoted + ")", "SET @note = " + quoted + ", @`b` := 1", "(SELECT " + quoted + " FROM t)",
+                "(SELECT " + quoted + " FROM t)",
                 "SELECT 1; INSERT INTO notes VALUES (" + quoted + ")", "SELECT @@sql_log_off, t.a FROM t",
                 "INSERT INTO settings SELECT @@session.sql_log_off", "CREATE TABLE t (a INT COMMENT " + quoted + ")",
                 "SELECT /* sql_log_off */ 1 FROM t", "EXPLAIN SELECT " + quoted + " FROM t")) {
@@ -151,6 +155,20 @@ class MySqlGeneralLogCollectorTest {
         }
         assertThat(StatementClassifier.classify("SHOW VARIABLES LIKE 'sql_log_off'", Cut.NO)).isEmpty();
         assertThat(StatementClassifier.classify("SELECT @@sql_log_off", Cut.NO)).isEmpty();
+    }
+
+    /** Everything after the quote is a string to {@link com.auditflow.common.sql.SqlRedactor}, and code to MySQL. */
+    @ParameterizedTest
+    @ValueSource(strings = {"--\u007f'\n%s -- '", "--\ufffd'\n%s -- '", "SELECT 'a\\'; %s -- '", "SELECT 1 AS `\u4f60``; %s -- `"})
+    void whatCannotBeReadWithCertaintyRulesNothingOut(String hidden) {
+        for (String statement : List.of("DROP USER a", "REVOKE ALL ON *.* FROM a")) {
+            assertThat(StatementClassifier.classify(hidden.formatted(statement), Cut.NO).orElseThrow().type())
+                    .isEqualTo(EventType.PERMISSION_CHANGE);
+        }
+        assertThat(StatementClassifier.classify(hidden.formatted("TRUNCATE mysql.general_log"), Cut.NO).orElseThrow().action())
+                .isEqualTo("AUDIT_CONFIG_CHANGE");
+        assertThat(StatementClassifier.classify("INSERT INTO notes VALUES ('it\\'s about GRANT and general_log')", Cut.NO)
+                .orElseThrow().type()).isEqualTo(EventType.DATABASE_QUERY);
     }
 
     @Test
