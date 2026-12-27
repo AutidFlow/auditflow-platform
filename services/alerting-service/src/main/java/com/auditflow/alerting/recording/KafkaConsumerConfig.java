@@ -3,6 +3,7 @@ package com.auditflow.alerting.recording;
 import com.auditflow.common.kafka.AuditDeadLetters;
 import com.auditflow.common.kafka.KafkaConnection;
 import com.auditflow.common.kafka.KafkaRetries;
+import com.auditflow.common.kafka.TopicAdmin;
 import com.auditflow.common.model.AuditEvent;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
@@ -77,10 +78,17 @@ class KafkaConsumerConfig {
     }
 
     @Bean
+    TopicAdmin enrichedTopicAdmin(KafkaConnection kafka) {
+        return new TopicAdmin(kafka, Duration.ofSeconds(5));
+    }
+
+    @Bean
     DefaultErrorHandler enrichedEventErrorHandler(
             ProducerFactory<Object, Object> deadLetterProducerFactory,
             JdbcTemplate jdbc,
+            TopicAdmin enrichedTopicAdmin,
             MeterRegistry meterRegistry,
+            @Value("${audit.alerting.enriched-topic}") String enrichedTopic,
             @Value("${audit.alerting.dead-letter-topic}") String deadLetterTopic,
             @Value("${audit.alerting.delivery-timeout}") Duration deliveryTimeout,
             @Value("${audit.alerting.retry.initial-interval}") Duration initialInterval,
@@ -92,7 +100,7 @@ class KafkaConsumerConfig {
         // in order and an operator can find the record.
         AuditDeadLetters deadLetters = new AuditDeadLetters(
                 new KafkaTemplate<>(deadLetterProducerFactory), deadLetterTopic, deliveryTimeout,
-                jdbc, "alerting", () -> "", record -> { }, meterRegistry);
+                jdbc, "alerting", () -> topicId(enrichedTopicAdmin, enrichedTopic), record -> { }, meterRegistry);
 
         // An alarm in the infra repo reads this counter: any non-zero minute
         // means events nobody checked against the rules.
@@ -112,6 +120,15 @@ class KafkaConsumerConfig {
         // everyone else on the partition would wait them out.
         handler.addNotRetryableExceptions(DataIntegrityViolationException.class);
         return handler;
+    }
+
+    /** A topic that was created again gives the positions of its receipts to other events. */
+    private static String topicId(TopicAdmin broker, String topic) {
+        String id = TopicAdmin.id(broker.describe(topic));
+        if (id == null) {
+            throw new KafkaRetries.Held("The broker gives topics no ID");
+        }
+        return id;
     }
 
     @Bean

@@ -95,6 +95,8 @@ transaction that stores the events, and resumes from there.
 `ProcessingConfirmer` gives operators the time through which everything accepted
 is accounted for, and sweeps settled entries from the ledger. `RawTopic` knows
 the ID of the topic, and nothing is stored from another one of the same name.
+It also asks the broker whether its log still holds what was stored. Reports
+wait for that answer.
 See [resuming from storage](PUBLICATION.md#resuming-from-storage)
 and `ProcessingRecoveryIntegrationTest`.
 

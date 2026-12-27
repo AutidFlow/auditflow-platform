@@ -201,6 +201,8 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
         // A finished transaction leaves '' as the customer. It must never match a row.
         assertThatThrownBy(() -> db.update(SET_ASIDE, workload, "audit-events", 9, "", "same"))
                 .isInstanceOf(DataIntegrityViolationException.class);
+        assertThatThrownBy(() -> db.update("INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, broker_at)"
+                + " VALUES (?, 'audit-events', '', 0, 9, now())", workload)).as("of which topic").isInstanceOf(DataIntegrityViolationException.class);
 
         assertThat(jdbc.queryForList("SELECT customer_id FROM set_aside_events ORDER BY record_offset", String.class))
                 .containsExactly("first", null);
@@ -268,7 +270,7 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
     @Test
     void storedProgressAndTheConfirmedTimeOnlyMoveForward() {
         var writer = login("enrichment");
-        String progress = "SELECT record_processing_progress('audit-events', '" + TOPIC_ID + "', 3, ?)";
+        String progress = "SELECT record_processing_progress('audit-events', '" + TOPIC_ID + "', 3, ?, NULL, NULL)";
         assertThat(writer.queryForObject(progress, Long.class, 10L)).isEqualTo(10);
         assertThat(writer.queryForObject(progress, Long.class, 4L)).as("a worker that lost the partition").isEqualTo(10);
         assertThat(writer.queryForObject("SELECT next_offset FROM processing_progress WHERE topic = 'audit-events'"
@@ -281,9 +283,9 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
         assertThat(jdbc.queryForObject("SELECT through > now() - interval '6 minutes' FROM processing_confirmed", Boolean.class)).isTrue();
 
         for (String sql : new String[]{"SELECT confirm_processing(now() + interval '1 minute')", "SELECT confirm_processing(NULL)",
-                "SELECT confirm_processing('-infinity')", "SELECT record_processing_progress('audit-events', '" + TOPIC_ID + "', 3, -1)",
-                "SELECT record_processing_progress('audit-events', '', 3, 11)",
-                "SELECT record_processing_progress('audit-events', NULL, 3, 11)"}) {
+                "SELECT confirm_processing('-infinity')", "SELECT record_processing_progress('audit-events', '" + TOPIC_ID + "', 3, -1, NULL, NULL)",
+                "SELECT record_processing_progress('audit-events', '', 3, 11, NULL, NULL)",
+                "SELECT record_processing_progress('audit-events', NULL, 3, 11, NULL, NULL)"}) {
             assertThatThrownBy(() -> writer.execute(sql)).as(sql).isInstanceOf(DataAccessException.class);
         }
         for (String sql : new String[]{"UPDATE processing_progress SET next_offset = 0", "DELETE FROM processing_progress",
@@ -313,7 +315,7 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
         for (String workload : new String[]{"gateway", "guest", "ingestion", "alerting", "reconciliation"}) {
             var db = login(workload);
             denied(db, "SELECT * FROM processing_progress");
-            denied(db, "SELECT record_processing_progress('t', '" + TOPIC_ID + "', 0, 1)");
+            denied(db, "SELECT record_processing_progress('t', '" + TOPIC_ID + "', 0, 1, NULL, NULL)");
             denied(db, "SELECT confirm_processing(now())");
         }
     }

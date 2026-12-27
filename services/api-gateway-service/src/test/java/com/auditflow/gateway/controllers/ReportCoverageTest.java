@@ -252,6 +252,10 @@ class ReportCoverageTest extends DatabaseTest {
         summary("acme").andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty());
 
         insert("processing_progress", "topic", "audit-events", "topic_id", "a".repeat(22), "partition", 0, "next_offset", 6);
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("UNVERIFIED")) // the log may not be the one that was stored
+                .andExpect(jsonPath("$.coverage.pendingCount").value(4));
+
+        jdbc.update("UPDATE processing_progress SET verified_at = clock_timestamp()");
         summary("acme").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
                 .andExpect(jsonPath("$.coverage.pendingCount").value(0));
     }
@@ -348,7 +352,7 @@ class ReportCoverageTest extends DatabaseTest {
         source("other-co-api", "other-co", "api", BEFORE, null);
         List<String> before = everyFormat("acme");
         String topic = "b".repeat(22);
-        jdbc.queryForObject("SELECT record_processing_progress('audit-events', ?, 0, 1)", Long.class, topic);
+        jdbc.queryForObject("SELECT record_processing_progress('audit-events', ?, 0, 1, NULL, NULL)", Long.class, topic);
         jdbc.query("""
                 SELECT record_accepted_batch(sha256(convert_to(token, 'UTF8')), 'audit-events', ?, 0, '{1}', ?::timestamptz, ?::timestamptz)
                 FROM issue_ingestion_credential('other-co-api')""", row -> { }, topic, day(20).toString(), day(20).toString());

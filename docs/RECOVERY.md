@@ -83,8 +83,8 @@ sent nothing sees no difference.
 
 1. Leave ingestion and the collectors running. Kafka keeps what they accept
    for the retention of the raw topic, seven days by default. That is the
-   time you have. The exception is a raw topic that was recreated or lost
-   data: [settle that first](PUBLICATION.md#a-recreated-raw-topic).
+   time you have. The exception is a raw topic that [was recreated](PUBLICATION.md#a-recreated-raw-topic)
+   or [lost its log](PUBLICATION.md#a-raw-topic-that-lost-its-log): settle that first.
 2. Fix the cause and start enrichment. If the object store is down, keep
    enrichment stopped until it is back. Otherwise it sets events aside one by one.
 3. Wait until `through` passes the time of the start.

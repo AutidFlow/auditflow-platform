@@ -25,6 +25,10 @@ import java.util.Map;
  * is kept until it is reached. The time is for operators and in no report,
  * because it moves with everybody's traffic.
  *
+ * <p>Each time it also has every position compared with the broker's log.
+ * Reports wait for that: an accepted event is pending until it is stored
+ * and this has found the log intact since.
+ *
  * <p>It also empties the ledger of accepted events behind storage. No
  * report waits for that.
  *
@@ -56,12 +60,13 @@ class ProcessingConfirmer {
                 .register(registry);
     }
 
-    @Scheduled(fixedDelayString = "${audit.enrichment.confirm-interval:5s}")
+    @Scheduled(fixedDelayString = "${audit.enrichment.confirm-interval:1s}")
     synchronized void confirm() {
         try {
+            Timestamp now = jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class);
+            RawTopic.Ends ends = progress.verify(now);
             if (pending == null) {
-                Timestamp now = jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class);
-                pending = new Snapshot(now, topic.ends());
+                pending = new Snapshot(now, ends);
             }
             // Asked after the ends. If it is the same topic now, they were its ends.
             String topicId = topic.id();
@@ -76,7 +81,7 @@ class ProcessingConfirmer {
     }
 
     /** In small transactions, because intake writes there and reports read there. */
-    @Scheduled(fixedDelayString = "${audit.enrichment.confirm-interval:5s}")
+    @Scheduled(fixedDelayString = "${audit.enrichment.confirm-interval:1s}")
     void sweep() {
         try {
             int swept;
@@ -95,23 +100,16 @@ class ProcessingConfirmer {
     }
 
     private boolean confirmed(Snapshot snapshot, String topicId) {
-        Map<Integer, Long> stored = progress.stored(topicId);
-        Map<Integer, Long> ends = snapshot.ends().offsets();
+        Map<Integer, RawTopic.Position> stored = progress.stored(topicId);
         if (!topicId.equals(snapshot.ends().topicId())) {
             throw new KafkaRetries.Held("The topic was replaced meanwhile");
         }
-        if (isAhead(stored, ends) && isAhead(stored, topic.ends().offsets())) {
-            throw new KafkaRetries.Held("Storage is beyond the end of " + topic.name());
-        }
-        if (isAhead(ends, stored)) {
+        // A partition without a position is at the start
+        if (snapshot.ends().offsets().entrySet().stream().anyMatch(end -> end.getValue()
+                > (stored.containsKey(end.getKey()) ? stored.get(end.getKey()).next() : 0))) {
             return false;
         }
         jdbc.queryForObject("SELECT confirm_processing(?)", Timestamp.class, snapshot.taken());
         return true;
-    }
-
-    /** Whether any partition is further in the first than in the second. One that is absent is at the start. */
-    private static boolean isAhead(Map<Integer, Long> first, Map<Integer, Long> second) {
-        return first.entrySet().stream().anyMatch(entry -> entry.getValue() > second.getOrDefault(entry.getKey(), 0L));
     }
 }

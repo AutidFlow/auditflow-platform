@@ -7,6 +7,7 @@ import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.model.EventPrivacy;
 import com.auditflow.common.model.Identifiers;
 import org.apache.kafka.clients.consumer.Consumer;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
 import org.apache.kafka.common.TopicPartition;
@@ -85,7 +86,7 @@ public final class Replay {
 
     private static String replay(KafkaConnection kafka, String topic, String customer, boolean execute) {
         var producers = kafka.evidenceProducer(PATIENCE);
-        try (Consumer<String, byte[]> letters = kafka.reader()) {
+        try (Consumer<String, byte[]> letters = kafka.reader(Map.of(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest"))) {
             List<TopicPartition> partitions = letters.partitionsFor(topic + ".DLT").stream()
                     .map(info -> new TopicPartition(info.topic(), info.partition())).toList();
             letters.assign(partitions);

@@ -245,7 +245,8 @@ notifications and failed deliveries. Quotas and concurrency limits apply per
 instance. Size the total database connection budget across replicas. Never
 infer complete delivery from a green liveness probe. Create alarms for
 `auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed`,
-`auditflow.enrichment.disputed` and `auditflow.enrichment.topic.replaced`. Each one means that
+`auditflow.enrichment.disputed`, `auditflow.enrichment.topic.replaced` and
+`auditflow.enrichment.log.lost`. Each one means that
 [somebody has to act](RECOVERY.md#damaged-records).
 
 Customers share raw partitions, so a backlog from one of them can delay the
@@ -256,19 +257,26 @@ through which the deployment has stored everything is closed to customers.
 ### What a loss tells other customers
 
 Normally nothing. Intake records whose event is at which position before it
-answers, so events that expire or were on a replaced topic are reported to the
-customers who sent them. Every other report stays the same byte for byte.
+answers, so events that expire, were on a replaced topic or on a log that the
+broker lost are reported to the customers who sent them. Every other report stays the same byte for byte.
 
 The exception is a loss that the ledger cannot rule out for anybody. Then every
 customer is told that some accepted records are missing, and no report on an
 earlier period is complete. Otherwise one would say complete without proof. This
-happens in two cases:
+happens in three cases:
 
 - Events from before this ledger, or that a restored ledger has forgotten, have
   expired or were on a replaced topic.
 - A topic is [replaced](PUBLICATION.md#a-recreated-raw-topic) and one of its partitions never got an accepted event.
   Nothing shows since when the ledger covers that partition, so this also
   happens **without any loss**. It is likely with few customers.
+- The broker [lost the log](PUBLICATION.md#a-raw-topic-that-lost-its-log) of a
+  partition before enrichment had stored anything there that the ledger knows.
+
+Until the owner accepts a lost log, new events only stay pending, and only the
+customers who sent them see that. One loss can stay hidden: that of records which
+enrichment had not reached yet, on a topic that kept its ID. The runbook says
+what to do after one.
 
 The entry names nobody: it has a reason and the end of a UTC day, and no
 customer, count, position or time of arrival. Losses for the same reason on one

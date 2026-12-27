@@ -37,6 +37,8 @@ import java.util.function.Supplier;
  * It is inserted first and committed last, with the dead letter in between: a receipt
  * without a dead letter cannot exist, and without a database nothing is set aside.
  * After a crash in between, the record comes again and leaves a second, equal dead letter.
+ * If the receipt at its position is of another record, neither passes for the other: the
+ * offset is held.
  *
  * <p>The receipt of a damaged record goes to the customer it was accepted from, or
  * else to the one its key names. It then names no event. If nobody can tell, or
@@ -65,8 +67,7 @@ public final class AuditDeadLetters {
 
     /**
      * @param consumer    whose receipts these are, {@code enrichment} or {@code alerting}
-     * @param topicId     of the raw topic that the record at hand is from. Empty for any other topic:
-     *                    intake's ledger knows only the raw one.
+     * @param topicId     of the topic that the record at hand is from
      * @param withReceipt what else to write in the receipt's transaction
      */
     public AuditDeadLetters(KafkaTemplate<Object, Object> template, String topic, Duration timeout,
@@ -92,11 +93,12 @@ public final class AuditDeadLetters {
                 && record.value() instanceof AuditEvent event && key.equals(event.getCustomerId()) ? event : null;
         AuditEvent replayable = proven != null && Identifiers.isValid(proven.getEventId())
                 && (proven.getSourceId() == null || Identifiers.isValid(proven.getSourceId())) ? EventPrivacy.minimize(proven) : null;
+        String from = topicId.get();
         Owner owner = transaction.execute(status -> {
-            Owner found = proven == null ? ownerOfDamaged(record)
+            Owner found = proven == null ? ownerOfDamaged(record, from)
                     : new Owner(proven.getCustomerId(), validOrNull(proven.getEventId()), validOrNull(proven.getSourceId()),
                             timeOrNull(proven.getTimestamp()));
-            insertReceipt(record, found, replayable == null ? null : EvidenceJson.sourceDigest(replayable));
+            insertReceipt(record, from, found, replayable == null ? null : EvidenceJson.sourceDigest(replayable));
             withReceipt.accept(record);
             publish(record, replayable, found.customer());
             return found;
@@ -108,25 +110,33 @@ public final class AuditDeadLetters {
         }
     }
 
-    private Owner ownerOfDamaged(ConsumerRecord<?, ?> record) {
-        List<Owner> accepted = topicId.get().isEmpty() ? List.of() : jdbc.query(
+    private Owner ownerOfDamaged(ConsumerRecord<?, ?> record, String from) {
+        // Intake's ledger knows only the raw topic
+        List<Owner> accepted = !consumer.equals("enrichment") ? List.of() : jdbc.query(
                 "SELECT customer_id, source_id, occurred_at FROM accepted_event(?, ?, ?, ?)",
                 (row, i) -> new Owner(row.getString(1), null, row.getString(2), row.getString(3)),
-                record.topic(), topicId.get(), record.partition(), record.offset());
+                record.topic(), from, record.partition(), record.offset());
         return accepted.isEmpty() ? new Owner(record.key() instanceof String key ? validOrNull(key) : null, null, null, null)
                 : accepted.get(0);
     }
 
-    private void insertReceipt(ConsumerRecord<?, ?> record, Owner owner, String digest) {
-        jdbc.update("""
+    private void insertReceipt(ConsumerRecord<?, ?> record, String from, Owner owner, String digest) {
+        // Negative when the record has none
+        String sentAt = record.timestamp() < 0 ? null : timeOrNull(Instant.ofEpochMilli(record.timestamp()));
+        int inserted = jdbc.update("""
                 INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset,
                                               customer_id, event_id, source_id, source_sha256, occurred_at, broker_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, coalesce(?::timestamptz, clock_timestamp()))
                 ON CONFLICT DO NOTHING
-                """, consumer, record.topic(), topicId.get(), record.partition(), record.offset(),
-                owner.customer(), owner.event(), owner.source(), digest, owner.occurredAt(),
-                // Negative when the record has none
-                record.timestamp() < 0 ? null : timeOrNull(Instant.ofEpochMilli(record.timestamp())));
+                """, consumer, record.topic(), from, record.partition(), record.offset(),
+                owner.customer(), owner.event(), owner.source(), digest, owner.occurredAt(), sentAt);
+        if (inserted == 0 && !Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT is_receipt_of(?, ?, ?, ?, ?, ?, ?, ?::timestamptz)", Boolean.class, consumer, record.topic(), from,
+                record.partition(), record.offset(), owner.customer(), owner.event(), sentAt))) {
+            log.error("The receipt at {}-{}@{} is of another record. Holding the offset",
+                    record.topic(), record.partition(), record.offset());
+            throw new KafkaRetries.Held("The receipt is of another record");
+        }
     }
 
     private static String validOrNull(String id) {

@@ -87,10 +87,11 @@ audit:
       multiplier: 2.0
       max-interval: 8s
       max-retries: 8
-    # How often to publish the time through which everything accepted is
-    # stored or set aside, for operators, and to empty the ledger of accepted
-    # events behind storage.
-    confirm-interval: 5s
+    # How often to compare what is stored with the broker's log, to publish the
+    # time through which everything accepted is stored or set aside, for
+    # operators, and to empty the ledger of accepted events behind storage.
+    # A stored event stays pending in reports until the next comparison.
+    confirm-interval: 1s
   storage:
     s3:
       bucket: ${AUDIT_S3_BUCKET:auditflow-events}

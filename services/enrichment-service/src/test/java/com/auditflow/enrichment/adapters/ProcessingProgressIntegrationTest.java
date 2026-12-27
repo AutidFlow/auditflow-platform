@@ -5,8 +5,11 @@ import com.auditflow.common.kafka.KafkaConnection;
 import com.auditflow.common.kafka.KafkaRetries;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.enrichment.TestDatabase;
+import com.auditflow.enrichment.adapters.RawTopic.Position;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
+import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.apache.kafka.common.record.TimestampType;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -18,6 +21,7 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
@@ -47,7 +51,7 @@ class ProcessingProgressIntegrationTest {
         stale.passed(records(0, 0, 1, 2));
         current.passed(records(0, 3, 4, 5));
         stale.passed(records(0, 1, 2, 3));
-        assertThat(current.stored(TOPIC)).isEqualTo(Map.of(0, 6L));
+        assertThat(current.stored(TOPIC)).isEqualTo(Map.of(0, new Position(6, 4, 1005L)));
 
         // The database is restored while the stale one still holds a batch
         owner.update("UPDATE processing_progress SET next_offset = 2 WHERE topic = 'raw'");
@@ -55,7 +59,7 @@ class ProcessingProgressIntegrationTest {
         // Neither partition of a batch passes without the other
         assertThatExceptionOfType(KafkaRetries.Held.class).isThrownBy(() -> stale.passed(
                 List.of(records(0, 2).get(0), records(1, 5).get(0))));
-        assertThat(current.stored(TOPIC)).isEqualTo(Map.of(0, 2L));
+        assertThat(current.stored(TOPIC)).isEqualTo(Map.of(0, new Position(2, 4, 1005L)));
     }
 
     @Test
@@ -73,7 +77,7 @@ class ProcessingProgressIntegrationTest {
 
         storage.writeEvidence(evidence, () -> progress.passed(records(7, 0)));
         assertThat(owner.queryForObject("SELECT count(*) FROM audit_events", Integer.class)).isOne();
-        assertThat(progress.stored(TOPIC)).containsEntry(7, 1L);
+        assertThat(progress.stored(TOPIC)).containsEntry(7, new Position(1, 4, 1000L));
     }
 
     @Test
@@ -90,7 +94,7 @@ class ProcessingProgressIntegrationTest {
         owner.queryForList("SELECT accept_replaced_topic('replaced', ?, clock_timestamp())", ANOTHER);
         // A batch of the old one that was still on its way. The container holds it like any outage.
         assertThatThrownBy(() -> before.passed(records(0, 3))).matches(KafkaRetries::mustHold);
-        assertThat(after.follow(ANOTHER)).isEqualTo(Map.of(0, 0L));
+        assertThat(after.follow(ANOTHER)).isEqualTo(Map.of(0, new Position(0, null, null)));
     }
 
     /** With a topic already followed, so nothing here asks a broker. */
@@ -102,6 +106,7 @@ class ProcessingProgressIntegrationTest {
     }
 
     private static List<ConsumerRecord<String, String>> records(int partition, long... offsets) {
-        return Arrays.stream(offsets).mapToObj(offset -> new ConsumerRecord<>("raw", partition, offset, "acme", "")).toList();
+        return Arrays.stream(offsets).mapToObj(offset -> new ConsumerRecord<>("raw", partition, offset, 1000 + offset,
+                TimestampType.CREATE_TIME, 0, 0, "acme", "", new RecordHeaders(), Optional.of(4))).toList();
     }
 }
