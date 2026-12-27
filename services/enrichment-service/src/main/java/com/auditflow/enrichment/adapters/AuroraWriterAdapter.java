@@ -5,7 +5,6 @@ import com.auditflow.common.json.EvidenceJson;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.model.ComplianceControl;
 import com.auditflow.enrichment.adapters.EvidenceBatch.Line;
-import com.auditflow.enrichment.processors.RiskTable;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
@@ -25,7 +24,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeMap;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -88,7 +86,7 @@ public class AuroraWriterAdapter implements StorageSink {
             Column.of("tags", "jsonb", event -> AuditJson.mapper().writeValueAsString(event.getTags())),
             new Column("evidence_key", "text", Line::key),
             new Column("evidence_sha256", "text", Line::sha256),
-            new Column("source_sha256", "text", line -> sourceDigest(line.event())));
+            new Column("source_sha256", "text", line -> EvidenceJson.sourceDigest(line.event())));
 
     private static final List<Column> COLUMNS =
             Stream.concat(FROM_THE_SOURCE.stream(), ADDED_HERE.stream()).toList();
@@ -109,7 +107,7 @@ public class AuroraWriterAdapter implements StorageSink {
     private static final String COMPARE = """
             WITH compared AS (
                 SELECT sent.customer_id, sent.event_id, sent.source_id, sent.occurred_at,
-                       sent.evidence_key, sent.evidence_sha256,
+                       sent.evidence_key, sent.evidence_sha256, sent.source_sha256,
                        stored.evidence_key AS canonical_key, stored.evidence_sha256 AS canonical_sha256,
                        (stored.evidence_sha256 = sent.evidence_sha256
                         OR stored.source_sha256 = sent.source_sha256) IS TRUE AS equivalent
@@ -127,9 +125,9 @@ public class AuroraWriterAdapter implements StorageSink {
                 FROM compared WHERE equivalent ORDER BY customer_id, event_id, evidence_key, evidence_sha256
                 ON CONFLICT DO NOTHING
             )
-            INSERT INTO event_conflicts (customer_id, event_id, source_id, occurred_at,
+            INSERT INTO event_conflicts (customer_id, event_id, source_id, source_sha256, occurred_at,
                                          evidence_key, evidence_sha256, canonical_key, canonical_sha256)
-            SELECT customer_id, event_id, source_id, occurred_at,
+            SELECT customer_id, event_id, source_id, source_sha256, occurred_at,
                    evidence_key, evidence_sha256, canonical_key, canonical_sha256
             FROM compared WHERE NOT equivalent ORDER BY customer_id, event_id, evidence_key, evidence_sha256
             ON CONFLICT DO NOTHING
@@ -207,17 +205,6 @@ public class AuroraWriterAdapter implements StorageSink {
             }
             statement.setBytes(5, payload.toByteArray());
         });
-    }
-
-    /** Ordered, minimized source fields. Preserve nanoseconds even when the queryable time is rounded. */
-    private static String sourceDigest(AuditEvent event) {
-        Map<String, String> tags = new TreeMap<>(event.getTags());
-        tags.remove(RiskTable.REASON);
-        return EvidenceJson.sha256(AuditJson.mapper().writeValueAsBytes(new Object[]{
-                event.getCustomerId(), event.getEventId(), event.getSourceId(), event.getUserId(), event.getSessionId(),
-                event.isArrivalTimestamp() ? null : event.getTimestamp(), event.getType(), event.getResource(),
-                event.getAction(), event.getIpAddress(), event.getUserAgent(), event.getLocation(), event.getQuery(), tags
-        }));
     }
 
     /** One array per column, in the order {@link #BATCH} names them. */

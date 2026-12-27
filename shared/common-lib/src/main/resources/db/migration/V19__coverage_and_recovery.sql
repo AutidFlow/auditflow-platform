@@ -133,6 +133,7 @@ CREATE TABLE ${flyway:defaultSchema}.set_aside_events (
     customer_id varchar(64) CHECK (customer_id ~ '^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,63}$'),
     event_id varchar(64),
     source_id varchar(64),
+    source_sha256 text CHECK (source_sha256 ~ '^[0-9a-f]{64}$'), -- as in audit_events, if the event was readable
     occurred_at timestamptz,
     broker_at timestamptz NOT NULL,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -141,7 +142,8 @@ CREATE TABLE ${flyway:defaultSchema}.set_aside_events (
 CREATE INDEX set_aside_events_customer ON ${flyway:defaultSchema}.set_aside_events (customer_id)
     WHERE customer_id IS NOT NULL;
 REVOKE ALL ON ${flyway:defaultSchema}.set_aside_events FROM PUBLIC;
-GRANT INSERT (consumer, topic, topic_id, partition, record_offset, customer_id, event_id, source_id, occurred_at, broker_at)
+GRANT INSERT (consumer, topic, topic_id, partition, record_offset, customer_id, event_id, source_id, source_sha256,
+              occurred_at, broker_at)
     ON ${flyway:defaultSchema}.set_aside_events TO auditflow_enrichment, auditflow_alerting;
 CREATE POLICY enrichment_capture ON ${flyway:defaultSchema}.set_aside_events FOR INSERT
     TO auditflow_enrichment WITH CHECK (consumer = 'enrichment');
@@ -234,6 +236,7 @@ CREATE TABLE ${flyway:defaultSchema}.accepted_batches (
     latest timestamptz NOT NULL,
     accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     lost boolean NOT NULL DEFAULT false,
+    disputed boolean NOT NULL DEFAULT false, -- another customer claims these positions too
     CHECK (latest >= earliest)
 );
 CREATE INDEX accepted_batches_position
@@ -241,6 +244,20 @@ CREATE INDEX accepted_batches_position
 CREATE INDEX accepted_batches_period ON ${flyway:defaultSchema}.accepted_batches (customer_id, latest);
 REVOKE ALL ON ${flyway:defaultSchema}.accepted_batches FROM PUBLIC;
 ALTER TABLE ${flyway:defaultSchema}.accepted_batches ENABLE ROW LEVEL SECURITY;
+
+-- The first position on record in each partition. From there on, what is not in
+-- accepted_batches was accepted from nobody. Before it, and in a partition
+-- without a row, it can be anybody's. A restored backup does not know what it
+-- has forgotten, so its owner deletes these rows before enrichment starts.
+CREATE TABLE ${flyway:defaultSchema}.ledger_starts (
+    topic varchar(249) NOT NULL,
+    topic_id varchar(22) NOT NULL,
+    partition integer NOT NULL,
+    ledgered_from bigint NOT NULL,
+    PRIMARY KEY (topic, topic_id, partition)
+);
+REVOKE ALL ON ${flyway:defaultSchema}.ledger_starts FROM PUBLIC;
+ALTER TABLE ${flyway:defaultSchema}.ledger_starts ENABLE ROW LEVEL SECURITY;
 
 -- A source can deliver what happened before it was enrolled. Empty: nothing did.
 ALTER TABLE ${flyway:defaultSchema}.ingestion_sources ADD COLUMN earliest_event_at timestamptz;
@@ -286,6 +303,7 @@ CREATE FUNCTION ${flyway:defaultSchema}.record_accepted_batch(
 DECLARE
     tenant text;
     source text;
+    first_offset bigint := (SELECT min(o) FROM unnest(at_offsets) o);
 BEGIN
     -- Without an ID a broker says AAAAAAAAAAAAAAAAAAAAAA
     IF (cardinality(at_offsets) BETWEEN 1 AND 500 AND 0 <= ALL (at_offsets)
@@ -302,50 +320,78 @@ BEGIN
         (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest)
         VALUES (to_topic, to_topic_id, to_partition, ARRAY(SELECT DISTINCT o FROM unnest(at_offsets) o ORDER BY o),
                 tenant, source, earliest_event, latest_event);
+    -- Look first. An upsert locks the row even when it changes nothing, and intake would queue for it.
+    IF NOT EXISTS (SELECT FROM ${flyway:defaultSchema}.ledger_starts l WHERE l.topic = to_topic AND l.topic_id = to_topic_id
+                   AND l.partition = to_partition AND l.ledgered_from <= first_offset) THEN
+        INSERT INTO ${flyway:defaultSchema}.ledger_starts AS l VALUES (to_topic, to_topic_id, to_partition, first_offset)
+        ON CONFLICT (topic, topic_id, partition) DO UPDATE SET ledgered_from = least(l.ledgered_from, EXCLUDED.ledgered_from);
+    END IF;
     UPDATE ${flyway:defaultSchema}.ingestion_sources s SET earliest_event_at = earliest_event
         WHERE s.source_id = source AND earliest_event < least(s.enrolled_at, s.earliest_event_at);
 END $$;
 
--- Whose an unreadable record is. The time is known only if its whole batch has one.
+-- Whose an unreadable record is. The time is known only if its whole batch has
+-- one. No row: nobody claims it. A row of nulls: more than one customer does.
 CREATE FUNCTION ${flyway:defaultSchema}.accepted_event(
     from_topic text, from_topic_id text, from_partition integer, at_offset bigint
 ) RETURNS TABLE (customer_id varchar, source_id varchar, occurred_at timestamptz)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-    SELECT b.customer_id, b.source_id, CASE WHEN b.earliest = b.latest THEN b.earliest END
+    SELECT CASE WHEN count(DISTINCT b.customer_id) = 1 THEN min(b.customer_id) END::varchar,
+           CASE WHEN count(DISTINCT b.customer_id) = 1 THEN min(b.source_id) END::varchar,
+           CASE WHEN count(DISTINCT b.customer_id) = 1 AND min(b.earliest) = max(b.latest) THEN min(b.earliest) END
     FROM ${flyway:defaultSchema}.accepted_batches b
     WHERE b.topic = from_topic AND b.topic_id = from_topic_id AND b.partition = from_partition AND NOT b.lost
       AND b.last_offset >= at_offset AND at_offset = ANY (b.offsets)
-    ORDER BY b.last_offset LIMIT 1
+    HAVING count(*) > 0
 $$;
 
 -- Remove what storage has passed. First give a receipt that no readable event
 -- proves to the customer it was accepted from: the entry may be newer than the
 -- receipt, and a damaged key can name somebody else. But intake makes the entry
 -- within seconds of the record. A receipt from long before it is of another record.
+-- A receipt with a source is already given. If another customer has it, or also
+-- claims its position, the claim is disputed: nothing moves, and the entry stays,
+-- pending for whoever made it, until an operator decides.
 CREATE FUNCTION ${flyway:defaultSchema}.settle_accepted_batches(batch_size integer)
-RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-DECLARE
-    settled integer;
+RETURNS TABLE (settled integer, contested integer)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
     IF (batch_size > 0) IS NOT TRUE THEN
         RAISE EXCEPTION 'invalid batch size' USING ERRCODE = '22023';
     END IF;
-    WITH done AS (
+    RETURN QUERY WITH done AS (
         SELECT b.* FROM ${flyway:defaultSchema}.processing_progress p JOIN ${flyway:defaultSchema}.accepted_batches b
             ON b.topic = p.topic AND b.topic_id = p.topic_id AND b.partition = p.partition AND b.last_offset < p.next_offset
-        WHERE NOT b.lost LIMIT batch_size FOR UPDATE OF b SKIP LOCKED
+        WHERE NOT b.lost AND NOT b.disputed LIMIT batch_size FOR UPDATE OF b SKIP LOCKED
+    ), claims AS (
+        SELECT d.id, d.customer_id, d.source_id, CASE WHEN d.earliest = d.latest THEN d.earliest END AS occurred_at,
+               s.topic, s.topic_id, s.partition, s.record_offset,
+               s.source_id IS NOT NULL AND s.customer_id <> d.customer_id
+                   OR EXISTS (SELECT FROM ${flyway:defaultSchema}.accepted_batches o
+                              WHERE o.topic = d.topic AND o.topic_id = d.topic_id AND o.partition = d.partition AND NOT o.lost
+                                AND o.last_offset >= s.record_offset AND s.record_offset = ANY (o.offsets)
+                                AND o.customer_id <> d.customer_id
+                                AND o.accepted_at <= s.recorded_at + interval '1 minute') AS disputed
+          FROM done d JOIN ${flyway:defaultSchema}.set_aside_events s
+            ON s.consumer = 'enrichment' AND s.topic = d.topic AND s.topic_id = d.topic_id AND s.partition = d.partition
+           AND s.record_offset = ANY (d.offsets) AND s.event_id IS NULL
+           AND d.accepted_at <= s.recorded_at + interval '1 minute'
     ), attributed AS (
         UPDATE ${flyway:defaultSchema}.set_aside_events s
-           SET customer_id = d.customer_id, source_id = d.source_id,
-               occurred_at = CASE WHEN d.earliest = d.latest THEN d.earliest END
-          FROM done d
-         WHERE s.consumer = 'enrichment' AND s.topic = d.topic AND s.topic_id = d.topic_id AND s.partition = d.partition
-           AND s.record_offset = ANY (d.offsets) AND s.event_id IS NULL AND s.customer_id IS DISTINCT FROM d.customer_id
-           AND d.accepted_at <= s.recorded_at + interval '1 minute'
+           SET customer_id = c.customer_id, source_id = c.source_id, occurred_at = c.occurred_at
+          FROM claims c
+         WHERE s.consumer = 'enrichment' AND s.topic = c.topic AND s.topic_id = c.topic_id AND s.partition = c.partition
+           AND s.record_offset = c.record_offset AND s.source_id IS NULL AND NOT c.disputed
+    ), kept AS (
+        UPDATE ${flyway:defaultSchema}.accepted_batches b SET disputed = true, offsets = c.offsets
+          FROM (SELECT id, array_agg(record_offset ORDER BY record_offset) AS offsets
+                  FROM claims WHERE claims.disputed GROUP BY id) c
+         WHERE b.id = c.id RETURNING b.id
+    ), removed AS (
+        DELETE FROM ${flyway:defaultSchema}.accepted_batches b USING done d
+         WHERE b.id = d.id AND NOT EXISTS (SELECT FROM claims c WHERE c.id = d.id AND c.disputed) RETURNING b.id
     )
-    DELETE FROM ${flyway:defaultSchema}.accepted_batches b USING done d WHERE b.id = d.id;
-    GET DIAGNOSTICS settled = ROW_COUNT;
-    RETURN settled;
+    SELECT (SELECT count(*) FROM removed)::integer, (SELECT count(*) FROM kept)::integer;
 END $$;
 
 -- For the current customer only. The end of a period is not part of it.
@@ -391,7 +437,9 @@ BEGIN
 END $$;
 
 -- The broker no longer has what lies between the stored position and first_left.
--- lost_to is the latest time at which one of those records can have reached it.
+-- The ledger names whose events that were. Only what it does not reach back to
+-- can be anybody's. lost_to is the latest time at which one of those records can
+-- have reached the broker.
 CREATE FUNCTION ${flyway:defaultSchema}.record_expired_records(
     from_topic text, from_topic_id text, from_partition integer, first_left bigint, lost_to timestamptz
 ) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -406,7 +454,10 @@ BEGIN
     IF first_left <= held THEN
         RETURN held;
     END IF;
-    PERFORM ${flyway:defaultSchema}.note_interruption(lost_to, 'RECORDS_EXPIRED');
+    IF NOT EXISTS (SELECT FROM ${flyway:defaultSchema}.ledger_starts l WHERE l.topic = from_topic AND l.topic_id = from_topic_id
+                   AND l.partition = from_partition AND l.ledgered_from <= held) THEN
+        PERFORM ${flyway:defaultSchema}.note_interruption(lost_to, 'RECORDS_EXPIRED');
+    END IF;
     -- Only a part of a batch may be gone. Split it.
     WITH hit AS (
         DELETE FROM ${flyway:defaultSchema}.accepted_batches b
@@ -427,6 +478,8 @@ END $$;
 -- For the owner, once the topic of this name is known to be another one. What
 -- was not stored from the old one is lost. Returns how many accepted events that
 -- is. Repeat it if intake noticed the new topic later: it starts nothing again.
+-- Every customer is concerned only if the ledger does not reach back to what was
+-- stored in each partition.
 CREATE FUNCTION ${flyway:defaultSchema}.accept_replaced_topic(replaced text, new_topic_id text, replaced_at timestamptz)
 RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
@@ -435,9 +488,15 @@ BEGIN
     IF (new_topic_id ~ '^[A-Za-z0-9_-]{22}$' AND new_topic_id <> repeat('A', 22)) IS NOT TRUE THEN
         RAISE EXCEPTION 'invalid topic ID' USING ERRCODE = '22023';
     END IF;
-    PERFORM ${flyway:defaultSchema}.note_interruption(replaced_at, 'TOPIC_REPLACED');
     -- No worker moves on and no entry appears until this is done
     LOCK TABLE ${flyway:defaultSchema}.processing_progress, ${flyway:defaultSchema}.accepted_batches IN SHARE ROW EXCLUSIVE MODE;
+    IF NOT EXISTS (SELECT FROM ${flyway:defaultSchema}.processing_progress p WHERE p.topic = replaced AND p.topic_id = new_topic_id)
+       AND (SELECT coalesce(bool_or((l.ledgered_from <= coalesce(p.next_offset, 0)) IS NOT TRUE), true)
+              FROM (SELECT * FROM ${flyway:defaultSchema}.processing_progress WHERE topic = replaced) p
+              FULL JOIN (SELECT * FROM ${flyway:defaultSchema}.ledger_starts
+                          WHERE topic = replaced AND topic_id <> new_topic_id) l USING (topic_id, partition)) THEN
+        PERFORM ${flyway:defaultSchema}.note_interruption(replaced_at, 'TOPIC_REPLACED');
+    END IF;
     PERFORM ${flyway:defaultSchema}.settle_accepted_batches(2147483647);
     WITH missing AS (
         UPDATE ${flyway:defaultSchema}.accepted_batches b
@@ -445,12 +504,13 @@ BEGIN
                offsets = ARRAY(SELECT o FROM unnest(b.offsets) o WHERE o >= coalesce(
                    (SELECT p.next_offset FROM ${flyway:defaultSchema}.processing_progress p
                     WHERE p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition), 0) ORDER BY o)
-         WHERE b.topic = replaced AND b.topic_id <> new_topic_id AND NOT b.lost
+         WHERE b.topic = replaced AND b.topic_id <> new_topic_id AND NOT b.lost AND NOT b.disputed
         RETURNING cardinality(b.offsets) AS n
     )
     SELECT coalesce(sum(n), 0) INTO gone FROM missing;
     UPDATE ${flyway:defaultSchema}.processing_progress p SET topic_id = new_topic_id, next_offset = 0
      WHERE p.topic = replaced AND p.topic_id IS DISTINCT FROM new_topic_id;
+    DELETE FROM ${flyway:defaultSchema}.ledger_starts l WHERE l.topic = replaced AND l.topic_id <> new_topic_id;
     RETURN gone;
 END $$;
 
@@ -511,9 +571,10 @@ END $$;
 
 -- The version of an event that lost its ID to another one is in no report. Say
 -- when it happened. A row from before this version has no time: it can belong to
--- any period that began before it was recorded.
-ALTER TABLE ${flyway:defaultSchema}.event_conflicts ADD COLUMN occurred_at timestamptz;
-GRANT INSERT (occurred_at) ON ${flyway:defaultSchema}.event_conflicts TO auditflow_enrichment;
+-- any period that began before it was recorded. The digest of its content says
+-- that a record that was set aside before is this version.
+ALTER TABLE ${flyway:defaultSchema}.event_conflicts ADD COLUMN occurred_at timestamptz, ADD COLUMN source_sha256 text;
+GRANT INSERT (occurred_at, source_sha256) ON ${flyway:defaultSchema}.event_conflicts TO auditflow_enrichment;
 ALTER POLICY capture ON ${flyway:defaultSchema}.event_conflicts WITH CHECK (occurred_at IS NOT NULL);
 
 -- What a report may say about its own customer. Say which columns: how a source
@@ -525,12 +586,12 @@ GRANT SELECT (source_id, customer_id, kind, enrolled_at, retired_at, earliest_ev
 GRANT SELECT ON ${flyway:defaultSchema}.source_coverage
     TO auditflow_tenant, auditflow_guest, auditflow_reconciliation;
 -- Positions in a shared topic count everybody's traffic. Only a verifier sees them.
-GRANT SELECT (consumer, customer_id, event_id, source_id, occurred_at, broker_at, recorded_at)
+GRANT SELECT (consumer, customer_id, event_id, source_id, source_sha256, occurred_at, broker_at, recorded_at)
     ON ${flyway:defaultSchema}.set_aside_events TO auditflow_tenant, auditflow_guest;
 GRANT SELECT ON ${flyway:defaultSchema}.set_aside_events TO auditflow_reconciliation;
 -- An event that is set aside and later stored, then purged, counts as resolved
-GRANT SELECT (customer_id, event_id) ON ${flyway:defaultSchema}.retired_events TO auditflow_tenant, auditflow_guest;
-GRANT SELECT (customer_id, event_id, source_id, occurred_at, evidence_sha256, recorded_at)
+GRANT SELECT (customer_id, event_id, source_sha256) ON ${flyway:defaultSchema}.retired_events TO auditflow_tenant, auditflow_guest;
+GRANT SELECT (customer_id, event_id, source_id, source_sha256, occurred_at, evidence_sha256, recorded_at)
     ON ${flyway:defaultSchema}.event_conflicts TO auditflow_tenant, auditflow_guest;
 DO $$
 DECLARE

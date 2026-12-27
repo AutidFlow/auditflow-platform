@@ -25,6 +25,7 @@ drill_log
 drill_set_aside
 drill_restore
 damaged_records
+drill_expiry
 
 observe
 loader drill.mjs inject
@@ -36,4 +37,4 @@ compose logs --no-color | awk '
 containers=$(compose ps --quiet)
 docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' $containers |
   awk '$1!="false" || $2!=0 || $3!="true" {bad++} END {exit !(NR==14 && !bad)}'
-echo "Passed. Five recovery drills and two damaged records. Run time ${SECONDS}s."
+echo "Passed. Six recovery drills and two damaged records. Run time ${SECONDS}s."

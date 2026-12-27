@@ -2,6 +2,7 @@ package com.auditflow.gateway.data;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
@@ -82,7 +83,8 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         accept(source("first"), TOPIC, "{1}");
         for (String workload : List.of("gateway", "guest", "ingestion", "enrichment", "alerting", "reconciliation")) {
             var db = login(workload);
-            for (String sql : List.of("SELECT id FROM accepted_batches", "SELECT lost FROM accepted_batches",
+            for (String sql : List.of("SELECT id FROM accepted_batches", "SELECT partition FROM ledger_starts",
+                    "DELETE FROM ledger_starts", "SELECT lost FROM accepted_batches",
                     "DELETE FROM accepted_batches", "UPDATE accepted_batches SET lost = false",
                     "INSERT INTO accepted_batches (topic) VALUES ('t')",
                     "SELECT accept_replaced_topic('audit-events', '" + NEW_TOPIC + "', now())", "SELECT refresh_earliest_events()",
@@ -202,6 +204,49 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                 .isEqualTo("foreign");
     }
 
+    private static final String RECEIPT = "SELECT coalesce(customer_id, '-') FROM set_aside_events WHERE record_offset = ?";
+
+    /** At least one of them did not send it, and nobody can tell which. The first to be asked must not win. */
+    @ParameterizedTest
+    @CsvSource({"first, second, ", "second, first, ", "first, second, first", "second, first, first", "first, second, foreign"})
+    void aPositionThatTwoCustomersClaimIsAttributedToNeither(String one, String other, String key) {
+        accept(source(one), TOPIC, "{6,7}");
+        accept(source(other), TOPIC, "{7,8}");
+        var worker = login("enrichment");
+        String owner = "SELECT customer_id, source_id, occurred_at FROM accepted_event('audit-events', ?, 0, ?)";
+        assertThat(worker.queryForMap(owner, TOPIC, 7)).containsEntry("customer_id", null).containsEntry("source_id", null)
+                .containsEntry("occurred_at", null);
+        assertThat(worker.queryForMap(owner, TOPIC, 6)).containsEntry("customer_id", one);
+
+        setAside(TOPIC, 6, null, null);
+        setAside(TOPIC, 7, key, null);
+        progress(TOPIC, 9);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            sweep();
+            assertThat(jdbc.queryForObject(RECEIPT, String.class, 7)).as("it keeps what it has").isEqualTo(key == null ? "-" : key);
+            assertThat(jdbc.queryForObject(RECEIPT, String.class, 6)).isEqualTo(one);
+            for (String claimant : List.of(one, other)) {
+                assertThat(outstanding(claimant)).as(claimant + " was told that it is accepted")
+                        .isEqualTo(claimant.equals(key) ? "0/0 -" : "1/0 0");
+            }
+        }
+    }
+
+    /** Whoever comes later finds it already given to somebody, or named by its key and confirmed. */
+    @ParameterizedTest
+    @CsvSource({"first, second, ", "second, first, ", "first, second, first", "second, first, second"})
+    void aLaterClaimDoesNotTakeAReceiptFromAnotherCustomer(String one, String other, String key) {
+        setAside(TOPIC, 7, key, null);
+        progress(TOPIC, 9);
+        for (String claimant : List.of(one, other)) {
+            accept(source(claimant), TOPIC, "{7}");
+            sweep();
+            assertThat(jdbc.queryForObject(RECEIPT, String.class, 7)).isEqualTo(one);
+        }
+        assertThat(outstanding(one)).isEqualTo("0/0 -");
+        assertThat(outstanding(other)).isEqualTo("1/0 0");
+    }
+
     /** The receipt is of a topic that was replaced, and the entry of the one after it, which starts at 0 again. */
     @ParameterizedTest
     @ValueSource(strings = {"nobody", "foreign"})
@@ -253,7 +298,30 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         progress(TOPIC, 8);
         assertThat(sweep()).isEqualTo(2);
         assertThat(outstanding("first")).as("a loss stays").isEqualTo("0/1 0");
-        assertThat(interruptions()).containsExactly("RECORDS_EXPIRED 2026-09-02T00:00:00Z");
+        assertThat(interruptions()).as("everybody it concerns is known").isEmpty();
+    }
+
+    /** What was accepted before the ledger began can be anybody's. So can what a restored one has forgotten. */
+    @Test
+    void anExpiryConcernsEverybodyOnlyIfItBeginsBeforeTheLedger() {
+        byte[] first = source("first");
+        accept(first, TOPIC, "{5}");
+        accept(first, TOPIC, "{9}");
+        accept(first, TOPIC, "{4}");
+        accept(first, NEW_TOPIC, "{0}");
+        progress(TOPIC, 3);
+        assertThat(expired(4, "2026-09-01T12:00:00Z")).isEqualTo(4);
+        assertThat(interruptions()).as("offset 3 is on no record").containsExactly("RECORDS_EXPIRED 2026-09-02T00:00:00Z");
+        assertThat(expired(8, "2026-09-05T12:00:00Z")).isEqualTo(8);
+        assertThat(interruptions()).as("nothing before 4 is missing any more").hasSize(1);
+        assertThat(outstanding("first")).isEqualTo("2/2 0");
+
+        jdbc.update("DELETE FROM ledger_starts");
+        assertThat(expired(9, "2026-09-08T12:00:00Z")).isEqualTo(9);
+        assertThat(interruptions()).as("restored").hasSize(2);
+        accept(first, TOPIC, "{12}");
+        assertThat(expired(10, "2026-09-09T12:00:00Z")).isEqualTo(10);
+        assertThat(interruptions()).as("and it began again later").hasSize(3);
     }
 
     /** Else everybody learns when the oldest event that is left was accepted, and from how many partitions. */
@@ -307,7 +375,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(outstanding("first")).isEqualTo("0/1 0");
         assertThat(outstanding("stored")).isEqualTo("0/0 -");
         assertThat(jdbc.queryForObject("SELECT customer_id FROM set_aside_events", String.class)).isEqualTo("stored");
-        assertThat(interruptions()).containsExactly("TOPIC_REPLACED 2026-09-02T00:00:00Z");
+        assertThat(interruptions()).as("everybody it concerns is known").isEmpty();
         assertThat(jdbc.queryForObject("SELECT topic_id || next_offset FROM processing_progress", String.class))
                 .isEqualTo(NEW_TOPIC + 0);
 
@@ -323,6 +391,36 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         for (String id : new String[]{null, "short"}) {
             assertState("22023", () -> jdbc.queryForObject(accept, Long.class, id));
         }
+    }
+
+    /** Of a partition without a ledger nobody can say what was in it. */
+    @ParameterizedTest
+    @CsvSource({"5, 5, 0", "6, 5, 1", ", 5, 1", "0, , 0", "1, , 1", ", , 1"})
+    void aReplacedTopicConcernsEverybodyOnlyIfTheLedgerDoesNotReachBackToStorage(Integer ledger, Integer stored, int interruptions) {
+        byte[] first = source("first");
+        if (ledger != null) {
+            accept(first, TOPIC, "{" + ledger + "}");
+        }
+        if (stored != null) {
+            progress(TOPIC, stored);
+        }
+        String accept = "SELECT accept_replaced_topic('audit-events', ?, '2026-09-01T12:00:00Z')";
+        jdbc.queryForObject(accept, Long.class, NEW_TOPIC);
+        assertThat(interruptions()).hasSize(interruptions);
+        if (stored != null) { // or nothing shows that it is a repetition
+            accept(first, TOPIC, "{8}");
+            jdbc.queryForObject(accept, Long.class, NEW_TOPIC);
+            assertThat(interruptions()).as("a repetition only settles").hasSize(interruptions);
+        }
+    }
+
+    @Test
+    void oneUnknownPartitionOfAReplacedTopicIsEnough() {
+        accept(source("first"), TOPIC, "{0}");
+        progress(TOPIC, 0);
+        login("enrichment").queryForObject("SELECT record_processing_progress('audit-events', ?, 1, 0)", Long.class, TOPIC);
+        jdbc.queryForObject("SELECT accept_replaced_topic('audit-events', ?, now())", Long.class, NEW_TOPIC);
+        assertThat(interruptions()).hasSize(1);
     }
 
     @Test
@@ -426,7 +524,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     }
 
     private static int sweep(JdbcTemplate worker, int size) {
-        return worker.queryForObject("SELECT settle_accepted_batches(?)", Integer.class, size);
+        return worker.queryForObject("SELECT settled FROM settle_accepted_batches(?)", Integer.class, size);
     }
 
     private int setAside(String topicId, long offset, String customer, String event) {

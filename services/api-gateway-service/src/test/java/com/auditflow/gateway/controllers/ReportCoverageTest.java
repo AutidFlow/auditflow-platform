@@ -338,6 +338,36 @@ class ReportCoverageTest extends DatabaseTest {
                 .andExpect(jsonPath("$.coverage.interruptions[*].reason").value(equalTo(List.of("TOPIC_REPLACED", "RECORDS_EXPIRED"))));
     }
 
+    /** Each customer hears of its own losses. That somebody else had one is not theirs to know. */
+    @Test
+    void anotherCustomersExpiredRecordsChangeNothingInAReport() throws Exception {
+        for (String customer : List.of("acme", "other-co")) {
+            covered(customer);
+            event("e-1", customer, day(15), "controls", "SOC2:CC6.1");
+        }
+        source("other-co-api", "other-co", "api", BEFORE, null);
+        List<String> before = everyFormat("acme");
+        String topic = "b".repeat(22);
+        jdbc.queryForObject("SELECT record_processing_progress('audit-events', ?, 0, 1)", Long.class, topic);
+        jdbc.query("""
+                SELECT record_accepted_batch(sha256(convert_to(token, 'UTF8')), 'audit-events', ?, 0, '{1}', ?::timestamptz, ?::timestamptz)
+                FROM issue_ingestion_credential('other-co-api')""", row -> { }, topic, day(20).toString(), day(20).toString());
+        jdbc.queryForObject("SELECT record_expired_records('audit-events', ?, 0, 2, now())", Long.class, topic);
+
+        summary("other-co").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.lostCount").value(1));
+        assertThat(everyFormat("acme")).isEqualTo(before);
+    }
+
+    private List<String> everyFormat(String customer) throws Exception {
+        List<String> all = new ArrayList<>();
+        all.add(summary(customer).andReturn().getResponse().getContentAsString());
+        for (String format : List.of("text", "csv")) {
+            all.add(download(customer, format).andReturn().getResponse().getContentAsString());
+        }
+        return all;
+    }
+
     @Test
     void aPeriodThatReachesPastRetentionSaysSo() throws Exception {
         covered("acme");
@@ -421,6 +451,51 @@ class ReportCoverageTest extends DatabaseTest {
         summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
                 .andExpect(jsonPath("$.coverage.setAside").value(0))
                 .andExpect(jsonPath("$.coverage.expiredBefore").value(day(10).toString()));
+    }
+
+    /** A replay can lose the ID to another version. One ID and one time do not make it the same event. */
+    @Test
+    void onlyTheSameContentResolvesARecordThatWasSetAside() throws Exception {
+        String mine = "a".repeat(64);
+        String another = "b".repeat(64);
+        covered("acme");
+        setAside("enrichment", 1, "acme", "e-1", day(9), day(9));
+        setAside("enrichment", 2, "acme", "e-1", day(10), day(10)); // sent twice, and dated by its arrival
+        jdbc.update("UPDATE set_aside_events SET source_sha256 = ?", mine);
+        event("e-1", "acme", day(9), "source_sha256", another);
+        event("e-1", "other-co", day(9), "source_sha256", mine);
+        setAsideAndConflicts(1, 0);
+
+        setAside("enrichment", 3, "acme", "e-1", day(9), day(9));
+        setAsideAndConflicts(1, 0); // an older receipt says nothing about its content
+        jdbc.update("UPDATE set_aside_events SET source_sha256 = ? WHERE record_offset = 3", "c".repeat(64));
+        setAsideAndConflicts(2, 0);
+        jdbc.update("DELETE FROM set_aside_events WHERE record_offset = 3");
+
+        conflict("acme", "e-1", "d", "1", day(9), AFTER);
+        setAsideAndConflicts(1, 1); // of a third version
+        jdbc.update("UPDATE event_conflicts SET source_sha256 = ?", mine);
+        setAsideAndConflicts(0, 1);
+        jdbc.update("DELETE FROM event_conflicts");
+
+        jdbc.update("DELETE FROM audit_events WHERE customer_id = 'acme'");
+        event("e-1", "acme", day(11), "source_sha256", mine);
+        setAsideAndConflicts(0, 0);
+
+        jdbc.update("DELETE FROM audit_events WHERE customer_id = 'acme'");
+        insert("retention_horizon", "purged_before", FROM);
+        jdbc.update("INSERT INTO retired_events (customer_id, event_id, source_sha256) VALUES ('acme', 'e-1', ?)", mine);
+        setAsideAndConflicts(0, 0);
+        jdbc.update("UPDATE retention_horizon SET purged_before = ?::timestamptz", day(20).toString());
+        jdbc.update("UPDATE retired_events SET source_sha256 = ?", another);
+        setAsideAndConflicts(1, 0);
+        jdbc.update("UPDATE retired_events SET source_sha256 = NULL");
+        setAsideAndConflicts(0, 0);
+    }
+
+    private void setAsideAndConflicts(int setAside, int conflicts) throws Exception {
+        summary("acme").andExpect(jsonPath("$.coverage.setAside").value(setAside))
+                .andExpect(jsonPath("$.coverage.conflictCount").value(conflicts));
     }
 
     /** How far the deployment is moves with everybody's traffic. */

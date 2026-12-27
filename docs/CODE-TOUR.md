@@ -178,8 +178,8 @@ Every summary, text file and CSV carries one status for its period.
   gap that touches the period, a record of this customer that was set aside
   and never stored, an accepted event that was lost, one that is left out
   because another event has the same ID, a start before the retention horizon,
-  or accepted records of the deployment that expired or were on a queue that
-  was replaced.
+  or accepted records that expired or were on a queue that was replaced and
+  that [nobody can assign](SECURITY.md#what-a-loss-tells-other-customers).
 - **Unverified** is everything else. A source that pushes through the API
   cannot prove continuity. Nor can a source that never started, or was enrolled
   or retired during the period. An accepted event that is not stored yet
@@ -197,8 +197,10 @@ events in the groups in which they arrived, and a group that reaches into the
 period counts as a whole.
 
 A set-aside record counts as resolved when an event of the same customer, ID and
-time is stored, or when retention has retired that ID and the record is from
-before the horizon. When two submissions share an ID, the first one is stored
+content is stored or retired. If it was left out as a conflict, it counts there.
+Content is compared by its digest. Where a digest is missing, on a record that
+could not be read or an event from before version 16, the time has to be the
+same, or before the horizon for a retired ID. When two submissions share an ID, the first one is stored
 and the other is in `event_conflicts` only. `conflictCount` says how many
 versions were left out. An exact repetition is not one.
 
@@ -218,7 +220,7 @@ column `record` says `coverage` or `event`, so a period without events has one l
 | `set_aside`, `set_aside_undated` | Events that could not be processed, and those without a readable time | Empty |
 | `pending`, `lost` | Accepted and not stored yet, and lost, at most | Empty |
 | `conflicts`, `conflicts_undated` | Left out because of a shared ID, and those without a known time | Empty |
-| `expired_before`, `interruptions` | How far retention reaches in, and what the deployment lost | Empty |
+| `expired_before`, `interruptions` | How far retention reaches in, and what was lost that nobody can assign | Empty |
 
 An incomplete or unverified file also says so in its name.
 

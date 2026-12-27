@@ -17,7 +17,8 @@ was accepted with stored rows, evidence objects, publications and alerts, and
 reads the reports of all three customers. What happens to one customer must
 leave the reports of the others the same byte for byte. An event for an old
 period arrives while enrichment is stopped, and again before the restore. After
-the drills one accepted record and one that nobody sent are damaged. It prints
+the restore one accepted record and one that nobody sent are damaged, and then
+the queue drops an accepted event of one customer. It prints
 recovery seconds and measured loss per drill and fails on any difference it
 cannot explain.
 
@@ -38,7 +39,7 @@ repository does not configure them. Prove each one in the target environment.
    through V19. This release refuses to start without it.
 3. Start ingestion of this release **before any collector**, and leave no older
    instance running. An older one accepts events that no report knows are
-   pending. A new collector holds its checkpoint until ingestion records
+   pending, and that nobody is told are lost. A new collector holds its checkpoint until ingestion records
    coverage. It loses nothing while it waits, but it does not advance. The
    ingestion identity must be allowed to describe the raw topic. Until it has
    read the topic's ID it is not ready and answers every event with 503.
@@ -89,9 +90,13 @@ sent nothing sees no difference.
 4. Read a report on the period. It is complete again if nothing else broke and
    no API source sent anything from it.
 
-**Loss.** None within the retention. After it, `RECORDS_EXPIRED` marks every
-period up to the end of that UTC day as incomplete for all customers. Whoever
-lost events also sees at most how many.
+**Loss.** None within the retention. After it, whoever lost events sees at most
+how many, and the period is incomplete. Nobody else sees a difference, because
+the ledger knows whose events those were. If it does not reach back that far,
+the events can be anybody's: `RECORDS_EXPIRED` then marks every period up to the
+end of that UTC day as incomplete
+[for all customers](SECURITY.md#what-a-loss-tells-other-customers).
+That is so for events from before the ledger, and after a restore.
 
 ## 2. Collector checkpoint lost
 
@@ -160,9 +165,9 @@ arrived counts, and other periods it can belong to are unverified.
    `--execute`. Compare `replayable` with the number of receipts.
 3. Run it again with `--execute`. It republishes only that customer's records.
 4. Wait until the events are stored. The receipts stay and count as resolved,
-   if the stored event has the same time. If another event won that ID first,
-   the replayed one is a [conflict](DATABASE.md) and
-   its period stays incomplete. Settle it with the source owner.
+   if the stored event has the same content. If another event won that ID first,
+   the replayed one is a [conflict](DATABASE.md). The report then counts it as
+   one, and its period stays incomplete. Settle it with the source owner.
 5. Replay before the dead-letter topic expires, seven days by default.
 
 If `consumer` is `alerting`, the event is stored and reports are not affected.
@@ -251,29 +256,39 @@ and approval changes made since the previous one. For a source, keep the exact
    INSERT INTO evidence_uploads (bucket, evidence_key, object_sha256) VALUES (...);
    ```
 
-9. Start enrichment. Its stored positions are behind the consumer group, so it
-   goes back by itself. Never reset its group. **Keep the gateway closed until
-   all three hold.** The ledger of accepted events is as old as the backup, so
-   until then a report does not know what is still missing.
-   - `processing_confirmed.through` has passed the time of the restore.
-   - `accepted_batches` has no rows, except those with `lost`.
-   - No publication is pending.
+9. **Make the restored ledger forget where it began**, as the owner and before
+   enrichment starts:
 
-   Then run `SELECT refresh_earliest_events();` as the owner. It finds out again
-   which sources sent events from before they were enrolled.
-10. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
+   ```sql
+   DELETE FROM ledger_starts;
+   ```
+
+   It lacks what was accepted after the backup, but still says that it knows
+   everything. If some of that expires before it is read again, only this makes
+   the reports incomplete. Intake begins a new one when it opens.
+10. Start enrichment. Its stored positions are behind the consumer group, so it
+    goes back by itself. Never reset its group. **Keep the gateway closed until
+    all three hold.** The ledger of accepted events is as old as the backup, so
+    until then a report does not know what is still missing.
+    - `processing_confirmed.through` has passed the time of the restore.
+    - `accepted_batches` has no rows, except those with `lost` or `disputed`.
+    - No publication is pending.
+
+    Then run `SELECT refresh_earliest_events();` as the owner. It finds out again
+    which sources sent events from before they were enrolled.
+11. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
    to before the backup, minus its lag then. Check the offsets of the dry run,
    then use `--execute`. `Falling back to latest known offset` is expected for
    a partition that got nothing after that time.
-11. Start alerting, ingestion and the gateway.
-12. Compare the acknowledged events of the senders with stored rows, conflicts
+12. Start alerting, ingestion and the gateway.
+13. Compare the acknowledged events of the senders with stored rows, conflicts
     and `set_aside_events`. The database alone cannot show what it lost.
     `docker/security/reconcile.mjs` has the comparison that the drill uses.
 
 **What customers notice.**
 
 - Alerts recorded after the backup are recorded again under the same alert ID.
-  **Their notifications go out a second time.** Warn customers before step 11.
+  **Their notifications go out a second time.** Warn customers before step 12.
 - Reports show a `LEDGER_BEHIND` gap for each database source from the backup
   to its next confirmation, even if every event came back. Later periods can be
   complete again.
@@ -281,7 +296,7 @@ and approval changes made since the previous one. For a source, keep the exact
   written again. Both have a receipt, and only the second is referenced.
 
 **Alerting does not know its position.** Unlike enrichment, it cannot tell that
-the database is behind. If step 10 is skipped, the alerts between the backup
+the database is behind. If step 11 is skipped, the alerts between the backup
 and the loss are missing and nothing reports it. The drill measures
 exactly that before it moves the group back.
 
@@ -311,6 +326,24 @@ Create alarms for both counters in the infrastructure repository. Find out who
 can write to the topic. The alarm can come a moment too early, when enrichment
 is faster than the ledger. Then the receipt gets its customer within seconds.
 Never guess one.
+
+**Two customers can claim one record.** Intake never gives out a position twice,
+so one of the claims is false: a credential or an ingestion instance is not to be
+trusted. The receipt keeps the customer it has, or none, and nothing moves from
+one customer to the other. A claim that does not match the receipt stays in the
+ledger as `disputed`, and the event is pending in the reports of whoever made it.
+The counter `auditflow.enrichment.disputed` goes up and the log has an error.
+Create an alarm for it too.
+
+```sql
+SELECT id, customer_id, source_id, topic_id, partition, offsets, accepted_at FROM accepted_batches WHERE disputed;
+```
+
+1. Find out from the logs of intake and of both sources who sent the record.
+   Tell neither customer about the other.
+2. Withdraw the source whose claim is false.
+3. As the owner, set `customer_id` and `source_id` of the receipt if the record
+   is proven to be somebody's. Then delete the disputed rows.
 
 ## What cannot be recovered
 

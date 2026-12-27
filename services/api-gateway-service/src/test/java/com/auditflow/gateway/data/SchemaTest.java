@@ -158,7 +158,7 @@ class SchemaTest extends DatabaseTest {
         flyway(old).load().migrate();
 
         assertThat(existing.stream().map(table -> contents(old, table)).toList()).isEqualTo(before);
-        for (String table : List.of("source_coverage", "accepted_batches", "set_aside_events", "processing_progress", "processing_confirmed",
+        for (String table : List.of("source_coverage", "accepted_batches", "ledger_starts", "set_aside_events", "processing_progress", "processing_confirmed",
                 "processing_interruptions", "retention_horizon")) {
             assertThat(contents(old, table)).as(table).isEmpty();
         }
@@ -173,7 +173,7 @@ class SchemaTest extends DatabaseTest {
 
     private static List<String> contents(JdbcTemplate database, String table) {
         return database.queryForList("SELECT (" + (table.equals("ingestion_sources") ? "to_jsonb(t) - 'earliest_event_at'"
-                : table.equals("event_conflicts") ? "to_jsonb(t) - 'occurred_at'" : "to_jsonb(t)") + ")::text FROM " + table + " t ORDER BY 1", String.class);
+                : table.equals("event_conflicts") ? "to_jsonb(t) - 'occurred_at' - 'source_sha256'" : "to_jsonb(t)") + ")::text FROM " + table + " t ORDER BY 1", String.class);
     }
 
     @Test

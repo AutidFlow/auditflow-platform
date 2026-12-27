@@ -1,9 +1,8 @@
 package com.auditflow.ingestion.intake;
 
 import com.auditflow.common.kafka.KafkaConnection;
+import com.auditflow.common.kafka.TopicAdmin;
 import jakarta.annotation.PreDestroy;
-import org.apache.kafka.clients.admin.Admin;
-import org.apache.kafka.common.Uuid;
 import org.apache.kafka.common.errors.UnknownTopicOrPartitionException;
 import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
@@ -18,7 +17,6 @@ import org.springframework.stereotype.Component;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.List;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Puts on record what a customer is about to be told is accepted, so that a
@@ -45,16 +43,15 @@ public class AcceptedLedger {
     private record Reading(@Nullable String id, long at) {
     }
 
-    private final KafkaConnection kafka;
+    private final TopicAdmin broker;
     private final String topic;
     private final Registry registry;
     private volatile @Nullable Reading latest;
     private @Nullable Reading asked;
-    private @Nullable Admin admin;
     private boolean failed;
 
     AcceptedLedger(KafkaConnection kafka, @Value("${audit.ingestion.topic}") String topic, Registry registry) {
-        this.kafka = kafka;
+        this.broker = new TopicAdmin(kafka, Duration.ofSeconds(2));
         this.topic = topic;
         this.registry = registry;
     }
@@ -101,17 +98,12 @@ public class AcceptedLedger {
         long now = System.nanoTime();
         asked = new Reading(null, now);
         try {
-            if (admin == null) {
-                admin = Admin.create(kafka.adminProperties());
-            }
-            Uuid id = admin.describeTopics(List.of(topic)).allTopicNames().get(2, TimeUnit.SECONDS).get(topic).topicId();
-            if (Uuid.ZERO_UUID.equals(id)) {
+            String id = TopicAdmin.id(broker.describe(topic));
+            if (id == null) {
                 throw new IllegalStateException("The broker gives topics no ID");
             }
-            asked = latest = new Reading(id.toString(), now);
+            asked = latest = new Reading(id, now);
             failed = false;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
         } catch (Exception e) {
             Throwable cause = NestedExceptionUtils.getMostSpecificCause(e);
             if (cause instanceof UnknownTopicOrPartitionException) {
@@ -121,16 +113,11 @@ public class AcceptedLedger {
                 log.warn("Cannot read the ID of topic {}. Without one no events are accepted. {}", topic, cause.toString());
             }
             failed = true;
-            // Such a client does not find brokers that moved. The next attempt starts a new one.
-            close();
         }
     }
 
     @PreDestroy
-    synchronized void close() {
-        if (admin != null) {
-            admin.close(Duration.ZERO);
-            admin = null;
-        }
+    void close() {
+        broker.close();
     }
 }

@@ -162,26 +162,31 @@ final class Coverage {
      * arrived after the period it may still belong there, because a source
      * that was offline delivers late.
      *
-     * <p>A stored event with the same ID resolves it only if it has the same
-     * time too. Another one won that ID, and this one is in no report. A
-     * retired event has no time left, but it is from before the horizon.
+     * <p>Only the same content resolves it: stored, retired, or left out of
+     * the report as a conflict, where it is counted instead. The same ID is
+     * not enough, because another event may have won it. Without a digest on
+     * both sides, the ID and the time have to do. A retired event has no time
+     * left, but it is from before the horizon.
      */
     private LeftOut setAside() {
         return jdbc.queryForObject("""
                 WITH missing AS (
-                    SELECT event_id, coalesce(occurred_at, ?) AS since,
+                    SELECT event_id, coalesce(source_sha256, occurred_at::text, '') AS version, coalesce(occurred_at, ?) AS since,
                            coalesce(occurred_at, broker_at) >= ? AND coalesce(occurred_at, broker_at) < ? AS dated
                     FROM set_aside_events s
                     WHERE customer_id = ? AND consumer = 'enrichment' AND (occurred_at >= ? AND occurred_at < ?
                                                OR occurred_at IS NULL AND broker_at + interval '5 minutes' >= ?)
                       AND NOT EXISTS (SELECT FROM audit_events e WHERE e.customer_id = s.customer_id AND e.event_id = s.event_id
-                                      AND (s.occurred_at IS NULL OR e.occurred_at = s.occurred_at))
+                                      AND coalesce(e.source_sha256 = s.source_sha256,
+                                                   s.occurred_at IS NULL OR e.occurred_at = s.occurred_at))
                       AND NOT EXISTS (SELECT FROM retired_events e WHERE e.customer_id = s.customer_id AND e.event_id = s.event_id
-                                      AND (s.occurred_at IS NULL
-                                           OR s.occurred_at < (SELECT purged_before FROM retention_horizon))))
-                SELECT count(DISTINCT (event_id, since)) FILTER (WHERE dated AND event_id IS NOT NULL)
+                                      AND coalesce(e.source_sha256 = s.source_sha256, s.occurred_at IS NULL
+                                                   OR s.occurred_at < (SELECT purged_before FROM retention_horizon)))
+                      AND NOT EXISTS (SELECT FROM event_conflicts e WHERE e.customer_id = s.customer_id AND e.event_id = s.event_id
+                                      AND e.source_sha256 = s.source_sha256))
+                SELECT count(DISTINCT (event_id, version)) FILTER (WHERE dated AND event_id IS NOT NULL)
                            + count(*) FILTER (WHERE dated AND event_id IS NULL) AS dated,
-                       count(DISTINCT event_id) FILTER (WHERE NOT dated)
+                       count(DISTINCT (event_id, version)) FILTER (WHERE NOT dated AND event_id IS NOT NULL)
                            + count(*) FILTER (WHERE NOT dated AND event_id IS NULL) AS undated,
                        min(since) FILTER (WHERE dated) AS earliest
                 FROM missing""",

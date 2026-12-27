@@ -78,7 +78,7 @@ accepting enrolled events. The separate guest run covers its marked snapshot.
 
 ### Process interruption and reconciliation
 
-`run.sh` runs [five reconciliation tests](reconcile.test.mjs) in the loader,
+`run.sh` runs [the reconciliation tests](reconcile.test.mjs) in the loader,
 then [interrupts enrichment twice](recovery.sh) in the new project.
 The temporary database trigger pauses one transaction for up to 20 seconds
 and always aborts it. The harness requires the worker to reach the barrier,
