@@ -67,7 +67,7 @@ public class EvidenceReports {
 
     /** The numbers at the top of the report, without the report. */
     public ReportSummary summary(String customerId, Framework framework, Instant from, Instant to) {
-        return tenant.read(customerId, jdbc -> summarise(jdbc, customerId, framework, from, to));
+        return heavy.lookUp(customerId, () -> tenant.read(customerId, jdbc -> summarise(jdbc, customerId, framework, from, to)));
     }
 
     /**

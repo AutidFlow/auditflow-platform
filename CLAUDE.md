@@ -150,7 +150,8 @@ dry runs and actual delivery for changes to these semantics.
 `EventCounts` reads rollups and partial windows. `Query.olderThan` uses time
 and ID. Keep those cursors stable for tied timestamps. `EvidenceReports`
 streams text or CSV from one database snapshot. `HeavyWork` limits concurrent
-downloads and dry runs per gateway. Preserve incomplete dry-run metadata.
+downloads and dry runs per gateway, and separately summaries and text searches.
+Both together must stay below the pool size. Preserve incomplete dry-run metadata.
 The browser still creates a Blob for downloads. Check database timeouts,
 connection budgets, Kafka partition skew and per-instance quotas before
 making capacity claims.

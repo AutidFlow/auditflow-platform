@@ -139,7 +139,7 @@ class RuleDryRunTest extends DatabaseTest {
             event("e-" + i, "acme", hoursBefore(i), "anomalous", i % 2 == 0);
         }
         event("quiet-day", "acme", hoursBefore(5), "event_type", "API_CALL");
-        RuleDryRun small = new RuleDryRun(tenant, new HeavyWork(1), 6);
+        RuleDryRun small = new RuleDryRun(tenant, new HeavyWork(1, 1, 3), 6);
 
         DryRun result = run(small, rule -> rule.eventType(EventType.AUTH_EVENT).conditionExpression("anomalous"));
 
@@ -147,7 +147,7 @@ class RuleDryRunTest extends DatabaseTest {
         assertThat(result.from()).isEqualTo(hoursBefore(6));
         assertThat(result.scanned()).as("e-1 to e-6 and the API call").isEqualTo(7);
         assertThat(result.matched()).isEqualTo(3);
-        assertThat(run(new RuleDryRun(tenant, new HeavyWork(1), 10), rule -> rule.eventType(EventType.AUTH_EVENT)).complete())
+        assertThat(run(new RuleDryRun(tenant, new HeavyWork(1, 1, 3), 10), rule -> rule.eventType(EventType.AUTH_EVENT)).complete())
                 .as("exactly as many as it looks at").isTrue();
     }
 
@@ -156,7 +156,7 @@ class RuleDryRunTest extends DatabaseTest {
         for (String id : List.of("b", "e", "a", "c")) event(id, "acme", hoursBefore(1));
         event("d", "acme", hoursBefore(1), "event_type", "API_CALL");
         event("aa", "other-co", hoursBefore(1));
-        RuleDryRun small = new RuleDryRun(tenant, new HeavyWork(1), 2);
+        RuleDryRun small = new RuleDryRun(tenant, new HeavyWork(1, 1, 3), 2);
         DryRun all = run(small, rule -> rule);
         assertThat(all.complete()).isFalse();
         assertThat(all.scanned()).isEqualTo(2);

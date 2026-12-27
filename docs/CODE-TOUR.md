@@ -159,7 +159,7 @@ Add a new migration for any change to an applied version.
 | Why was that alert raised? | `AlertHistoryRepository` joins the source event by tenant, event ID, evidence key and digest. Alerts can outlive purged events. |
 | Did the rule change? | `AlertRuleRepository` writes the change and the access entry in one transaction. `RuleDryRun` limits evaluation and returns a completeness flag. |
 | How busy was this period? | `StatsRepository` combines alerts and `EventCounts`. V3 triggers maintain hourly and daily counters. Partial buckets use actual events. |
-| Which events support this report? | `reports/EvidenceReports` reads one database snapshot and streams text or CSV through a cursor. A download whose lines disagree with its totals breaks off. `HeavyWork` bounds concurrent downloads and dry runs. |
+| Which events support this report? | `reports/EvidenceReports` reads one database snapshot and streams text or CSV through a cursor. A download whose lines disagree with its totals breaks off. `HeavyWork` bounds concurrent downloads and dry runs, and separately report summaries and text searches. |
 | Was the period fully collected? | `reports/Coverage` assesses the coverage ledger in the same snapshot. |
 | What can support staff see? | `OperatorController` and `OperatorRepository` show cross-tenant totals. `AccessLogController` lists actions for one customer. |
 
@@ -224,7 +224,8 @@ column `record` says `coverage` or `event`, so a period without events has one l
 | `conflicts`, `conflicts_undated` | Left out because of a shared ID, and those without a known time | Empty |
 | `expired_before`, `interruptions` | How far retention reaches in, and what was lost that nobody can assign | Empty |
 
-An incomplete or unverified file also says so in its name.
+An incomplete or unverified CSV also says so in its file name. A text report
+says so only in its content.
 
 [The recovery runbooks](RECOVERY.md) cover what makes a period incomplete and what can still be recovered.
 

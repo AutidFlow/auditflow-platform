@@ -174,6 +174,10 @@ recorded, they are unverified. The code tour lists
   says that it continues something. Only an active MySQL source can call it.
   Losses with the same reason whose gaps touch share one span, also with spans
   of other reasons between them, as long as none of those proves anything.
+  Once a source has added 240 spans within an hour, the latest gap takes in
+  what was proven after it, and a new break joins that gap or adds one span for
+  its own reason. So an hour never adds more than 240 spans and a few for the
+  other reasons.
 - `accepted_batches` is the private ledger of what intake accepted and storage
   does not have yet. `record_accepted_batch` writes a row after Kafka
   acknowledged a request and before the source hears of it. It takes the

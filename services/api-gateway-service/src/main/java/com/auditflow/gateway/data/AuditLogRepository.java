@@ -59,9 +59,11 @@ public class AuditLogRepository {
     };
 
     private final TenantJdbc tenant;
+    private final HeavyWork heavy;
 
-    public AuditLogRepository(TenantJdbc tenant) {
+    public AuditLogRepository(TenantJdbc tenant, HeavyWork heavy) {
         this.tenant = tenant;
+        this.heavy = heavy;
     }
 
     /**
@@ -72,6 +74,12 @@ public class AuditLogRepository {
      *                  not there (any more) has nothing after it.
      */
     public List<AuditLogRow> find(String customerId, AuditLogFilter filter, String olderThan, int limit) {
+        // no index helps with a piece of text
+        return filter.q() == null ? list(customerId, filter, olderThan, limit)
+                : heavy.lookUp(customerId, () -> list(customerId, filter, olderThan, limit));
+    }
+
+    private List<AuditLogRow> list(String customerId, AuditLogFilter filter, String olderThan, int limit) {
         return tenant.read(customerId, jdbc -> {
             Query query = new Query("SELECT " + ROW_COLUMNS + " FROM audit_events WHERE customer_id = ?", customerId)
                     .and("event_type = ?", filter.eventType())
