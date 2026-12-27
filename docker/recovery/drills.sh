@@ -349,6 +349,9 @@ drill_restore() {
   [[ $(scalar "count(*) FROM source_coverage WHERE opened_because='EVENTS_REFUSED'") == 0 ]]
   db -q <<< "$withdrawals"$'\n'"$enrollments"
   repeat_refusals collector-agent mysql-load-01
+  # Nor what was accepted after it. What expires before it is read again can be anybody's.
+  [[ $(scalar 'count(*)>0 FROM ledger_starts') == t ]]
+  db -q -c 'DELETE FROM ledger_starts'
   [[ $(scalar "count(*) FROM ingestion_sources WHERE kind='api' AND retired_at IS NULL") == 0 ]]
 
   observe
@@ -364,6 +367,7 @@ drill_restore() {
   [[ $(scalar "earliest_event_at IS NULL FROM ingestion_sources WHERE source_id='api-before-load-02'") == t ]]
   db -q -c 'DO $$ BEGIN PERFORM refresh_earliest_events(); END $$'
   [[ $(scalar "earliest_event_at = '$quiet_at' FROM ingestion_sources WHERE source_id='api-before-load-02'") == t ]]
+  [[ $(scalar 'count(*) FROM ledger_starts') == 0 ]] # Until intake opens
   compose stop enrichment-service # Hold still for one comparison
   observe
   missing=$(loader drill.mjs alerts-missing)
@@ -441,4 +445,37 @@ SQL
   settle 'Damaged records'
   loader drill.mjs pairs damaged "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE:setAside=1 load-03=UNVERIFIED
   loader drill.mjs same damaged "$from" "$to" load-01 load-03
+}
+
+# Only its owner hears of it. The ledger knows everything that was accepted
+# since intake opened again.
+drill_expiry() {
+  local from at to started partition end
+  echo 'Drill 6. The queue drops records of one customer before they are stored.'
+  from=$(moment)
+  activity expiry
+  at=$(moment)
+  to=$(moment)
+  covered_past "$to"
+  loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=COMPLETE load-03=UNVERIFIED
+  settle 'Before the expiry'
+  loader drill.mjs keep expiry "$from" "$to" load-01 load-03
+  compose stop enrichment-service
+  open_sources expiry load-02
+  loader drill.mjs send expiry shared-expired "$at" load-02
+  loader drill.mjs lost load-02/shared-expired
+  loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=UNVERIFIED:pending load-03=UNVERIFIED
+  IFS='|' read -r partition end < <(scalar "partition, max(last_offset)+1 FROM accepted_batches
+    WHERE customer_id='load-02' AND NOT lost GROUP BY partition")
+  [[ "$partition" =~ ^[0-5]$ && "$end" =~ ^[0-9]+$ ]]
+  kafka kafka-delete-records --offset-json-file /dev/stdin >/dev/null \
+    <<< '{"version":1,"partitions":[{"topic":"audit-events","partition":'"$partition"',"offset":'"$end"'}]}'
+  started=$SECONDS
+  compose up -d --no-build --no-deps --pull never --wait --wait-timeout 150 enrichment-service
+  loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE:lost=1 load-03=UNVERIFIED
+  [[ $(scalar 'count(*) FROM processing_interruptions') == 0 ]]
+  settle 'Expired records'
+  loader drill.mjs measured expiry $((SECONDS-started)) 'apart from the 1 that the queue dropped'
+  loader drill.mjs pairs expiry "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE:lost=1 load-03=UNVERIFIED
+  loader drill.mjs same expiry "$from" "$to" load-01 load-03
 }

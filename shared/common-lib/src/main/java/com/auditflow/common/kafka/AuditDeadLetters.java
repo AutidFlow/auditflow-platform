@@ -1,5 +1,6 @@
 package com.auditflow.common.kafka;
 
+import com.auditflow.common.json.EvidenceJson;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.model.EventPrivacy;
 import com.auditflow.common.model.Identifiers;
@@ -38,8 +39,8 @@ import java.util.function.Supplier;
  * After a crash in between, the record comes again and leaves a second, equal dead letter.
  *
  * <p>The receipt of a damaged record goes to the customer it was accepted from, or
- * else to the one its key names. It then names no event. If nobody can tell, the
- * record was accepted from nobody: that is for operators, and in no report.
+ * else to the one its key names. It then names no event. If nobody can tell, or
+ * two customers claim it, that is for operators, and in no report.
  */
 public final class AuditDeadLetters {
 
@@ -89,13 +90,15 @@ public final class AuditDeadLetters {
         // Only an event that agrees with its key proves whose it is
         AuditEvent proven = record.key() instanceof String key && Identifiers.isValid(key)
                 && record.value() instanceof AuditEvent event && key.equals(event.getCustomerId()) ? event : null;
+        AuditEvent replayable = proven != null && Identifiers.isValid(proven.getEventId())
+                && (proven.getSourceId() == null || Identifiers.isValid(proven.getSourceId())) ? EventPrivacy.minimize(proven) : null;
         Owner owner = transaction.execute(status -> {
             Owner found = proven == null ? ownerOfDamaged(record)
                     : new Owner(proven.getCustomerId(), validOrNull(proven.getEventId()), validOrNull(proven.getSourceId()),
                             timeOrNull(proven.getTimestamp()));
-            insertReceipt(record, found);
+            insertReceipt(record, found, replayable == null ? null : EvidenceJson.sourceDigest(replayable));
             withReceipt.accept(record);
-            publish(record, proven, found.customer());
+            publish(record, replayable, found.customer());
             return found;
         });
         if (owner.customer() == null) {
@@ -114,14 +117,14 @@ public final class AuditDeadLetters {
                 : accepted.get(0);
     }
 
-    private void insertReceipt(ConsumerRecord<?, ?> record, Owner owner) {
+    private void insertReceipt(ConsumerRecord<?, ?> record, Owner owner, String digest) {
         jdbc.update("""
                 INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset,
-                                              customer_id, event_id, source_id, occurred_at, broker_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, coalesce(?::timestamptz, clock_timestamp()))
+                                              customer_id, event_id, source_id, source_sha256, occurred_at, broker_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, coalesce(?::timestamptz, clock_timestamp()))
                 ON CONFLICT DO NOTHING
                 """, consumer, record.topic(), topicId.get(), record.partition(), record.offset(),
-                owner.customer(), owner.event(), owner.source(), owner.occurredAt(),
+                owner.customer(), owner.event(), owner.source(), digest, owner.occurredAt(),
                 // Negative when the record has none
                 record.timestamp() < 0 ? null : timeOrNull(Instant.ofEpochMilli(record.timestamp())));
     }
@@ -136,12 +139,8 @@ public final class AuditDeadLetters {
                 : time.plusNanos(500).truncatedTo(ChronoUnit.MICROS).toString();
     }
 
-    private void publish(ConsumerRecord<?, ?> record, AuditEvent proven, String key) {
-        Object value = "{\"replayable\":false}".getBytes(StandardCharsets.UTF_8);
-        if (proven != null && Identifiers.isValid(proven.getEventId())
-                && (proven.getSourceId() == null || Identifiers.isValid(proven.getSourceId()))) {
-            value = EventPrivacy.minimize(proven);
-        }
+    private void publish(ConsumerRecord<?, ?> record, AuditEvent replayable, String key) {
+        Object value = replayable != null ? replayable : "{\"replayable\":false}".getBytes(StandardCharsets.UTF_8);
         ProducerRecord<Object, Object> safe = new ProducerRecord<>(topic, record.partition(), key, value);
         safe.headers().add("kafka_dlt-original-topic", record.topic().getBytes(StandardCharsets.UTF_8))
                 .add("kafka_dlt-original-partition", ByteBuffer.allocate(4).putInt(record.partition()).array())

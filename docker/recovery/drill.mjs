@@ -12,10 +12,11 @@ const write = (name, value) => writeFileSync('/tmp/' + name + '.json', JSON.stri
 const ledger = '/tmp/ledger.jsonl';
 const superseded = () => existsSync('/tmp/superseded.json') ? read('superseded') : [];
 
-/** Every acknowledgement that a sender received. The proxy keeps those of the collectors. */
+/** Every acknowledgement that a sender received, without the event that drill 6 lost. The proxy keeps those of the collectors. */
 function acknowledged() {
   const sent = existsSync(ledger) ? readFileSync(ledger, 'utf8').trimEnd().split('\n').map(line => JSON.parse(line)) : [];
-  return [...sent, ...read('collector')];
+  const lost = existsSync('/tmp/lost.json') ? read('lost') : [];
+  return [...sent, ...read('collector')].filter(event => !lost.includes(event.customerId + '/' + event.eventId));
 }
 
 /** What has to have happened to an event. Nobody approved a destination for load-03. */
@@ -67,10 +68,10 @@ function reconciled(stage, alerting, enrichment, unalerted) {
 }
 
 // load-01=INCOMPLETE:CHECKPOINT_LOST:conflicts=2 is a status, the reasons of its gaps and what else it has to
-// name: pending, setAside or conflicts. Anything that is not listed must not be there.
+// name: pending, lost, setAside or conflicts. Anything that is not listed must not be there.
 const expectations = list => new Map(list.map(each => {
   const [, customer, status, , rest = ''] = /^([^=]+)=([A-Z]+)(:(.*))?$/.exec(each);
-  const wanted = {status, reasons:[], pending:false, setAside:0, conflicts:0};
+  const wanted = {status, reasons:[], pending:false, lost:0, setAside:0, conflicts:0};
   for (const part of rest.split(':').filter(Boolean)) {
     const [name, count] = part.split('=');
     if (count) wanted[name] = Number(count);
@@ -82,8 +83,8 @@ const expectations = list => new Map(list.map(each => {
 const unique = rows => [...new Set(rows.map(row => row.reason))].sort();
 function difference({coverage}, wanted) {
   const found = {status:coverage.status, reasons:unique(coverage.sources.flatMap(source => source.gaps)),
-    pending:coverage.pendingCount > 0, setAside:coverage.setAside, conflicts:coverage.conflictCount};
-  const nothingElse = !coverage.lostCount && !coverage.setAsideUndated && !coverage.conflictsUndated
+    pending:coverage.pendingCount > 0, lost:coverage.lostCount, setAside:coverage.setAside, conflicts:coverage.conflictCount};
+  const nothingElse = !coverage.setAsideUndated && !coverage.conflictsUndated
     && !coverage.interruptionCount && !coverage.expiredBefore;
   return JSON.stringify(found) === JSON.stringify(wanted) && nothingElse ? null : JSON.stringify(found);
 }
@@ -148,7 +149,7 @@ async function pairs(stage, from, to, ...list) {
     const {coverage, rows} = readReport(csv);
     const suffix = wanted.status === 'COMPLETE' ? '' : '-' + wanted.status.toLowerCase();
     check(rows.length === within.length && coverage.coverage_status === wanted.status && coverage.pending === '0'
-      && coverage.lost === '0' && coverage.set_aside === String(wanted.setAside) && coverage.conflicts === String(wanted.conflicts)
+      && coverage.lost === String(wanted.lost) && coverage.set_aside === String(wanted.setAside) && coverage.conflicts === String(wanted.conflicts)
       && within.every(row => rows.some(line => line.includes(',' + row.id + ',') && line.includes(',' + row.digest + ','))),
       stage + ' CSV mismatch');
     check(new RegExp(suffix + '\\.csv"?$').test(headers.get('content-disposition'))
@@ -156,7 +157,7 @@ async function pairs(stage, from, to, ...list) {
 
     const {body:text} = await answer(gateway + '/reports/soc2?format=text&' + period(from, to), 200, t, bearer(t, 'analysts'));
     check(text.endsWith('\nCoverage: ' + wanted.status + '\nEND OF REPORT, ' + within.length + ' events\n')
-      && text.includes('\nAccepted events not stored yet: 0\nAccepted events lost before they were stored: 0\n')
+      && text.includes('\nAccepted events not stored yet: 0\nAccepted events lost before they were stored: ' + (wanted.lost ? 'up to ' + wanted.lost : 0) + '\n')
       && text.includes('\nLeft out because another event has the same ID: ' + wanted.conflicts + '\n')
       && text.includes('\nSet aside and not stored: ' + wanted.setAside + '\n'), stage + ' text report mismatch');
     for (const [reason, words] of Object.entries(phrases)) {
@@ -271,6 +272,7 @@ switch (mode) {
   case 'remember': write('remembered', read('snapshot')); break;
   case 'unchanged': unchanged(...args); break;
   case 'replayed': replayed(...args); break;
+  case 'lost': write('lost', args); break;
   case 'objects': objects(); break;
   case 'alerts-missing': {
     // Only the moment before alerting goes back can show this

@@ -267,6 +267,8 @@ class AuroraWriterAdapterIntegrationTest {
         // Its own time, so that the period it is missing from can say so
         assertThat(jdbc.queryForObject("SELECT occurred_at FROM event_conflicts", Timestamp.class).toInstant())
                 .isEqualTo(Instant.parse("2026-09-01T10:15:31.123456Z"));
+        assertThat(jdbc.queryForObject("SELECT source_sha256 FROM event_conflicts", String.class))
+                .isEqualTo(EvidenceJson.sourceDigest(rejected.event()));
         String payload = jdbc.queryForObject("""
                 SELECT convert_from(payload, 'UTF8') FROM event_publications WHERE customer_id='acme'
                 """, String.class);

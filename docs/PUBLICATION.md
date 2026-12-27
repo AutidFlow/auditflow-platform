@@ -52,7 +52,7 @@ without the last commits, under a running worker.
 | --- | --- |
 | No row | Nothing is proven, whatever the consumer group has committed. The worker treats the position as 0, and the rows below apply. |
 | Behind | It goes back to the stored offset. Events that are stored already count as replays. |
-| Behind the earliest retained record | It records a `RECORDS_EXPIRED` interruption, marks what the ledger has of those records as lost, logs an error and goes on with the earliest record. Reports on every period up to the end of that UTC day become incomplete. |
+| Behind the earliest retained record | It marks what the ledger has of those records as lost, logs an error and goes on with the earliest record. Only the reports of their customers become incomplete. If the ledger of that partition begins later than that, or was restored, it also records a `RECORDS_EXPIRED` interruption, and every report on a period up to the end of that UTC day is incomplete. |
 | Ahead, within the topic | It reads the records again. |
 | Beyond the end of the topic | It logs an error, holds every partition of that consumer and confirms nothing. The broker lost data. See [below](#a-recreated-raw-topic). |
 | Of a topic with another ID | The same, and `auditflow.enrichment.topic.replaced` counts up. Another topic took this name. See [below](#a-recreated-raw-topic). |
@@ -61,7 +61,7 @@ The first start on V19 finds no rows. It reads the retained raw topic once more,
 up to seven days by default. Stored events count as replays, and records that
 were set aside before get a second dead letter and their first receipt. If
 anything in a partition has expired by then, this also records a
-`RECORDS_EXPIRED` interruption, because nothing shows that it was stored.
+`RECORDS_EXPIRED` interruption, because nothing shows that it was stored or whose it was.
 Reports on periods up to that time stay incomplete.
 
 An unavailable database holds the offset for as long as it lasts. No event
@@ -102,9 +102,12 @@ say which topic has those events. The source sends them again.
    ```
 
    `kafka-topics.sh --describe` prints the ID. The function marks everything
-   accepted on the old topic and never stored as lost, starts the new one at 0
-   and records `TOPIC_REPLACED`. No report on a period up to the end of that UTC
-   day is complete, for any customer. It returns how many events were lost.
+   accepted on the old topic and never stored as lost and starts the new one at 0.
+   The customers of those events see it. It returns how many events were lost.
+   If the ledger does not reach back to what was stored in every partition, it
+   also records `TOPIC_REPLACED`. Then no report on a period up to the end of that
+   UTC day is complete, for any customer. A partition that never got an accepted
+   event has no ledger, so this can happen on a small deployment without a loss.
 4. Run the same command again ten seconds later. It resets nothing. It only
    settles what an instance recorded late under the old ID.
 5. Wait until `processing_confirmed.through` passes the current time.
@@ -140,19 +143,22 @@ carry. These are the steps that concern publication:
 2. Restore all tables from one backup. Never restore `processing_progress`
    separately. A backup from before the first start on V19 has no positions.
    The worker then reads everything that is retained, as on that first start.
-3. List the evidence objects written after the backup. Their upload receipts
+3. As the owner run `DELETE FROM ledger_starts;`. The restored ledger does not
+   know what was accepted after the backup, so it must not claim to. Do the same
+   after a failover to a replica that lacked the last commits.
+4. List the evidence objects written after the backup. Their upload receipts
    are gone. Verify each object as described above and record its receipt
    before starting enrichment. Without one, the worker cannot write the same
    object again. It retries the events of such a batch one by one under new
    keys. An event that was alone in its object is set aside, after all its
    retries. Its receipt names the customer and event, so the period is
    reported incomplete until a replay has stored it.
-4. Start enrichment and watch `processing_confirmed.through` pass the time of
+5. Start enrichment and watch `processing_confirmed.through` pass the time of
    the restore. Keep intake and the gateway closed until `accepted_batches` has no
-   rows left except those marked `lost`. The restored ledger does not know what
+   rows left except those marked `lost` or `disputed`. The restored ledger does not know what
    was accepted after the backup.
-5. Move alerting back before starting it, as described below.
-6. Check `processing_interruptions` for records that had expired, and
+6. Move alerting back before starting it, as described below.
+7. Check `processing_interruptions` for records that had expired, and
    `set_aside_events` for what is left. Record the missing receipts and replay
    each affected customer.
 

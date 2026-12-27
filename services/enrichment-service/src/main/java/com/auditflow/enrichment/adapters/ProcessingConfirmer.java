@@ -1,6 +1,8 @@
 package com.auditflow.enrichment.adapters;
 
 import com.auditflow.common.kafka.KafkaRetries;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -41,13 +43,17 @@ class ProcessingConfirmer {
     private final TransactionTemplate transaction;
     private final ProcessingProgress progress;
     private final RawTopic topic;
+    private final Counter disputed;
     private Snapshot pending;
 
-    ProcessingConfirmer(JdbcTemplate jdbc, ProcessingProgress progress, RawTopic topic) {
+    ProcessingConfirmer(JdbcTemplate jdbc, ProcessingProgress progress, RawTopic topic, MeterRegistry registry) {
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
         this.progress = progress;
         this.topic = topic;
+        this.disputed = Counter.builder("auditflow.enrichment.disputed")
+                .description("Accepted batches that claim a record of another customer. Neither is believed")
+                .register(registry);
     }
 
     @Scheduled(fixedDelayString = "${audit.enrichment.confirm-interval:5s}")
@@ -73,10 +79,16 @@ class ProcessingConfirmer {
     @Scheduled(fixedDelayString = "${audit.enrichment.confirm-interval:5s}")
     void sweep() {
         try {
-            int settled;
+            int swept;
             do {
-                settled = jdbc.queryForObject("SELECT settle_accepted_batches(?)", Integer.class, SWEEP);
-            } while (settled == SWEEP);
+                Map<String, Object> batches = jdbc.queryForMap("SELECT settled, contested FROM settle_accepted_batches(?)", SWEEP);
+                int contested = (int) batches.get("contested");
+                if (contested > 0) {
+                    disputed.increment(contested);
+                    log.error("{} accepted batches claim a set-aside record that is or may be another customer's", contested);
+                }
+                swept = (int) batches.get("settled") + contested;
+            } while (swept == SWEEP);
         } catch (RuntimeException e) {
             log.warn("Accepted batches not settled: {}", KafkaRetries.cause(e));
         }

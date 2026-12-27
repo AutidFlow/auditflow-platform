@@ -119,8 +119,9 @@ and offset headers to locate failures. Do not paste payloads into tickets.
   default. Replay before then.
 - An event in the raw dead-letter topic is missing from storage. Fix the cause,
   then [replay the customer](#replaying-one-customer). The receipt stays and
-  counts as resolved once the event is stored with the same time, or retired.
-  A different event under the same ID does not resolve it.
+  counts as resolved once an event with the same content is stored or retired.
+  A different event under the same ID does not resolve it. If that one was first,
+  the replayed event becomes a conflict, and the report counts it as one.
 - An event in the enriched dead-letter topic is stored already. Only its rules
   were not checked. Fix the cause and [replay it](#replaying-one-customer) with
   `--consumer=alerting`. The alert ID comes from the rule and the event, so

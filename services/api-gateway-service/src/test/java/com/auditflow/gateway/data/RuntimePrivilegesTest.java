@@ -155,8 +155,8 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
         }
         String[] reads = {"SELECT customer_id FROM (SELECT source_id, customer_id, kind, enrolled_at, retired_at, earliest_event_at"
                 + " FROM ingestion_sources) s", "SELECT customer_id FROM source_coverage",
-                "SELECT customer_id FROM (SELECT customer_id, event_id FROM retired_events) e",
-                "SELECT customer_id FROM (SELECT customer_id, event_id, source_id, occurred_at, evidence_sha256, recorded_at"
+                "SELECT customer_id FROM (SELECT customer_id, event_id, source_sha256 FROM retired_events) e",
+                "SELECT customer_id FROM (SELECT customer_id, event_id, source_id, source_sha256, occurred_at, evidence_sha256, recorded_at"
                 + " FROM event_conflicts) c"};
         var db = onOneConnection(login(workload));
         for (String sql : reads) {
@@ -183,6 +183,7 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
         assertThatThrownBy(() -> writer.execute(sql.formatted("NULL"))).rootCause().hasMessageContaining("row-level security");
         writer.execute(sql.formatted("now()"));
         denied(login("guest"), "SELECT evidence_key FROM event_conflicts");
+        denied(login("guest"), "SELECT evidence_sha256 FROM retired_events");
     }
 
     private static final String TOPIC_ID = "AbCdEfGhIjKlMnOpQrStU1";
@@ -242,7 +243,7 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
         writer.update(SET_ASIDE, "enrichment", "audit-events", 1, "helios-payments", "same");
         writer.update(SET_ASIDE, "enrichment", "audit-events", 2, "foreign", "same");
         writer.update(SET_ASIDE, "enrichment", "audit-events", 3, null, "same");
-        String sql = "SELECT customer_id FROM (SELECT consumer, customer_id, event_id, source_id, occurred_at, broker_at, recorded_at"
+        String sql = "SELECT customer_id FROM (SELECT consumer, customer_id, event_id, source_id, source_sha256, occurred_at, broker_at, recorded_at"
                 + " FROM set_aside_events) s";
         for (String workload : new String[]{"guest", "reconciliation"}) {
             var db = onOneConnection(login(workload));

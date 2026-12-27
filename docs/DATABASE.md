@@ -55,8 +55,8 @@
 | Capability | Runtime authority |
 | --- | --- |
 | `auditflow_gateway` | Membership check, scoped tenant transactions, platform summaries and support receipts |
-| `auditflow_ingestion` | Resolve a presented source credential. Read and extend the coverage of the source it proves |
-| `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications, record processing progress, record set-aside events and run retention batches |
+| `auditflow_ingestion` | Resolve a presented source credential. For the source it proves, read and extend coverage and record what was accepted |
+| `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications, record processing progress, attribute damaged records to whoever they were accepted from, settle accepted events or mark them lost, record set-aside events and run retention batches |
 | `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references, publication receipts, coverage and set-aside records |
 | `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, record set-aside events, read limited event fields |
 | `auditflow_guest` | Isolated synthetic snapshot only, pinned customer, no platform functions or rule changes |
@@ -182,7 +182,13 @@ recorded, they are unverified. The code tour lists
   transaction only, with two counts and a time. The counts are upper bounds,
   because a batch that reaches into the period counts as a whole. Enrichment
   removes settled rows with `settle_accepted_batches`. Rows marked `lost`
-  stay, and so does the disclosure.
+  stay, and so does the disclosure. A row marked `disputed` claims a set-aside
+  record that is or may be another customer's. It stays until
+  [somebody has decided](RECOVERY.md#damaged-records).
+- `ledger_starts` has the first position on record in each partition of a raw
+  topic. From there on `accepted_batches` names everybody who lost something.
+  No runtime login can read it. After a restore
+  [the owner empties it](RECOVERY.md#5-database-lost-restore-from-a-backup).
 - `ingestion_sources.earliest_event_at` is the time of the earliest event that
   a source delivered from before its enrollment. The source counts as active
   from then on. V19 fills it from the stored events.
@@ -192,18 +198,22 @@ recorded, they are unverified. The code tour lists
   everybody's traffic. If the raw topic was replaced, [the owner has to accept
   the new one](PUBLICATION.md#a-recreated-raw-topic).
 - `processing_interruptions` and `retention_horizon` record accepted records
-  that expired or were on a topic that was replaced, and how far retention has
-  reached. They describe the deployment and name no customer. An interruption
+  that expired or were on a topic that was replaced, if the ledger cannot say
+  whose they were, and how far retention has reached. They describe the deployment and name no customer. An interruption
   ends with a UTC day, so that its time says nothing about anybody's traffic,
   and it has no start. A late delivery can carry events of any age, so no
   period that begins before the end is complete.
 - `event_conflicts.occurred_at` is the time of a submission that lost its ID to
   another version. It makes that period incomplete. Rows from before V19 have
-  no time, and leave the periods they can belong to unverified.
+  no time, and leave the periods they can belong to unverified. `source_sha256`
+  is the digest of what the source said, as in `audit_events`.
 - `set_aside_events` holds one receipt per record and consumer that gave up on
   it, with no payload. A damaged record gets the customer that the ledger has
   for its position, if that entry was made before the receipt or up to a
-  minute after it. One that was accepted from nobody has a null `customer_id`.
+  minute after it and no other customer claims the position. One that was
+  accepted from nobody has a null `customer_id`. The receipt of a readable event
+  has its `source_sha256`. It counts as resolved when that content is stored,
+  retired or recorded as a conflict.
   Only those of enrichment count in a report, because an event that alerting
   gave up on is stored. Only the owner can see one without a customer, and [it is an alarm](RECOVERY.md#damaged-records):
   `SELECT count(*) FROM set_aside_events WHERE customer_id IS NULL`.

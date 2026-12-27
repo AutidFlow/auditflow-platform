@@ -177,6 +177,36 @@ class ProcessingRecoveryIntegrationTest {
     }
 
     @Test
+    void anEventWithNullForItsTagsIsSetAsideAndHoldsNothing() {
+        AuditEvent untagged = event(customer, "untagged").build();
+        String json = AuditJson.mapper().writeValueAsString(untagged).replaceFirst("\"tags\":\\{[^}]*}", "\"tags\":null");
+        assertThat(json).contains("\"tags\":null");
+        List<RecordMetadata> sent = publish(raw(4, customer, json), record(4, event(customer, "after").build()));
+
+        await().untilAsserted(() -> assertThat(rows(customer)).containsExactly("after"));
+        assertThat(receipts(4, sent.get(0).offset()))
+                .containsExactly(receipt(sent.get(0), customer, "untagged", null, untagged.getTimestamp()));
+    }
+
+    /** At least one of them cannot have sent it. Whoever is swept first must not get it. */
+    @Test
+    void aRecordThatTwoCustomersClaimStaysUnattributedAndSomebodyHearsOfIt(CapturedOutput log) {
+        double disputed = meters.counter("auditflow.enrichment.disputed").count();
+        long next = progress().get(2);
+        accepted(customer, "crm", T, T, 2, next);
+        accepted(neighbour, "erp", T, T, 2, next, next + 1);
+        RecordMetadata sent = publish(raw(2, "no key", "damaged"), raw(2, "no key", "damaged")).get(0);
+
+        assertThat(sent.offset()).isEqualTo(next);
+        await().untilAsserted(() -> assertThat(meters.counter("auditflow.enrichment.disputed").count()).isEqualTo(disputed + 2));
+        assertThat(receipts(next)).extracting(receipt -> receipt.get("customer_id")).containsExactly(null, neighbour);
+        assertThat(ledger(customer)).containsExactly("{" + next + "} lost=false");
+        assertThat(ledger(neighbour)).containsExactly("{" + next + "} lost=false");
+        assertThat(log.getOut()).contains("Nobody is known to have sent audit-events-2@" + next);
+        inspector.update("DELETE FROM accepted_batches WHERE disputed");
+    }
+
+    @Test
     void anUnavailableDatabaseHoldsTheOffsetAndDeadLettersNothing() throws Exception {
         List<RecordMetadata> sent;
         inspector.execute("ALTER ROLE writer NOLOGIN");
@@ -357,6 +387,10 @@ class ProcessingRecoveryIntegrationTest {
         assertThat(rows(customer)).hasSize(2);
         assertThat(inspector.queryForObject("SELECT count(*) FROM event_conflicts WHERE customer_id = ?", Integer.class, customer)).isZero();
         assertThat(rows(neighbour)).isEmpty();
+        // By that a report knows that what is stored is what was set aside
+        String digests = "SELECT source_sha256 FROM %s WHERE customer_id = ?";
+        assertThat(inspector.queryForList(digests.formatted("set_aside_events"), String.class, customer)).hasSize(2)
+                .containsExactlyInAnyOrderElementsOf(inspector.queryForList(digests.formatted("audit_events"), String.class, customer));
     }
 
     @Test
@@ -422,18 +456,18 @@ class ProcessingRecoveryIntegrationTest {
         Thread.sleep(5);
         List<RecordMetadata> kept = publish(record(0, event(customer, "kept").build()));
         accepted(customer, "crm", T, T, 0, sent.get(0).offset(), kept.get(0).offset());
+        inspector.update("INSERT INTO ledger_starts VALUES (?, ?, 0, ?)", RAW, topicId(), sent.get(0).offset());
         expire(0, kept.get(0).offset());
         listeners.start();
 
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(rows(customer)).containsExactly("kept"));
-        assertThat(sent.get(0).timestamp()).isLessThan(kept.get(0).timestamp());
-        // The day, and not when somebody's event arrived
-        assertThat(interruptions()).containsExactly(endOfDay(kept.get(0).timestamp()));
         await().untilAsserted(() -> assertThat(ledger(customer)).containsExactly("{" + sent.get(0).offset() + "} lost=true"));
 
-        // Nothing retained at all: any time up to now
+        assertThat(interruptions()).as("the ledger says whose they were").isEmpty();
+
+        // Nothing retained at all: any time up to now. And no ledger, as after a restore.
         listeners.stop();
-        inspector.update("DELETE FROM processing_interruptions");
+        inspector.update("DELETE FROM ledger_starts");
         publish(record(0, event(customer, "lost-too").build()));
         expire(0, ends().get(0));
         Timestamp before = now();
@@ -458,6 +492,7 @@ class ProcessingRecoveryIntegrationTest {
         listeners.start();
 
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(rows(customer)).containsExactly("kept"));
+        // The day, and not when somebody's event arrived
         assertThat(interruptions()).containsExactly(endOfDay(kept.timestamp()));
     }
 

@@ -49,7 +49,7 @@ class ProcessingConfirmerIntegrationTest {
         };
         RawTopic topic = new RawTopic(kafka, RAW);
         ProcessingProgress progress = new ProcessingProgress(jdbc, topic, new SimpleMeterRegistry());
-        ProcessingConfirmer confirmer = new ProcessingConfirmer(jdbc, progress, topic);
+        ProcessingConfirmer confirmer = new ProcessingConfirmer(jdbc, progress, topic, new SimpleMeterRegistry());
         try {
             confirmer.confirm();
             assertThat(through(owner)).isEmpty();
