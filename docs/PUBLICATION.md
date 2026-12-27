@@ -54,7 +54,7 @@ without the last commits, under a running worker.
 | Behind | It goes back to the stored offset. Events that are stored already count as replays. |
 | Behind the earliest retained record | It records a `RECORDS_EXPIRED` interruption, logs an error and goes on with the earliest record. Those events are lost to storage. Reports on every period up to then become incomplete. |
 | Ahead, within the topic | It reads the records again. |
-| Beyond the end of the topic | It logs an error, holds every partition of that consumer and confirms nothing. Another topic took this name or the broker lost data. |
+| Beyond the end of the topic | It logs an error, holds every partition of that consumer and confirms nothing. Another topic took this name or the broker lost data. See [below](#a-recreated-raw-topic). |
 
 The first start on V19 finds no rows. It reads the retained raw topic once more,
 up to seven days by default. Stored events count as replays, and records that
@@ -74,6 +74,26 @@ end of every raw partition. Once storage has reached all of those ends, that
 time becomes `processing_confirmed.through`. A stopped worker, a held partition
 or any failed check leaves it where it is. Compare it with the current time to
 find a stalled deployment.
+
+### A recreated raw topic
+
+The worker sees that a topic was recreated or truncated only while the topic ends
+before the stored offset. **Once new records take it past that offset, nothing
+detects it.** The worker goes on from the stored offset and skips every record
+below it. Those events were accepted, and reports can still read complete.
+
+So whenever the raw topic was recreated, truncated or restored, whatever its
+end offset is now:
+
+1. Stop ingestion and enrichment before anything else is accepted. Collectors
+   hold their position and API senders must retry.
+2. Compare the retained records of each partition with the stored events and
+   `set_aside_events`.
+3. As the database owner, set `processing_progress.next_offset` of each
+   partition to its earliest offset that is not stored. For a new topic that
+   is 0. Ask the sources to submit again what the old topic lost.
+4. Start enrichment, wait for `processing_confirmed.through` to pass that time,
+   and then start ingestion.
 
 ### After restoring a database
 

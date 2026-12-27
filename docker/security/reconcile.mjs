@@ -97,8 +97,12 @@ export function reconcile(snapshot, lines) {
   return counts;
 }
 
-const submission = event =>
-  JSON.stringify([event.customerId, event.eventId, event.sourceId, event.type, event.action, event.resource]);
+// Java leaves out trailing zeros and Postgres stores microseconds
+const precise = time => time.replace(/(?:\.(\d+))?Z$/, (_, fraction = '') => '.' + fraction.padEnd(6, '0').slice(0, 6) + 'Z');
+const submission = event => JSON.stringify([event.customerId, event.eventId, event.sourceId, event.type, event.action,
+  event.resource, event.userId, precise(event.occurredAt ?? event.timestamp)]);
+const columns = row => submission({customerId:row.customer, eventId:row.id, sourceId:row.source, type:row.type,
+  action:row.action, resource:row.resource, userId:row.user, occurredAt:row.at});
 
 /**
  * Starts from what senders were told was accepted. The database cannot show an
@@ -108,8 +112,9 @@ const submission = event =>
  * @param alertFor   the rule and outcome that an event has to have, or a falsy value for none
  * @param superseded keys of objects that a restored database did not know. Their events are stored
  *                   again under other keys. They count as explained if every line has such a copy.
+ * @param unalerted  how many events alerting is known to have set aside. Any other number is a difference.
  */
-export function account(ledger, snapshot, lines, alertFor, superseded = new Set()) {
+export function account(ledger, snapshot, lines, alertFor, superseded = new Set(), unalerted = 0) {
   const references = [...snapshot.canonical, ...snapshot.conflicts, ...snapshot.replays];
   const known = new Set(references.map(pointer));
   const content = ({customer, id, digest}) => JSON.stringify([customer, id, digest]);
@@ -135,6 +140,7 @@ export function account(ledger, snapshot, lines, alertFor, superseded = new Set(
   const counts = {...found, acknowledged:ledger.length, submissions:accepted.size, stored:0, inConflict:0, setAside:0, missing:0,
     unacknowledged:[...canonical].filter(event => !accepted.has(event)).length,
     falseConflicts:snapshot.conflicts.filter(row => submitted(row) === stored.get(identity(row))).length,
+    wrongRows:snapshot.canonical.filter(row => events.has(pointer(row)) && columns(row) !== submitted(row)).length,
     missingAlerts:0, wrongAlerts:0, unalerted:0, supersededObjects:old.size,
     unattributed:snapshot.setAside.filter(row => row.customer === null).length};
   for (const [event, sender] of accepted) {
@@ -155,7 +161,7 @@ export function account(ledger, snapshot, lines, alertFor, superseded = new Set(
     }
   }
   counts.complete = found.complete && !counts.missing && !counts.unacknowledged && !counts.falseConflicts
-    && !counts.missingAlerts && !counts.wrongAlerts;
+    && !counts.wrongRows && !counts.missingAlerts && !counts.wrongAlerts && counts.unalerted === unalerted;
   return counts;
 }
 

@@ -7,7 +7,8 @@ WITH uploads AS (
       FROM evidence_uploads
 ), canonical AS (
     SELECT customer_id customer, event_id id, evidence_key key, evidence_sha256 digest,
-           source_id source, event_type type, resource, action
+           source_id source, event_type type, resource, action, user_id "user",
+           to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') at
       FROM audit_events
 ), discrepancies AS (
     SELECT customer_id customer, event_id id, evidence_key key, evidence_sha256 digest, source_id source,

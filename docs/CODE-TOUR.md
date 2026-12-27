@@ -180,8 +180,15 @@ Every summary, text file and CSV carries one status for its period.
 
 A window that ends now is normally unverified, because collection and
 processing run a little behind. `confirmedThrough` says how far the period is
-confirmed without a break. Unless a gap or a set-aside record stopped it, a
+confirmed without a break. `processedThrough` says through when the deployment has
+processed what it accepted. A late event accepted after that can still be
+missing from a complete period. Unless a gap or a set-aside record stopped it, a
 window that ends there is complete.
+
+A set-aside record counts as resolved when an event of the same customer, ID and
+time is stored, or when retention has retired that ID and the record is from
+before the horizon. **Complete does not cover conflicts.** When two submissions share an ID, the first
+one is stored and the other is in `event_conflicts` only.
 
 Lists stop at 50 sources, 20 gaps per source and 20 interruptions. The counts
 beside them and the status cover all of them. The text report states the

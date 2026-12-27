@@ -48,6 +48,11 @@ services:
     volumes: ["tls:/tls:ro", "agent-load-02:/data"]
     depends_on: !reset null
 
+  ingestion-service:
+    environment:
+      # A session can date its rows further back than this, and so have one refused
+      AUDIT_INGESTION_MAXAGE: 12h
+
   enrichment-service:
     environment:
       AUDIT_ENRICHMENT_CONFIRMINTERVAL: 1s

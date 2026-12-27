@@ -33,6 +33,8 @@ export default function Coverage({ coverage }: { coverage: ReportCoverage }) {
       <ul>
         <li>{coverage.confirmedThrough
           ? <>Confirmed through <Utc at={coverage.confirmedThrough} /></> : 'No part of this period is confirmed'}</li>
+        <li>{coverage.processedThrough
+          ? <>Accepted events processed through <Utc at={coverage.processedThrough} /></> : 'Nothing confirms how far accepted events are processed'}</li>
         <li>{events(coverage.setAside)} set aside and {coverage.setAside === 1 ? 'is' : 'are'} not stored</li>
         {coverage.setAsideUndated > 0 && (
           <li>{events(coverage.setAsideUndated, ' without a readable time')} set aside, possibly from this period</li>

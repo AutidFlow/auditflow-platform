@@ -80,7 +80,7 @@ final class Coverage {
         if (confirmed != null && !confirmed.isAfter(from)) {
             confirmed = null;
         }
-        return new ReportCoverage(status, confirmed, expiredBefore, setAside.dated, setAside.undated,
+        return new ReportCoverage(status, confirmed, processedThrough(), expiredBefore, setAside.dated, setAside.undated,
                 interruptions.listed, interruptions.count,
                 sources.stream().limit(LISTED_SOURCES).map(SourceCoverage::toApi).toList(), sources.size());
     }
@@ -138,6 +138,10 @@ final class Coverage {
      * not stored. One without a readable time counts by its arrival. If it
      * arrived after the period it may still belong there, because a source
      * that was offline delivers late.
+     *
+     * <p>A stored event with the same ID resolves it only if it has the same
+     * time too. Another one won that ID, and this one is in no report. A
+     * retired event has no time left, but it is from before the horizon.
      */
     private SetAside setAside() {
         return jdbc.queryForObject("""
@@ -147,9 +151,12 @@ final class Coverage {
                     FROM set_aside_events s
                     WHERE customer_id = ? AND (occurred_at >= ? AND occurred_at < ?
                                                OR occurred_at IS NULL AND broker_at + interval '5 minutes' >= ?)
-                      AND NOT EXISTS (SELECT FROM audit_events e WHERE e.customer_id = s.customer_id AND e.event_id = s.event_id)
-                      AND NOT EXISTS (SELECT FROM retired_events e WHERE e.customer_id = s.customer_id AND e.event_id = s.event_id))
-                SELECT count(DISTINCT event_id) FILTER (WHERE dated)
+                      AND NOT EXISTS (SELECT FROM audit_events e WHERE e.customer_id = s.customer_id AND e.event_id = s.event_id
+                                      AND (s.occurred_at IS NULL OR e.occurred_at = s.occurred_at))
+                      AND NOT EXISTS (SELECT FROM retired_events e WHERE e.customer_id = s.customer_id AND e.event_id = s.event_id
+                                      AND (s.occurred_at IS NULL
+                                           OR s.occurred_at < (SELECT purged_before FROM retention_horizon))))
+                SELECT count(DISTINCT (event_id, since)) FILTER (WHERE dated AND event_id IS NOT NULL)
                            + count(*) FILTER (WHERE dated AND event_id IS NULL) AS dated,
                        count(DISTINCT event_id) FILTER (WHERE NOT dated)
                            + count(*) FILTER (WHERE NOT dated AND event_id IS NULL) AS undated,
@@ -161,6 +168,11 @@ final class Coverage {
     }
 
     private record SetAside(long dated, long undated, Instant earliest) {
+    }
+
+    private Instant processedThrough() {
+        return jdbc.query("SELECT through FROM processing_confirmed",
+                (ResultSetExtractor<Instant>) row -> row.next() ? instant(row, "through") : null);
     }
 
     /** How far retention reaches into the period, or null if it does not. */

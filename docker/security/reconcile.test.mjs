@@ -73,10 +73,11 @@ test('verify raw file bytes and pending payload with LF, individual line without
 
 // What senders were told, which nothing in the database can change.
 const submitted = (customer, id, resource = 'orders') => ({customerId:customer, eventId:id, sourceId:'api-' + customer,
-  type:'DATA_EXPORT', action:'EXPORT', resource});
+  type:'DATA_EXPORT', action:'EXPORT', resource, userId:'someone', occurredAt:'2026-01-01T00:00:00.5Z'});
 const line = (event, key, digest = event.customerId + event.eventId + event.resource) =>
   ({customer:event.customerId, id:event.eventId, key, digest, objectDigest:key, event});
-const row = ({customer, id, key, digest}) => ({customer, id, key, digest});
+const row = ({customer, id, key, digest, event}) => ({customer, id, key, digest, source:event.sourceId, type:event.type,
+  action:event.action, resource:event.resource, user:event.userId, at:event.occurredAt});
 const exported = event => event.type === 'DATA_EXPORT' && {rule:'rule-' + event.customerId, delivery:'SENT'};
 function accepted() {
   const ledger = [submitted('one', 'shared'), submitted('two', 'shared'), submitted('two', 'shared', 'changed'),
@@ -90,7 +91,8 @@ function accepted() {
     alerts:canonical.map(event => ({...event, rule:'rule-' + event.customer, delivery:'SENT'})),
   }};
 }
-const accounted = ({ledger, snapshot, lines}, superseded) => account(ledger, snapshot, lines, exported, superseded);
+const accounted = ({ledger, snapshot, lines}, superseded, unalerted) =>
+  account(ledger, snapshot, lines, exported, superseded, unalerted);
 
 test('every accepted submission is a stored row or a conflict, with its evidence and its alert', () => {
   const {complete, submissions, stored, inConflict, missing} = accounted(accepted());
@@ -128,7 +130,28 @@ test('a wrong digest and a row that nobody was told about are differences', () =
   assert.equal(accounted(extra).complete, false);
 });
 
-test('an alert must exist, be the expected one and be settled, unless alerting set the event aside', () => {
+test('an event stored for another user or at another time is not the one that was accepted', () => {
+  const precise = accepted();
+  precise.lines[0].event = {...precise.lines[0].event, occurredAt:undefined, timestamp:'2026-01-01T00:00:00.500000Z'};
+  assert.equal(accounted(precise).complete, true);
+  for (const changed of [{userId:'someone-else'}, {userId:undefined}, {occurredAt:'2020-01-01T00:00:00.5Z'},
+    {occurredAt:'2026-01-01T00:00:00.500001Z'}]) {
+    const found = accepted();
+    const event = {...found.lines[0].event, ...changed};
+    found.lines[0].event = event;
+    Object.assign(found.snapshot.canonical[0], {user:event.userId, at:event.occurredAt});
+    assert.equal(accounted(found).missing, 1);
+    assert.equal(accounted(found).complete, false);
+  }
+  for (const changed of [{user:'someone-else'}, {at:'2020-01-01T00:00:00.5Z'}, {resource:'other'}]) {
+    const found = accepted();
+    Object.assign(found.snapshot.canonical[0], changed);
+    assert.equal(accounted(found).wrongRows, 1, 'the evidence is right and the row is not');
+    assert.equal(accounted(found).complete, false);
+  }
+});
+
+test('an alert must exist, be the expected one and be settled, unless alerting is known to have set the event aside', () => {
   const lost = accepted();
   const [alert] = lost.snapshot.alerts.splice(0, 1);
   assert.equal(accounted(lost).missingAlerts, 1);
@@ -138,7 +161,9 @@ test('an alert must exist, be the expected one and be settled, unless alerting s
   lost.snapshot.setAside.push({consumer:'alerting', customer:'one', id:'shared'});
   assert.equal(accounted(lost).missingAlerts, 0);
   assert.equal(accounted(lost).unalerted, 1);
-  assert.equal(accounted(lost).complete, true);
+  assert.equal(accounted(lost).complete, false, 'nobody expected that');
+  assert.equal(accounted(lost, undefined, 1).complete, true);
+  assert.equal(accounted(accepted(), undefined, 1).complete, false);
   for (const wrong of [{...alert, rule:'other'}, {...alert, delivery:'PENDING'}, {...alert, delivery:'FAILED'}]) {
     const found = accepted();
     found.snapshot.alerts[0] = wrong;

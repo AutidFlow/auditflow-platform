@@ -36,8 +36,7 @@ async function send(phase, id, occurredAt, ...what) {
     if (what.includes('change')) versions.push({...event, resource:'changed-' + expected(tenant)});
     for (const version of versions) {
       await request(intake, 202, tenant, {'content-type':'application/json', 'X-Audit-Token':credentials[sourceId]}, version);
-      const {customerId, eventId, type, action, resource} = version;
-      appendFileSync(ledger, JSON.stringify({customerId, eventId, sourceId, type, action, resource}) + '\n');
+      appendFileSync(ledger, JSON.stringify({...version, sourceId}) + '\n');
     }
   }));
 }
@@ -53,12 +52,16 @@ function notifications(alerts) {
     missingNotifications:due.filter(each => !sent.has(each)).length};
 }
 
-function reconciled(stage) {
+/** The number of receipts that each consumer left is part of what a drill has to expect. */
+function reconciled(stage, alerting, enrichment) {
   const snapshot = read('snapshot');
   const entries = acknowledged();
-  const counts = {...account(entries, snapshot, readEvidence(), alertFor, new Set(superseded())), ...notifications(snapshot.alerts)};
+  const counts = {...account(entries, snapshot, readEvidence(), alertFor, new Set(superseded()), Number(alerting)),
+    ...notifications(snapshot.alerts)};
+  const receipts = consumer => snapshot.setAside.filter(row => row.consumer === consumer).length;
   write('counts', counts);
-  check(counts.complete && !counts.pending && !counts.missingNotifications,
+  check(counts.complete && !counts.pending && !counts.missingNotifications
+    && receipts('alerting') === Number(alerting) && receipts('enrichment') === Number(enrichment),
     stage + ' is not reconciled: ' + JSON.stringify(counts));
   return counts;
 }
@@ -95,6 +98,7 @@ async function wait(from, to, ...list) {
 const phrases = {
   CHECKPOINT_LOST:'the collector lost its place', LOG_REPLACED:'the database log was replaced',
   RECORDING_OFF:'the database restarted, or its log was off or could not be checked',
+  EVENTS_REFUSED:'events were refused',
   LEDGER_BEHIND:"the collector's confirmation is missing here, for example after a backup was restored",
   UNATTRIBUTED_RECORD:'a record that nobody could attribute was set aside in this deployment',
 };
@@ -125,6 +129,7 @@ async function pairs(stage, from, to, ...list) {
 
     const {body:text} = await answer(gateway + '/reports/soc2?format=text&' + period(from, to), 200, t, bearer(t, 'analysts'));
     check(text.endsWith('\nCoverage: ' + wanted.status + '\nEND OF REPORT, ' + within.length + ' events\n')
+      && /\nAccepted events processed through: \d/.test(text)
       && text.includes('\nSet aside and not stored: ' + wanted.setAside + '\n'), stage + ' text report mismatch');
     for (const [reason, words] of Object.entries(phrases)) {
       check(text.includes(words) === [...wanted.reasons, ...wanted.interruptions].includes(reason), 'Text report gives another reason');
@@ -174,6 +179,18 @@ function replayed(customer) {
   console.log('  ' + (sent.length - new Set(sent).size) + ' retained events delivered again, none stored twice');
 }
 
+/** What existed before the loss exists again, with its outcome. The number is what alerting recorded a second time. */
+function alertsAgain(missing) {
+  const outcome = ({customer, id, alert, rule, delivery}) => JSON.stringify([customer, id, alert, rule, delivery]);
+  const now = new Set(read('snapshot').alerts.map(outcome));
+  const before = read('remembered').alerts;
+  check(before.every(row => now.has(outcome(row))), 'An alert from before the loss is gone or has another outcome');
+  const held = new Set(read('held'));
+  const again = before.filter(row => !held.has(row.alert)).length;
+  check(again === Number(missing), 'Alerting recorded ' + again + ' alerts again, and ' + missing + ' were missing');
+  console.log(again);
+}
+
 /** Objects that the restored database has no receipt for. Record only what senders were told about. */
 function objects() {
   const known = new Set(read('snapshot').uploads.map(row => row.key));
@@ -188,12 +205,12 @@ function objects() {
 }
 
 /** The comparison has to fail for a difference. Prove that on the data of this run. */
-function inject() {
+function inject(alerting) {
   const lines = readEvidence();
   const compare = change => {
     const snapshot = read('snapshot');
     change(snapshot);
-    return account(acknowledged(), snapshot, lines, alertFor, new Set(superseded()));
+    return account(acknowledged(), snapshot, lines, alertFor, new Set(superseded()), Number(alerting));
   };
   const same = (row, other) => row.customer === other.customer && row.id === other.id;
   const row = compare(snapshot => {
@@ -205,14 +222,18 @@ function inject() {
   check(!digest.complete && digest.missingLines === 1, 'A wrong digest passed');
   const alert = compare(snapshot => snapshot.alerts.pop());
   check(!alert.complete && alert.missingAlerts === 1, 'A missing alert passed');
+  const excused = compare(snapshot => snapshot.setAside.push({...snapshot.alerts.pop(), consumer:'alerting'}));
+  check(!excused.complete && excused.unalerted === Number(alerting) + 1, 'An alert that alerting gave up on passed');
+  const actor = compare(snapshot => { snapshot.canonical[0].user = 'someone-else'; });
+  check(!actor.complete && actor.wrongRows === 1, 'Another user passed');
   check(compare(() => {}).complete, 'The unchanged records do not reconcile');
-  console.log('Injected a missing row, a wrong digest and a missing alert. Each one was detected.');
+  console.log('Injected a missing row, a wrong digest, a wrong user, a missing alert and one with a receipt. Each one was detected.');
 }
 
 switch (mode) {
   case 'enroll': writeFileSync('/tmp/credentials.json', readFileSync(0), {mode:0o600}); break;
   case 'send': await send(...args); break;
-  case 'settled': reconciled(args[0]); break;
+  case 'settled': reconciled(...args); break;
   case 'show': console.log('  ' + JSON.stringify(read('counts'))); break;
   case 'wait': await wait(...args); break;
   case 'pairs': await pairs(...args); break;
@@ -224,10 +245,12 @@ switch (mode) {
     // Only the moment before alerting goes back can show this
     const counts = account(acknowledged(), read('snapshot'), readEvidence(), alertFor, new Set(superseded()));
     check(counts.missingAlerts > 0 && !counts.missing && !counts.unacknowledged && !counts.wrongAlerts, 'Expected only missing alerts');
+    write('held', read('snapshot').alerts.map(row => row.alert));
     console.log(counts.missingAlerts);
     break;
   }
-  case 'inject': inject(); break;
+  case 'alerts-again': alertsAgain(...args); break;
+  case 'inject': inject(...args); break;
   case 'measured': {
     const [stage, seconds, ...more] = args;
     const counts = read('counts');

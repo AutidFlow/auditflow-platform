@@ -271,7 +271,7 @@ class ReportCoverageTest extends DatabaseTest {
         setAside("enrichment", 3, "acme", null, null, day(6)); // nothing readable but whose it is
         setAside("enrichment", 4, "acme", "e-later", TO, day(3));
         setAside("enrichment", 5, "acme", "e-stored", day(2), day(2));
-        setAside("alerting", 5, "acme", "e-retired", day(2), day(2));
+        setAside("alerting", 5, "acme", "e-retired", null, day(2));
         event("e-stored", "acme", day(2));
         jdbc.update("INSERT INTO retired_events (customer_id, event_id) VALUES ('acme', 'e-retired')");
         event("e-1", "other-co", day(9)); // the same ID is another customer's event
@@ -288,6 +288,45 @@ class ReportCoverageTest extends DatabaseTest {
         event("e-1", "acme", day(9)); // replayed
         summary("acme").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
                 .andExpect(jsonPath("$.coverage.setAside").value(0));
+    }
+
+    /** The first version of an event wins, so the one that was set aside is in no report. */
+    @Test
+    void anotherEventWithTheSameIdDoesNotResolveTheOneThatWasSetAside() throws Exception {
+        covered("acme");
+        covered("other-co");
+        processed(AFTER);
+        setAside("enrichment", 1, "acme", "e-1", day(9), day(9));
+        setAside("enrichment", 2, "acme", "e-1", day(12), day(12)); // two submissions under one ID
+        event("e-1", "acme", day(-5));
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.setAside").value(2))
+                .andExpect(jsonPath("$.coverage.confirmedThrough").value(day(9).toString()));
+        summary("other-co").andExpect(jsonPath("$.coverage.status").value("COMPLETE"));
+
+        jdbc.update("DELETE FROM set_aside_events WHERE record_offset = 2");
+        jdbc.update("DELETE FROM audit_events");
+        jdbc.update("INSERT INTO retired_events (customer_id, event_id) VALUES ('acme', 'e-1')");
+        insert("retention_horizon", "purged_before", FROM);
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.setAside").value(1));
+        // only an event from before the horizon can have been retired
+        jdbc.update("UPDATE retention_horizon SET purged_before = ?::timestamptz", day(10).toString());
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.setAside").value(0))
+                .andExpect(jsonPath("$.coverage.expiredBefore").value(day(10).toString()));
+    }
+
+    /** A late event can wait for a stopped worker, and it can belong to a period that was confirmed long ago. */
+    @Test
+    void aReportSaysHowFarProcessingIs() throws Exception {
+        covered("acme");
+        summary("acme").andExpect(jsonPath("$.coverage.processedThrough").isEmpty());
+        assertThat(download("acme", "text").andReturn().getResponse().getContentAsString())
+                .contains("\nAccepted events processed through: unknown\n");
+        processed(AFTER);
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.processedThrough").value(AFTER.toString()));
     }
 
     /** A late delivery carries events of any age. */
@@ -369,6 +408,7 @@ class ReportCoverageTest extends DatabaseTest {
                 Coverage: INCOMPLETE
                 Activity is known to be missing from this period.
                 Confirmed through: no part of this period
+                Accepted events processed through: 2026-09-10T00:00:00Z
                 Set aside and not stored: 1
                 Past retention: evidence from before 2026-08-02T00:00:00Z may have been removed
                 Any time up to 2026-09-10T00:00:00Z: a record that nobody could attribute was set aside in this deployment

@@ -78,8 +78,9 @@ BEGIN
     SELECT p.through INTO processed FROM ${flyway:defaultSchema}.processing_confirmed p;
     confirmed := greatest(clock_timestamp(), latest.confirmed_at, processed + interval '1 microsecond');
     IF latest.span IS NULL THEN
+        -- Without a reason it continues something, which a restored backup lacks
         INSERT INTO ${flyway:defaultSchema}.source_coverage
-            VALUES (tenant, source, 1, proven_from, proven_from, proven_to, coalesce(reason, 'FIRST_ENROLLMENT'), confirmed);
+            VALUES (tenant, source, 1, proven_from, proven_from, proven_to, coalesce(reason, 'LEDGER_BEHIND'), confirmed);
         RETURN proven_to;
     END IF;
 

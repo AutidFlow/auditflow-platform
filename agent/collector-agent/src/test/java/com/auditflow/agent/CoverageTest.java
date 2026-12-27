@@ -738,6 +738,67 @@ class CoverageTest {
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LEDGER_BEHIND", "EVENTS_REFUSED");
     }
 
+    /**
+     * Enrolled after the backup that the registry came back from. The
+     * checkpoint proves that this is no first enrollment, and it dates the loss.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aRegistryThatForgotTheSourceDoesNotMakeItAFirstEnrollment(boolean restarted) throws Exception {
+        acme.poll();
+        acme.poll();
+        beta.poll();
+        List<Span> untouched = beta.spans();
+        Instant settled = acme.spans().get(0).to;
+        ledger.update("DELETE FROM source_coverage WHERE customer_id = 'acme'");
+        acme.run("kept_marker");
+        if (restarted) {
+            acme.restart();
+        }
+        loseAnswer = true;
+        assertThat(acme.poll()).isFalse();
+        loseAnswer = false;
+        assertThat(acme.poll()).isTrue();
+        acme.poll();
+
+        assertThat(acme.spans()).singleElement().satisfies(span -> {
+            assertThat(span.because).isEqualTo("LEDGER_BEHIND");
+            assertThat(span.from).isEqualTo(settled);
+            assertThat(span.to).isAfterOrEqualTo(acme.received("kept_marker").get(0).at);
+        });
+        assertThat(beta.spans()).isEqualTo(untouched);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"LOG_REPLACED", "RECORDING_OFF"})
+    void aBreakThatAForgetfulRegistryLearnsOfReachesBackToTheCheckpoint(String reason) throws Exception {
+        acme.poll();
+        Instant settled = acme.spans().get(0).to;
+        ledger.execute("TRUNCATE source_coverage");
+        Instant lost;
+        if (reason.equals("LOG_REPLACED")) {
+            lost = lose("lost_marker", "TRUNCATE TABLE mysql.general_log");
+        } else {
+            acme.db.execute("SET GLOBAL general_log = OFF");
+            lost = lose("lost_marker", "SET GLOBAL general_log = ON");
+        }
+        acme.run("refuse_me");
+        claimStatus = 503;
+        assertThat(acme.poll()).isFalse();
+        claimStatus = 0;
+        loseAnswer = true;
+        assertThat(acme.poll()).isFalse();
+        loseAnswer = false;
+        assertThat(acme.poll()).isTrue();
+        acme.poll();
+
+        assertThat(acme.received("lost_marker")).isEmpty();
+        assertThat(acme.reasons()).containsExactly("LEDGER_BEHIND", reason, "EVENTS_REFUSED");
+        assertThat(acme.spans().get(0)).satisfies(span ->
+                assertThat(List.of(span.claimed, span.from, span.to)).containsOnly(settled));
+        assertGap(acme.spans(), 1, reason, settled, lost);
+    }
+
     /** What happens to a log while the collector is looking at it. The marker is never delivered. */
     private Instant lose(String marker, String... statements) {
         acme.run(marker);

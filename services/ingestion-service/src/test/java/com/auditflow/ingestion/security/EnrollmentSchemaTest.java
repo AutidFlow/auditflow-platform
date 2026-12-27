@@ -145,6 +145,34 @@ class EnrollmentSchemaTest {
         assertThat(spans("refused-first")).containsExactly("acme 0-10 EVENTS_REFUSED");
     }
 
+    /** It says that it continues, so a registry without history has lost it. After an older backup, for one. */
+    @Test
+    void aFirstClaimThatContinuesSomethingIsNotAFirstEnrollment() throws SQLException {
+        byte[] credential = mysqlSource("forgotten", "acme");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            record(credential, T, T.plusSeconds(10), null);
+        }
+        assertThat(spans("forgotten")).containsExactly("acme 0-10 LEDGER_BEHIND");
+        record(credential, T, T.plusSeconds(20), "FIRST_ENROLLMENT");
+        assertThat(spans("forgotten")).containsExactly("acme 0-10 LEDGER_BEHIND", "acme 10-20 CHECKPOINT_LOST");
+    }
+
+    /** The recovery runbook records a refusal again that only the collector's quarantine still knows. */
+    @Test
+    void theOwnerCanRecordARefusalThatARestoreForgot() throws SQLException {
+        byte[] credential = mysqlSource("refusal-again", "acme");
+        record(credential, T, T.plusSeconds(60), "FIRST_ENROLLMENT");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            owner("""
+                    DO $$ BEGIN PERFORM record_source_coverage(
+                        (SELECT verifier FROM ingestion_credentials WHERE source_id = 'refusal-again'
+                            AND revoked_at IS NULL AND expires_at > now() ORDER BY issued_at DESC LIMIT 1),
+                        '%1$s', '%1$s', 'EVENTS_REFUSED'); END $$""".formatted(T.minusSeconds(20)));
+        }
+        record(credential, T.plusSeconds(80), T.plusSeconds(90), null);
+        assertThat(gaps("refusal-again")).containsExactly("-20-60 EVENTS_REFUSED", "60-80 LEDGER_BEHIND");
+    }
+
     /** Each fails alike. In particular none looks like a source with no history yet. */
     @Test
     void onlyAnActiveDatabaseSourceHasCoverage() throws SQLException {

@@ -262,7 +262,7 @@ class SourceEnrollmentTest {
                     {"from":"2026-01-01T00:05:00Z","to":"2026-01-01T00:06:00Z"}""").statusCode()).isEqualTo(200);
 
             List<String> own = List.of("acme FIRST_ENROLLMENT 00:00:00.000001 00:02:00.000000");
-            List<String> others = List.of("beta FIRST_ENROLLMENT 00:05:00.000000 00:06:00.000000");
+            List<String> others = List.of("beta LEDGER_BEHIND 00:05:00.000000 00:06:00.000000");
             // Its own credential, with each part of the other customer's binding
             for (Database claimed : List.of(
                     new Database(acme.port, beta.source, acme.customer, acme.instance, acme.token),

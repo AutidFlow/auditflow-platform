@@ -159,7 +159,7 @@
     cap. The browser handles a completed file as a Blob.
 
 - **2026-12-26 · Report coverage.** The summary has a `coverage` object with
-  the status, `confirmedThrough`, `expiredBefore`, set-aside counts,
+  the status, `confirmedThrough`, `processedThrough`, `expiredBefore`, set-aside counts,
   deployment interruptions and each source with its gaps. The console shows
   the status in words above the numbers and lists gaps with UTC times. CSV
   has a trailing `coverage_status` column and a `-incomplete` or `-unverified`

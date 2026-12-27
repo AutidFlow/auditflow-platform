@@ -27,7 +27,7 @@ drill_restore
 unattributable_record
 
 observe
-loader drill.mjs inject
+loader drill.mjs inject "$alerting"
 assert_isolated
 compose logs --no-color | awk '
   /marker-0[0-9]|actor-0[0-9]|af1_[0-9a-f]{64}|orders AS|not-an-event/ {bad++}

@@ -19,7 +19,7 @@ const SOC2: ReportSummary = {
   coverage: COVERED,
 };
 const BROKEN: ReportCoverage = {
-  status: 'INCOMPLETE', confirmedThrough: '2026-09-02T06:30:00Z', expiredBefore: '2026-09-01T12:00:00Z',
+  status: 'INCOMPLETE', confirmedThrough: '2026-09-02T06:30:00Z', processedThrough: '2026-09-09T10:15:00Z', expiredBefore: '2026-09-01T12:00:00Z',
   setAside: 2, setAsideUndated: 1, interruptions: [{ to: '2026-09-09T00:00:00Z', reason: 'UNATTRIBUTED_RECORD' }],
   interruptionCount: 3, sourceCount: 5,
   sources: [
@@ -89,6 +89,7 @@ describe('reports', () => {
     expect(coverage).toHaveTextContent('Incomplete');
     expect(coverage).toHaveTextContent('Activity is known to be missing from this period.');
     expect(coverage).toHaveTextContent(/Confirmed through Sep 2, 2026, 06:30:00 AM UTC/);
+    expect(coverage).toHaveTextContent(/Accepted events processed through Sep 9, 2026, 10:15:00 AM UTC/);
     expect(coverage).toHaveTextContent('2 events were set aside and are not stored');
     expect(coverage).toHaveTextContent('1 event without a readable time was set aside');
     expect(coverage).toHaveTextContent(/before Sep 1, 2026, 12:00:00 PM UTC may have been removed/);
@@ -109,12 +110,13 @@ describe('reports', () => {
     renderApp('/reports', {
       'GET /api/v1/reports': () => jsonResponse(FRAMEWORKS),
       'GET /api/v1/reports/SOC2/summary': () => jsonResponse({ ...SOC2, coverage: {
-        ...COVERED, status: 'UNVERIFIED', confirmedThrough: null, sources: [], sourceCount: 0 } }),
+        ...COVERED, status: 'UNVERIFIED', confirmedThrough: null, processedThrough: null, sources: [], sourceCount: 0 } }),
     });
     const coverage = await screen.findByRole('region', { name: 'Coverage' });
     expect(coverage).toHaveTextContent('Unverified');
     expect(coverage).toHaveTextContent('Nothing proves that this period was fully collected');
     expect(coverage).toHaveTextContent('No part of this period is confirmed');
+    expect(coverage).toHaveTextContent('Nothing confirms how far accepted events are processed');
     expect(coverage).toHaveTextContent('No source was enrolled in this period');
     expect(within(coverage).queryByRole('table')).toBeNull();
   });

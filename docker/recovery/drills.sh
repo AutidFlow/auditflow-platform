@@ -1,17 +1,34 @@
 # Sourced by run.sh. Each drill opens a period, breaks something, recovers it
 # and compares what senders were told with what is stored and what each
 # customer sees. Wait for conditions, never for a fixed time.
-moment() { db -qtA -c "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"; }
+moment() { db -qtA -c "SELECT to_char((clock_timestamp() + interval '${1:-0}') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"; }
 scalar() { db -qtA -c "SELECT $1"; }
 
 mysql_owner() {
   compose exec -T "$1" sh -ec 'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; exec mysql -h127.0.0.1 -uroot -N -B mysql'
 }
 
+# What each customer's database was told to do, as customer:alias, and what of
+# it no collector could get. The ledger of the collectors has only what they
+# sent. It cannot show a row that one of them read and lost.
+issued='' lost=''
+# Receipts that each consumer has to have left by now
+alerting=0 enrichment=0
+
 # One statement per customer. The alias survives redaction and identifies it.
 activity() {
   collector_sql demo-mysql <<< "UPDATE orders AS $1_a SET status='synthetic' WHERE id=0;"
   collector_sql mysql-load-02 <<< "UPDATE orders AS $1_b SET status='synthetic' WHERE id=0;"
+  issued+=" load-01:$1_a load-02:$1_b"
+}
+# Each one has to be stored once, for its own customer, unless it is known to be lost
+unexplained_statements() {
+  db -qtA -v issued="$issued" -v lost="$lost" <<'SQL'
+SELECT count(*) FROM regexp_split_to_table(trim(:'issued'), ' ') each
+  CROSS JOIN LATERAL (SELECT count(*) AS stored, count(*) FILTER (WHERE customer_id = split_part(each, ':', 1)) AS own
+      FROM audit_events WHERE strpos(query, split_part(each, ':', 2)) > 0) e
+  WHERE stored <> own OR own <> CASE WHEN each = ANY(string_to_array(trim(:'lost'), ' ')) THEN 0 ELSE 1 END
+SQL
 }
 stored_statement() { scalar "count(*) FROM audit_events WHERE customer_id='$1' AND strpos(query, '$2')>0"; }
 
@@ -52,19 +69,23 @@ observe() {
   compose exec -T receivers node receivers.mjs receipts | compose exec -T loader sh -c 'cat > /tmp/receipts.json'
 }
 
-# Not before everything acknowledged is accounted for, with nothing left over
+# Not before everything acknowledged and everything logged is accounted for,
+# with nothing left over
 settle() {
-  local deadline=$((SECONDS+150))
+  local deadline=$((SECONDS+150)) statements
   while ((SECONDS < deadline)); do
     observe
-    if loader drill.mjs settled "$1" >/dev/null 2>&1; then
+    if [[ $(unexplained_statements) == 0 ]] && loader drill.mjs settled "$1" $alerting $enrichment >/dev/null 2>&1; then
       loader drill.mjs show
       return
     fi
     sleep 1
   done
   observe
-  loader drill.mjs settled "$1"
+  loader drill.mjs settled "$1" $alerting $enrichment
+  statements=$(unexplained_statements)
+  echo "$1: $statements logged statements are missing, stored twice or not where they belong" >&2
+  return 1
 }
 
 covered_past() {
@@ -97,7 +118,7 @@ drill_stop() {
 }
 
 drill_checkpoint() {
-  local from at to started
+  local from at to started missing
   echo 'Drill 2. One customer loses the checkpoint of its collector.'
   from=$(moment)
   loader drill.mjs remember
@@ -114,8 +135,9 @@ drill_checkpoint() {
   loader drill.mjs send checkpoint shared-checkpoint "$at" load-01 load-02 load-03
   loader drill.mjs wait "$from" "$to" load-01=INCOMPLETE:CHECKPOINT_LOST load-02=COMPLETE load-03=UNVERIFIED
   settle 'Lost checkpoint'
-  loader drill.mjs measured checkpoint $((SECONDS-started)) \
-    "$((2-$(stored_statement load-01 checkpoint_1_a)-$(stored_statement load-01 checkpoint_2_a))) of 2 logged statements lost"
+  missing=$((2-$(stored_statement load-01 checkpoint_1_a)-$(stored_statement load-01 checkpoint_2_a)))
+  ((missing == 0))
+  loader drill.mjs measured checkpoint $((SECONDS-started)) "$missing of 2 logged statements lost"
   loader drill.mjs replayed load-01
   loader drill.mjs pairs checkpoint "$from" "$to" load-01=INCOMPLETE:CHECKPOINT_LOST load-02=COMPLETE load-03=UNVERIFIED
   close_sources
@@ -127,6 +149,7 @@ drill_log() {
   from=$(moment)
   compose stop collector-load-02
   activity log_1
+  lost+=' load-02:log_1_b'
   mysql_owner mysql-load-02 <<'SQL'
 CREATE TABLE next_general_log LIKE general_log;
 RENAME TABLE general_log TO old_general_log, next_general_log TO general_log;
@@ -141,7 +164,6 @@ SQL
   loader drill.mjs send log shared-log "$at" load-01 load-02 load-03
   loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE:LOG_REPLACED load-03=UNVERIFIED
   settle 'Replaced log'
-  [[ $(stored_statement load-02 log_1_b) == 0 && $(stored_statement load-02 log_2_b) == 1 ]]
   loader drill.mjs measured log $((SECONDS-started)) '1 of 2 logged statements lost with the old log'
   loader drill.mjs pairs log "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE:LOG_REPLACED load-03=UNVERIFIED
   close_sources
@@ -175,11 +197,13 @@ SQL
   wait_for_state 'alerting receipt' "count(*)=1 FROM set_aside_events
     WHERE consumer='alerting' AND customer_id='load-01' AND event_id='shared-aside'"
   db -q -c 'DROP TRIGGER drill_refusal ON alert_history; DROP FUNCTION drill_refusal()'
+  alerting=1
   settle 'Event without its alert'
   compose stop s3
   loader drill.mjs send aside shared-aside "$at" load-02
   wait_for_state 'enrichment receipt' "count(*)=1 FROM set_aside_events
     WHERE consumer='enrichment' AND customer_id='load-02' AND event_id='shared-aside'"
+  enrichment=1
   settle 'Set-aside events'
   loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE::1 load-03=UNVERIFIED
   loader drill.mjs pairs set-aside "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE::1 load-03=UNVERIFIED
@@ -195,7 +219,6 @@ SQL
   settle 'Replayed customer'
   loader drill.mjs measured set-aside $((SECONDS-started)) '1 event without its alert, set aside by alerting'
   loader drill.mjs unchanged load-01 load-03
-  [[ $(scalar 'count(*) FROM set_aside_events') == 2 ]]
   loader drill.mjs pairs replayed "$from" "$to" load-01=COMPLETE load-02=COMPLETE load-03=UNVERIFIED
   close_sources
 }
@@ -205,8 +228,28 @@ reset_alerting() {
     --reset-offsets --to-datetime "$1" "$2"
 }
 
+# Refused events are only in the quarantine of their collector, with the time
+# they are dated. The restored ledger can lack the gap that a claim opened there.
+repeat_refusals() {
+  local at
+  while read -r at; do
+    db -qtA -v source="$2" -v at="$at" <<'SQL' >/dev/null
+WITH gaps AS (
+    SELECT opened_because, least(claimed_from, lag(covered_to) OVER (ORDER BY span)) AS gap_from, covered_from AS gap_to
+    FROM source_coverage WHERE source_id = :'source'
+)
+SELECT record_source_coverage(
+    (SELECT verifier FROM ingestion_credentials WHERE source_id = :'source'
+        AND revoked_at IS NULL AND expires_at > now() ORDER BY issued_at DESC LIMIT 1),
+    :'at', :'at', 'EVENTS_REFUSED')
+WHERE NOT EXISTS (SELECT FROM gaps WHERE opened_because = 'EVENTS_REFUSED' AND :'at' BETWEEN gap_from AND gap_to);
+SQL
+  done < <(compose exec -T "$1" sed -n 's/.*"occurredAt":"\([^"]*\)".*/\1/p' /data/enrolled.checkpoint.quarantine.jsonl)
+}
+
 drill_restore() {
-  local from at to back started downloads withdrawn records missing offsets moved repeated
+  local from at to back started downloads withdrawn records missing offsets moved repeated again
+  local old_from old_to down withdrawals enrollments
   echo 'Drill 5. The database is lost and restored from a backup.'
   from=$(moment)
   open_sources before
@@ -227,13 +270,33 @@ drill_restore() {
   loader drill.mjs send before shared-before "$at" load-01 load-02 load-03 retry change
   activity restore_2
   close_sources
+  # A database whose collector never started. No period it was active in is proven.
+  db -q -c "INSERT INTO ingestion_sources(source_id, customer_id, kind, mysql_instance, dedicated, approval_ref)
+    VALUES ('late-load-02', 'load-02', 'mysql', gen_random_uuid(), true, 'recovery-drill')"
+  # Dated by its session to 13 hours ago, which intake refuses for good
+  collector_sql demo-mysql <<< "SET time_zone='-13:00'; UPDATE orders AS refused_a SET status='synthetic' WHERE id=0;"
+  issued+=' load-01:refused_a'
+  lost+=' load-01:refused_a'
+  old_from=$(moment '-14 hours')
+  old_to=$(moment '-12 hours')
+  wait_for_state 'claim for the refusal' "EXISTS (SELECT FROM source_coverage
+    WHERE source_id='mysql-load-01' AND opened_because='EVENTS_REFUSED')"
   settle 'Before the loss'
+  loader drill.mjs remember
+  loader drill.mjs wait "$old_from" "$old_to" load-01=INCOMPLETE:EVENTS_REFUSED load-02=UNVERIFIED load-03=UNVERIFIED
   to=$(moment)
-  loader drill.mjs pairs before-loss "$from" "$to" load-01=UNVERIFIED load-02=UNVERIFIED load-03=UNVERIFIED
+  loader drill.mjs pairs before-loss "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED load-02=UNVERIFIED load-03=UNVERIFIED
+  # The list of changes that the runbook asks for
+  withdrawals=$(db -qtA -c "SELECT format('UPDATE ingestion_sources SET retired_at=%L WHERE source_id=%L;', retired_at, source_id)
+    FROM ingestion_sources WHERE retired_at > '${back}Z'")
+  enrollments=$(db -qtA -c "SELECT format('INSERT INTO ingestion_sources(source_id, customer_id, kind, mysql_instance, dedicated,
+    approval_ref, enrolled_at) VALUES (%L, %L, %L, %L, %L, %L, %L);', source_id, customer_id, kind, mysql_instance, dedicated,
+    approval_ref, enrolled_at) FROM ingestion_sources WHERE enrolled_at > '${back}Z'")
   downloads=$(($(scalar 'count(*) FROM access_log')-downloads))
 
   started=$SECONDS
   compose stop enrichment-service alerting-service ingestion-service api-gateway-service
+  down=$(moment)
   compose rm --stop --force postgres
   docker volume rm "${project}_auditflow-postgres-data" >/dev/null
   activity restore_3 # Nobody can accept this yet
@@ -247,10 +310,14 @@ drill_restore() {
     compose exec -T postgres pg_restore -U auditflow --exit-on-error --single-transaction --dbname=auditflow
   compose run --rm --no-deps -T migrate
   compose run --rm --no-deps -T local-logins
-  # The backup does not know what was withdrawn after it.
+  # The backup does not know what was withdrawn, enrolled or refused after it.
   withdrawn=$(scalar "count(*) FROM ingestion_sources WHERE kind='api' AND retired_at IS NULL")
   [[ "$withdrawn" == 3 ]]
-  close_sources
+  [[ $(scalar "count(*) FROM ingestion_sources WHERE source_id='late-load-02'") == 0 ]]
+  [[ $(scalar "count(*) FROM source_coverage WHERE opened_because='EVENTS_REFUSED'") == 0 ]]
+  db -q <<< "$withdrawals"$'\n'"$enrollments"
+  repeat_refusals collector-agent mysql-load-01
+  [[ $(scalar "count(*) FROM ingestion_sources WHERE kind='api' AND retired_at IS NULL") == 0 ]]
 
   observe
   loader drill.mjs objects | db -q -c '\copy evidence_uploads(bucket, evidence_key, object_sha256) FROM STDIN CSV'
@@ -275,15 +342,21 @@ drill_restore() {
   compose up -d --no-build --no-deps --pull never --wait --wait-timeout 150 alerting-service ingestion-service api-gateway-service
   to=$(moment)
   covered_past "$to"
-  loader drill.mjs wait "$from" "$to" load-01=INCOMPLETE:LEDGER_BEHIND load-02=INCOMPLETE:LEDGER_BEHIND load-03=UNVERIFIED
+  loader drill.mjs wait "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED,LEDGER_BEHIND load-02=INCOMPLETE:LEDGER_BEHIND \
+    load-03=UNVERIFIED
   settle 'Restored database'
-  [[ $(stored_statement load-01 restore_3_a) == 1 && $(stored_statement load-02 restore_3_b) == 1 ]]
+  again=$(loader drill.mjs alerts-again "$missing")
+  # The refusal is known again, and so is the source that was enrolled after the backup
+  loader drill.mjs wait "$old_from" "$old_to" load-01=INCOMPLETE:EVENTS_REFUSED load-02=UNVERIFIED load-03=UNVERIFIED
+  loader drill.mjs wait "$down" "$to" load-01=COMPLETE load-02=UNVERIFIED load-03=UNVERIFIED
   repeated=$(compose exec -T loader node -p 'JSON.parse(fs.readFileSync("/tmp/counts.json")).repeatedNotifications')
   ((repeated > 0))
-  loader drill.mjs measured restore $((SECONDS-started)) "$missing alerts recorded again" "$repeated notifications repeated" \
-    "$downloads access receipts lost" "$withdrawn withdrawals repeated by hand" "$records object receipts recorded by hand"
-  loader drill.mjs pairs restore "$from" "$to" load-01=INCOMPLETE:LEDGER_BEHIND load-02=INCOMPLETE:LEDGER_BEHIND load-03=UNVERIFIED
+  loader drill.mjs measured restore $((SECONDS-started)) "$again alerts recorded again" "$repeated notifications repeated" \
+    "$downloads access receipts lost" "$withdrawn withdrawals, 1 enrollment and 1 refusal repeated by hand" "$records object receipts recorded by hand"
+  loader drill.mjs pairs restore "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED,LEDGER_BEHIND load-02=INCOMPLETE:LEDGER_BEHIND \
+    load-03=UNVERIFIED
 
+  db -q -c "UPDATE ingestion_sources SET retired_at=clock_timestamp() WHERE source_id='late-load-02'"
   from=$(moment)
   activity restored
   to=$(moment)
@@ -304,6 +377,7 @@ unattributable_record() {
   kafka kafka-console-producer --topic audit-events <<< 'not-an-event'
   wait_for_state 'receipt without a customer' "count(*)=1 FROM set_aside_events WHERE customer_id IS NULL"
   loader drill.mjs wait "$from" "$to" load-0{1,2,3}=UNVERIFIED::0:UNATTRIBUTED_RECORD
+  enrichment=2
   settle 'Unattributable record'
   loader drill.mjs pairs unattributable "$from" "$to" load-0{1,2,3}=UNVERIFIED::0:UNATTRIBUTED_RECORD
 }

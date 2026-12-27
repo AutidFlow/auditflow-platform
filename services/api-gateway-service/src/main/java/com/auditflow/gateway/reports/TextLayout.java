@@ -80,6 +80,7 @@ final class TextLayout implements EvidenceReports.Layout {
             case INCOMPLETE -> "Activity is known to be missing from this period.";
         });
         row("Confirmed through: " + (found.confirmedThrough() == null ? "no part of this period" : found.confirmedThrough()));
+        row("Accepted events processed through: " + (found.processedThrough() == null ? "unknown" : found.processedThrough()));
         row("Set aside and not stored: " + found.setAside());
         if (found.setAsideUndated() > 0) {
             row("Set aside without a readable time, possibly from this period: " + found.setAsideUndated());

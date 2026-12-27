@@ -118,7 +118,8 @@ and offset headers to locate failures. Do not paste payloads into tickets.
   default. Replay before then.
 - An event in the raw dead-letter topic is missing from storage. Fix the cause,
   then [replay the customer](#replaying-one-customer). The receipt stays and
-  counts as resolved once the event is stored or retired.
+  counts as resolved once the event is stored with the same time, or retired.
+  A different event under the same ID does not resolve it.
 - An event in the enriched dead-letter topic is stored already. Only its rules
   were not checked. No command republishes it: the dead letter is not the
   stored line byte for byte, and nothing here proves that it has the canonical

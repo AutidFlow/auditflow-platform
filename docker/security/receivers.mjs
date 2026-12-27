@@ -95,8 +95,8 @@ function receiver(channel, parse) {
 }
 
 /** What a sender knows about an event that intake accepted, without its content. */
-const submitted = ({customerId, eventId, sourceId, type, action, resource}) =>
-  ({customerId, eventId, sourceId, type, action, resource});
+const submitted = ({customerId, eventId, sourceId, type, action, resource, userId, occurredAt}) =>
+  ({customerId, eventId, sourceId, type, action, resource, userId, occurredAt});
 const INGESTION = 'http://ingestion-service:8081/api/v1/';
 
 // A fixed TLS terminator on the private source network. Never accept an

@@ -170,11 +170,12 @@ recorded, they are unverified. The code tour lists
   the gap starts there.
   `record_source_coverage` takes the customer and source from the credential
   and never from the caller. It decides whether a fresh start is really a
-  lost checkpoint. Only an active MySQL source can call it.
+  lost checkpoint, and opens the first span as `LEDGER_BEHIND` when the claim
+  says that it continues something. Only an active MySQL source can call it.
 - `processing_progress` and `processing_confirmed` say how far the raw topic
-  is stored. They only move forward. If the broker was recreated and now
-  ends before the stored position, stop and reconcile. Only the owner can
-  correct the position.
+  is stored. They only move forward. If the raw topic was recreated or
+  truncated, keep intake stopped and [reconcile](PUBLICATION.md#a-recreated-raw-topic), whatever
+  its end offset is now. Only the owner can correct the position.
 - `processing_interruptions` and `retention_horizon` record accepted records
   that may be missing from storage and how far retention has reached. They
   describe the deployment and name no customer. An interruption has an end and

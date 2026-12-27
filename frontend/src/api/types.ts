@@ -227,6 +227,8 @@ export interface ReportCoverage {
   status: CoverageStatus;
   /** null when no part of the period is confirmed */
   confirmedThrough: string | null;
+  /** An event accepted after this can still be missing from any period. null when nothing was confirmed */
+  processedThrough: string | null;
   expiredBefore: string | null;
   setAside: number;
   setAsideUndated: number;

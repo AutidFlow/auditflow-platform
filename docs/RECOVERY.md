@@ -71,7 +71,11 @@ Reports on the time since then are unverified, for every customer.
 
 1. Leave ingestion and the collectors running. Kafka keeps what they accept
    for the retention of the raw topic, seven days by default. That is the
-   time you have.
+   time you have. The exception is a raw topic that was recreated or lost
+   data: stop ingestion until [the positions are reconciled](PUBLICATION.md#a-recreated-raw-topic).
+   Issue no report until step 3 is done. A late event accepted in the outage
+   can belong to a period that was confirmed before it and still reads complete.
+   Each report says through when accepted events are processed.
 2. Fix the cause and start enrichment. If the object store is down, keep
    enrichment stopped until it is back. Otherwise it sets events aside one by one.
 3. Wait until `through` passes the time of the start.
@@ -135,7 +139,10 @@ readable time.
 2. Run [the replay](DELIVERY.md#replaying-one-customer) for one customer without
    `--execute`. Compare `replayable` with the number of receipts.
 3. Run it again with `--execute`. It republishes only that customer's records.
-4. Wait until the events are stored. The receipts stay and count as resolved.
+4. Wait until the events are stored. The receipts stay and count as resolved,
+   if the stored event has the same time. If another event won that ID first,
+   the replayed one is a [conflict](DATABASE.md) and
+   its period stays incomplete. Settle it with the source owner.
 5. Replay before the dead-letter topic expires, seven days by default.
 
 If `consumer` is `alerting`, the event is stored and reports are not affected.
@@ -151,7 +158,9 @@ is younger than the retention of the topics.
 
 **With every backup**, record its time, the lag of the `alerting-service`
 group on `audit-events-enriched`, and the list of source, credential, grant
-and approval changes made since the previous one.
+and approval changes made since the previous one. For a source, keep the exact
+`enrolled_at` or `retired_at`. **Save each collector's
+`<checkpoint>.quarantine.jsonl` too.** Refused events exist nowhere else.
 
 1. Stop enrichment, alerting, ingestion and the gateway. Collectors can stay
    up. They hold their position while intake refuses them. API senders must
@@ -182,9 +191,40 @@ and approval changes made since the previous one.
    credentials, identity grants, destination approvals and deleted rules.
    Changes that granted something are gone and have to be approved again. A
    grant needs a [revision](IDENTITY.md) above the last one ever issued, not
-   above the one in the backup. A source that got its credential after the
-   backup needs a new one.
-6. List the objects in the evidence bucket that have no row in
+   above the one in the backup. Withdraw a source with its original `retired_at`,
+   a database source only after step 7, which needs it active.
+6. **Enroll every source again that was enrolled after the backup**, as the
+   database owner, with its original ID, instance and `enrolled_at`. Without
+   it, a report does not know that the source was active and can call the
+   period complete. The time cannot be corrected later:
+
+   ```sql
+   INSERT INTO ingestion_sources
+       (source_id, customer_id, kind, mysql_instance, dedicated, approval_ref, enrolled_at)
+     VALUES (...);
+   ```
+
+   A source that got its credential after the backup needs a new one. Its
+   collector keeps its checkpoint. The time before that checkpoint stays unproven.
+7. **Record every refusal again that the restored database does not know.** A
+   refused event can be dated long before the backup, and its period would read
+   complete again. Take only `occurredAt` from each line of the collector's
+   quarantine file and run this with `psql` as the database owner. It changes nothing for a
+   refusal that is still inside a known gap:
+
+   ```sql
+   WITH gaps AS (
+       SELECT opened_because, least(claimed_from, lag(covered_to) OVER (ORDER BY span)) AS gap_from, covered_from AS gap_to
+       FROM source_coverage WHERE source_id = :'source'
+   )
+   SELECT record_source_coverage(
+       (SELECT verifier FROM ingestion_credentials WHERE source_id = :'source'
+           AND revoked_at IS NULL AND expires_at > now() ORDER BY issued_at DESC LIMIT 1),
+       :'at', :'at', 'EVENTS_REFUSED')
+   WHERE NOT EXISTS (SELECT FROM gaps WHERE opened_because = 'EVENTS_REFUSED' AND :'at' BETWEEN gap_from AND gap_to);
+   ```
+
+8. List the objects in the evidence bucket that have no row in
    `evidence_uploads`. Check that the SHA-256 of each object matches its name
    and that its events were accepted. Record a receipt for each one:
 
@@ -192,23 +232,23 @@ and approval changes made since the previous one.
    INSERT INTO evidence_uploads (bucket, evidence_key, object_sha256) VALUES (...);
    ```
 
-7. Start enrichment. Its stored positions are behind the consumer group, so it
+9. Start enrichment. Its stored positions are behind the consumer group, so it
    goes back by itself. Never reset its group. Wait until
    `processing_confirmed.through` passes the time of the restore and no
    publication is pending.
-8. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
+10. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
    to before the backup, minus its lag then. Check the offsets of the dry run,
    then use `--execute`. `Falling back to latest known offset` is expected for
    a partition that got nothing after that time.
-9. Start alerting, ingestion and the gateway.
-10. Compare the acknowledged events of the senders with stored rows, conflicts
+11. Start alerting, ingestion and the gateway.
+12. Compare the acknowledged events of the senders with stored rows, conflicts
     and `set_aside_events`. The database alone cannot show what it lost.
     `docker/security/reconcile.mjs` has the comparison that the drill uses.
 
 **What customers notice.**
 
 - Alerts recorded after the backup are recorded again under the same alert ID.
-  **Their notifications go out a second time.** Warn customers before step 9.
+  **Their notifications go out a second time.** Warn customers before step 11.
 - Reports show a `LEDGER_BEHIND` gap for each database source from the backup
   to its next confirmation, even if every event came back. Later periods can be
   complete again.
@@ -216,12 +256,13 @@ and approval changes made since the previous one.
   written again. Both have a receipt, and only the second is referenced.
 
 **Alerting does not know its position.** Unlike enrichment, it cannot tell that
-the database is behind. If step 8 is skipped, the alerts between the backup
+the database is behind. If step 10 is skipped, the alerts between the backup
 and the loss are missing and nothing reports it. The drill measures
 exactly that before it moves the group back.
 
 **Loss.** Access receipts, rule changes, approvals and grants written after the
-backup. They exist nowhere else. Record the period in the incident, because
+backup, except for what you repeated from the list. They exist nowhere else.
+A refusal is lost too if the collector's quarantine file is gone. Record the period in the incident, because
 the access log cannot show who read or exported data in it.
 
 ## Records that name no customer

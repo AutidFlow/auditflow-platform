@@ -8,6 +8,8 @@ import java.util.List;
  *
  * @param confirmedThrough nothing in the period is known to be missing or unproven before this time;
  *                         null when that cannot be said of any part of it
+ * @param processedThrough everything accepted by this time is stored or set aside, for the deployment as a whole;
+ *                         null when that was never confirmed. An event accepted later can belong to any period
  * @param expiredBefore    evidence from before this time may have been removed under retention; null when
  *                         that does not reach into the period
  * @param setAside         events in the period that could not be processed and are still not stored
@@ -18,8 +20,8 @@ import java.util.List;
  * @param sources          those that were enrolled during the period or have a gap in it, the worst first
  * @param sourceCount      how many there are; more than are listed when the list was cut
  */
-public record ReportCoverage(Status status, Instant confirmedThrough, Instant expiredBefore,
-                             long setAside, long setAsideUndated,
+public record ReportCoverage(Status status, Instant confirmedThrough, Instant processedThrough,
+                             Instant expiredBefore, long setAside, long setAsideUndated,
                              List<Interruption> interruptions, int interruptionCount,
                              List<Source> sources, int sourceCount) {
 

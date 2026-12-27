@@ -107,6 +107,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private List<Reason> breaks;
     /** Where the losses behind {@link #breaks} can start. Only matters when it is before what is confirmed. */
     private Instant brokenFrom;
+    /** The registry has no history although we have a checkpoint. It was restored from before the enrollment. */
+    private boolean forgotten;
     /** By the clock of the database, a time after the last row of the pending page was written. */
     private Instant readBy;
     /** What the first page after a start without a proven checkpoint is; null for any other. */
@@ -342,7 +344,12 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         // skips. A gap that ends earlier could be hiding a part of it.
         collected = new Checkpoint(page.start + page.count, page.last,
                 !breaks.isEmpty() ? readBy : behind ? from.since() : settings.now(), state);
-        brokenFrom = breaks.isEmpty() ? null : brokenFrom(from.since());
+        forgotten = false;
+        if (!breaks.isEmpty()) {
+            Instant through = confirmed.confirmedThrough().orElse(null);
+            forgotten = opening == null && through == null;
+            brokenFrom = brokenFrom(from.since(), through);
+        }
         return List.copyOf(events);
     }
 
@@ -352,10 +359,9 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      * the clock of the server was ahead and has been corrected. Then the loss
      * is inside it, but not before the time at which it was confirmed.
      */
-    private Instant brokenFrom(Instant settledSince) {
+    private Instant brokenFrom(Instant settledSince, Instant through) {
         Instant since = collected.since();
-        Instant through = confirmed.confirmedThrough().orElse(since);
-        return !through.isAfter(since) ? since
+        return through == null || !through.isAfter(since) ? since
                 : Stream.of(since, settledSince, through.minus(AHEAD)).min(Comparator.naturalOrder()).get();
     }
 
@@ -365,6 +371,10 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         boolean recording = collected.log().recording();
         boolean first = breaks.contains(Reason.FIRST_ENROLLMENT);
         List<CoverageClaim> claims = new ArrayList<>();
+        if (forgotten) {
+            // A gap needs something before it, or the time since the checkpoint would look like none
+            claims.add(new CoverageClaim(settled.since(), settled.since(), null));
+        }
         for (Reason reason : breaks) {
             // Repeated after a refusal, a first enrollment would read as a loss
             if (reason != Reason.FIRST_ENROLLMENT || refused.isEmpty()) {
