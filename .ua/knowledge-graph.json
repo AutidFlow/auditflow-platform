@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-27T09:50:00.000Z",
-    "gitCommitHash": "e39f04bfb394b1f02b3e14f302ea2223812d7223"
+    "analyzedAt": "2026-12-27T10:20:39.000Z",
+    "gitCommitHash": "cd825ad844621ff9a3cea243df04231605676c4d"
   },
   "nodes": [
     {
