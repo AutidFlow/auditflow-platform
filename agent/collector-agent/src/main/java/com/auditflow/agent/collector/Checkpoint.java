@@ -13,7 +13,8 @@ import java.time.Instant;
  * @param position how many rows are settled, counted from the start of the table
  * @param lastRow  the id of the last of them, which shows whether it still is the same table; null when not known
  * @param since    by the clock of the database, how far these rows prove what happened. The rows after them were
- *                 written later, except while a backlog from before a gap is still being replayed
+ *                 written later, except while a backlog from before a gap is still being replayed. It stands still
+ *                 while the log is off
  * @param log      what was last reported about the log itself; null when nothing was
  */
 record Checkpoint(long position, String lastRow, Instant since, LogState log) {

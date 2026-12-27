@@ -36,7 +36,7 @@ record LogSettings(Instant now, boolean toTable, boolean silent, String text, In
             WHERE variable_name IN ('general_log', 'general_log_file', 'log_output', 'log_raw', 'sql_log_off')
             AND set_time IS NOT NULL ORDER BY set_time DESC LIMIT 1""";
 
-    /** @param silenced whether somebody set {@code sql_log_off} for new sessions */
+    /** @param silenced whether somebody set {@code sql_log_off}, for new sessions or, on MySQL 9, for one that was there */
     private record History(Instant startedAt, boolean silenced, Instant changedAt, String changedBy) {
     }
 

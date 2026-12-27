@@ -53,6 +53,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * What the ledger says about the logs of two customers, after what can happen
@@ -87,6 +88,9 @@ class CoverageTest {
     private static volatile int verifyStatus;
     private static volatile int stateStatus;
     private static volatile int claimStatus;
+    /** How many claims of one poll are taken before the answer is 429. */
+    private static volatile int claimsUntilLimit;
+    private static volatile int claimsInPoll;
     /** The claim is stored, and then the answer is lost. */
     private static volatile boolean loseAnswer;
     private static volatile String claimAnswer;
@@ -152,6 +156,7 @@ class CoverageTest {
     @BeforeEach
     void enroll() {
         batchStatus = verifyStatus = stateStatus = claimStatus = verifyStatusAfterClaim = 0;
+        claimsUntilLimit = Integer.MAX_VALUE;
         loseAnswer = false;
         claimAnswer = null;
         delivered.clear();
@@ -224,7 +229,7 @@ class CoverageTest {
             return new Answer(403, "");
         }
         boolean asks = request.getRequestMethod().equals("GET");
-        int instead = asks ? stateStatus : claimStatus;
+        int instead = asks ? stateStatus : ++claimsInPoll > claimsUntilLimit ? 429 : claimStatus;
         if (instead != 0) {
             return new Answer(instead, "");
         }
@@ -286,6 +291,13 @@ class CoverageTest {
         assertThat(span.because).isEqualTo(because);
         assertThat(List.of(includes, andIncludes)).allSatisfy(time ->
                 assertThat(time).isBetween(span.claimed.isBefore(end) ? span.claimed : end, span.from));
+    }
+
+    /** The gap shows at once, at the end of what was proven, and has no end yet. */
+    private void assertOpenGap(List<Span> before) {
+        Instant proven = before.get(before.size() - 1).to;
+        assertThat(acme.spans()).startsWith(before.toArray(Span[]::new)).hasSize(before.size() + 1)
+                .last().isEqualTo(new Span(proven, proven, proven, "RECORDING_OFF"));
     }
 
     /** One customer's server and the collector that reads it. */
@@ -399,6 +411,7 @@ class CoverageTest {
         boolean poll() {
             // as if the wait after the last failure was over
             publisher();
+            claimsInPoll = 0;
             new AgentRunner(List.of(collector), publisher).poll();
             return publisher.ready();
         }
@@ -490,6 +503,41 @@ class CoverageTest {
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
     }
 
+    /** Intake limits how often one source may claim, and a page can need several. */
+    @Test
+    void aClaimThatHasToWaitKeepsItsPlace() throws Exception {
+        acme.poll();
+        acme.run("refuse_me");
+        acme.run("kept_marker");
+        acme.db.execute("TRUNCATE TABLE mysql.general_log");
+        acme.run("refuse_me");
+        acme.run("refuse_me_too");
+        String before = acme.saved();
+        claims.clear();
+        claimsUntilLimit = 2;
+        assertThat(acme.poll()).isFalse();
+        assertThat(acme.poll()).isFalse();
+        assertThat(acme.saved()).isEqualTo(before);
+        claimsUntilLimit = Integer.MAX_VALUE;
+        assertThat(acme.poll()).isTrue();
+        assertThat(acme.saved()).isNotEqualTo(before);
+        assertThat(claims.stream().distinct()).as("the same three each time").hasSize(3);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LOG_REPLACED", "EVENTS_REFUSED");
+    }
+
+    @Test
+    void aBacklogSpendsNoClaimsOnPagesThatProveNothing() {
+        acme.restart(Duration.ZERO, 5);
+        acme.poll();
+        claims.clear();
+        for (int i = 0; i < 40; i++) {
+            acme.run("backlog_marker");
+        }
+        acme.poll();
+        assertThat(acme.received("backlog_marker")).hasSize(40);
+        assertThat(claims).hasSize(1);
+    }
+
     @Test
     void nothingIsClaimedForWhatWasNotDelivered() throws Exception {
         acme.poll();
@@ -528,7 +576,7 @@ class CoverageTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {403, 503})
+    @ValueSource(ints = {403, 429, 503})
     void aRegistryThatDoesNotAnswerIsNotAFirstEnrollment(int status) throws Exception {
         acme.run("early_marker");
         acme.restart(Duration.ofHours(1), 500);
@@ -584,7 +632,7 @@ class CoverageTest {
         Instant unseen = acme.now();
         acme.poll();
         acme.poll();
-        assertThat(acme.spans()).isEqualTo(before);
+        assertOpenGap(before);
 
         acme.db.execute("SET GLOBAL general_log = ON");
         Instant on = acme.now();
@@ -592,6 +640,7 @@ class CoverageTest {
         acme.poll();
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF");
         assertGap(acme.spans(), 1, "RECORDING_OFF", unseen, on);
+        assertThat(acme.spans().get(1).to).isAfterOrEqualTo(on);
     }
 
     @Test
@@ -621,7 +670,7 @@ class CoverageTest {
             unreadable = acme.now();
             acme.poll();
             acme.poll();
-            assertThat(acme.spans()).isEqualTo(before);
+            assertOpenGap(before);
         } finally {
             acme.db.execute("GRANT SELECT ON mysql.general_log TO agent");
         }
@@ -631,7 +680,6 @@ class CoverageTest {
         assertThat(acme.spans()).hasSize(2);
     }
 
-    /** The loss is known from the start, and what follows it when the log comes back. */
     @Test
     void aCheckpointLostWhileTheLogIsOffKeepsBothReasons() throws Exception {
         acme.poll();
@@ -639,15 +687,15 @@ class CoverageTest {
         acme.db.execute("SET GLOBAL general_log = OFF");
         acme.restart();
         acme.poll();
-        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "CHECKPOINT_LOST");
-        assertThat(acme.spans().get(1)).satisfies(span -> assertThat(span.to).isEqualTo(span.from));
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "CHECKPOINT_LOST", "RECORDING_OFF");
+        assertThat(acme.spans().get(2).to).as("nothing is covered since the loss").isEqualTo(acme.spans().get(1).from);
         acme.db.execute("SET GLOBAL general_log = ON");
         acme.poll();
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "CHECKPOINT_LOST", "RECORDING_OFF");
     }
 
     @Test
-    void refusedEventsAreGapsAtTheirOwnTimes() throws Exception {
+    void refusedEventsOnOnePageAreOneGapAroundAllOfThem() throws Exception {
         acme.poll();
         beta.poll();
         Instant first = acme.now();
@@ -662,11 +710,10 @@ class CoverageTest {
         acme.poll();
         beta.poll();
 
-        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "EVENTS_REFUSED", "EVENTS_REFUSED");
-        assertGap(acme.spans(), 1, "EVENTS_REFUSED", first, first);
-        Span second = acme.spans().get(2);
-        assertThat(second.claimed).isBetween(acme.received("kept_marker").get(0).at, last);
-        assertThat(second.from).as("the time before the second refusal is not whole either").isEqualTo(second.claimed);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "EVENTS_REFUSED");
+        assertGap(acme.spans(), 1, "EVENTS_REFUSED", first, acme.received("kept_marker").get(0).at);
+        assertThat(acme.spans().get(1).from).as("up to the second refusal")
+                .isBetween(acme.received("kept_marker").get(0).at, last);
         assertThat(beta.reasons()).containsExactly("FIRST_ENROLLMENT");
     }
 
@@ -896,7 +943,7 @@ class CoverageTest {
             acme.poll();
             assertThat(acme.received("hidden_marker")).isEmpty();
             assertThat(acme.received("visible_marker")).as("what is logged is still delivered").hasSize(1);
-            assertThat(acme.spans()).isEqualTo(before);
+            assertOpenGap(before);
 
             acme.restartServer();
             acme.poll();
@@ -905,6 +952,130 @@ class CoverageTest {
         } finally {
             acme.restartServer();
         }
+    }
+
+    /** MySQL logs the statement itself, whatever its form, and nothing that the session does after it. */
+    @Test
+    void aSessionThatLeavesTheLogEndsCoverage() throws Exception {
+        acme.poll();
+        beta.poll();
+        List<Span> before = acme.spans();
+        List<String> forms = List.of("SET SESSION sql_log_off = 1", "SET sql_log_off = ON", "SET LOCAL sql_log_off = TRUE",
+                "SET @@session.sql_log_off = 1", "set @@SQL_LOG_OFF := 1", "SET @a = 1, SESSION `sql_log_off` = 1",
+                "SET /* x */ SESSION /*!80000 sql_log_off */ = 1", "PREPARE s FROM 'SET SESSION sql_log_off = 1'; EXECUTE s",
+                "SET @s = 'SET sql_log_off = 1'; PREPARE s FROM @s; EXECUTE s");
+        try {
+            for (String form : forms) {
+                var session = connection(ACME_SERVER, "root", "test");
+                try {
+                    var silent = new JdbcTemplate(session);
+                    for (String statement : form.split("; ")) {
+                        silent.execute(statement);
+                    }
+                    assertThat(silent.queryForObject("SELECT @@session.sql_log_off", Boolean.class)).as(form).isTrue();
+                    silent.execute("SELECT 1 AS hidden_marker");
+                } finally {
+                    session.destroy();
+                }
+            }
+            acme.run("visible_marker");
+            acme.poll();
+            acme.restart();
+            acme.poll();
+            assertThat(delivered).as("each statement is evidence").filteredOn(event -> event.customer.equals("acme")
+                    && event.query.toUpperCase().startsWith("SET ") && event.query.toLowerCase().contains("sql_log_off"))
+                    .hasSize(forms.size());
+            assertThat(acme.received("hidden_marker")).isEmpty();
+            assertThat(acme.received("visible_marker")).hasSize(1);
+            assertOpenGap(before);
+            beta.poll();
+            assertThat(beta.reasons()).containsExactly("FIRST_ENROLLMENT");
+
+            Files.delete(acme.checkpoint);
+            acme.restart();
+            acme.poll();
+            acme.poll();
+            assertThat(acme.reasons()).endsWith("CHECKPOINT_LOST", "RECORDING_OFF");
+            assertThat(acme.spans()).last().satisfies(span -> assertThat(span.to).isEqualTo(span.from));
+        } finally {
+            acme.restartServer();
+        }
+    }
+
+    /** The log does not tell that a statement failed, so the attempt has to count. */
+    @Test
+    void anAttemptToLeaveTheLogEndsCoverageToo() {
+        acme.poll();
+        List<Span> before = acme.spans();
+        var session = connection(ACME_SERVER, "agent", "read-only");
+        try {
+            assertThatThrownBy(() -> new JdbcTemplate(session).execute("SET SESSION sql_log_off = 1"))
+                    .isInstanceOf(DataAccessException.class);
+        } finally {
+            session.destroy();
+        }
+        acme.poll();
+        acme.restart();
+        acme.poll();
+        assertOpenGap(before);
+    }
+
+    /** Neither an emptied log, nor one that cannot be read, nor a refused event brings the session back. */
+    @Test
+    void aSessionOutsideTheLogStaysAGapUntilTheServerRestarts() throws Exception {
+        acme.poll();
+        Instant proven = acme.spans().get(0).to;
+        acme.db.execute("SET SESSION sql_log_off = 1");
+        acme.poll();
+        acme.db.execute("SET SESSION sql_log_off = 0");
+        acme.db.execute("TRUNCATE TABLE mysql.general_log");
+        acme.poll();
+        acme.db.execute("REVOKE SELECT ON mysql.general_log FROM agent");
+        try {
+            acme.poll();
+        } finally {
+            acme.db.execute("GRANT SELECT ON mysql.general_log TO agent");
+        }
+        acme.before("performance_schema", () -> {
+            throw new PermissionDeniedDataAccessException("synthetic", null);
+        });
+        acme.poll();
+        acme.run("refuse_me");
+        acme.poll();
+        acme.poll();
+        Instant hidden = acme.now();
+        assertThat(acme.spans().get(0).to).isEqualTo(proven);
+        assertThat(acme.spans().stream().skip(1)).as("nothing is covered").allSatisfy(span ->
+                assertThat(span.to).isEqualTo(span.from));
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF", "LOG_REPLACED",
+                "RECORDING_OFF", "EVENTS_REFUSED");
+
+        acme.restartServer();
+        Instant up = acme.now();
+        acme.poll();
+        acme.run("after_restart");
+        acme.poll();
+        assertThat(acme.reasons()).hasSize(6);
+        assertGap(acme.spans(), 5, "RECORDING_OFF", hidden, up);
+        assertThat(acme.spans().get(5).to).isAfterOrEqualTo(acme.received("after_restart").get(0).at);
+    }
+
+    /** The log outlives a restart of the server, and sessions do not. */
+    @Test
+    void aSessionOfAnEarlierRunOfTheServerNoLongerCounts() {
+        acme.db.execute("SET GLOBAL general_log = OFF");
+        acme.db.execute("CREATE TABLE mysql.earlier_log LIKE mysql.general_log");
+        acme.db.execute("INSERT INTO mysql.earlier_log VALUES (NOW(6) - INTERVAL 2 DAY, 'root[root] @ localhost []', 7, 1,"
+                + " 'Query', 'SET SESSION sql_log_off = 1')");
+        acme.db.execute("RENAME TABLE mysql.general_log TO mysql.replaced_log, mysql.earlier_log TO mysql.general_log");
+        acme.db.execute("DROP TABLE mysql.replaced_log");
+        acme.db.execute("SET GLOBAL general_log = ON");
+        acme.restart(Duration.ofDays(3), 500);
+        acme.poll();
+        Instant enrolled = acme.now();
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
+        assertThat(acme.spans().get(0).to).isAfterOrEqualTo(enrolled);
     }
 
     @Test
@@ -916,7 +1087,7 @@ class CoverageTest {
         });
         acme.poll();
         Instant unknown = acme.now();
-        assertThat(acme.spans()).isEqualTo(before);
+        assertOpenGap(before);
         acme.poll();
         assertThat(acme.spans()).hasSize(2);
         assertGap(acme.spans(), 1, "RECORDING_OFF", unknown, unknown);

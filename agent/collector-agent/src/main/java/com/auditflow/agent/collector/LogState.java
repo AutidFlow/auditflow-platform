@@ -13,8 +13,22 @@ import java.time.Instant;
  *                  This gives away a log that was off and on again between two polls
  * @param startedAt when the server started, null when it is not known. A restart forgets {@code changedAt}.
  *                  The last release did not save this
+ * @param silentRun when the server started on which a session can have left the log, {@link Instant#EPOCH} when that is
+ *                  not known; null when none did. Only the end of that run is sure to end the session
  */
-record LogState(boolean recording, String settings, Instant changedAt, Instant startedAt) {
+record LogState(boolean recording, String settings, Instant changedAt, Instant startedAt, Instant silentRun) {
+
+    /** @param startedAt when the server started that is asked now, null when it does not say */
+    static Instant silentRun(LogState before, boolean silenced, Instant startedAt) {
+        if (silenced) {
+            return startedAt == null ? Instant.EPOCH : startedAt;
+        }
+        Instant known = before == null ? null : before.silentRun;
+        if (known == null || startedAt == null || known.equals(startedAt)) {
+            return known;
+        }
+        return known.equals(Instant.EPOCH) ? startedAt : null;
+    }
 
     /** @param before what was reported last, or null when nothing ever was */
     boolean isNewsAfter(LogState before) {
