@@ -51,7 +51,11 @@ repository does not configure them. Prove each one in the target environment.
    stored events. If part of the topic has expired, the first start
    records `RECORDS_EXPIRED` and earlier periods stay incomplete.
 5. Wait until `processing_confirmed.through` follows the clock. Then start
-   alerting and the gateway, and upgrade the collectors one at a time.
+   alerting and the gateway, and upgrade the collectors one at a time. The
+   alerting identity must be allowed to describe the enriched topic, or it
+   cannot set a failed event aside. The gateway does not start with an
+   `AUDIT_DATABASE_POOL` below 9, unless you
+   [lower its two limits](SECURITY.md#verification-and-incident-response).
 6. Check one report per customer. Coverage starts at the upgrade. Earlier
    periods are unverified and stay so.
 
@@ -64,12 +68,15 @@ Run these as the database owner. They return no event content.
 
 ```sql
 SELECT through, clock_timestamp() - through AS behind FROM processing_confirmed;
+SELECT partition, next_offset, broken_at FROM processing_progress WHERE broken_at IS NOT NULL;
 SELECT customer_id, lost, sum(cardinality(offsets)) AS events, min(earliest), min(accepted_at) FROM accepted_batches GROUP BY 1, 2;
 SELECT consumer, customer_id IS NULL AS unattributed, count(*) FROM set_aside_events GROUP BY 1, 2;
 SELECT to_at, reason FROM processing_interruptions ORDER BY to_at DESC LIMIT 20;
 SELECT customer_id, source_id, span, opened_because, claimed_from, covered_from
   FROM source_coverage WHERE opened_because <> 'FIRST_ENROLLMENT' ORDER BY covered_from DESC LIMIT 20;
 ```
+
+A row from the second query means that [the raw topic lost its log](PUBLICATION.md#a-raw-topic-that-lost-its-log).
 
 Keep customer names out of messages to other customers. A gap or a set-aside
 record appears only in the reports of the customer it belongs to.

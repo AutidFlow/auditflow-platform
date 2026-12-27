@@ -252,8 +252,10 @@ gets 429, and the console asks once more after two seconds. Never
 infer complete delivery from a green liveness probe. Create alarms for
 `auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed`,
 `auditflow.enrichment.disputed`, `auditflow.enrichment.topic.replaced` and
-`auditflow.enrichment.log.lost`. Each one means that
-[somebody has to act](RECOVERY.md#damaged-records).
+`auditflow.enrichment.log.lost`. Each one means that somebody has to act:
+on [a damaged or disputed record](RECOVERY.md#damaged-records),
+[a replaced topic](PUBLICATION.md#a-recreated-raw-topic) or
+[a lost log](PUBLICATION.md#a-raw-topic-that-lost-its-log).
 
 Customers share raw partitions, so a backlog from one of them can delay the
 events of another. A customer whose events wait sees them as not stored yet in

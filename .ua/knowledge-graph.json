@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-27T10:20:39.000Z",
-    "gitCommitHash": "cd825ad844621ff9a3cea243df04231605676c4d"
+    "analyzedAt": "2026-12-27T12:51:22.436Z",
+    "gitCommitHash": "9addd27f7262fa665a52617551d5cce8850cfb00"
   },
   "nodes": [
     {
@@ -1035,7 +1035,7 @@
       "type": "file",
       "name": "AuditLogRepository.java",
       "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/data/AuditLogRepository.java",
-      "summary": "Retrieves event pages and details with explicit tenant predicates.",
+      "summary": "Retrieves event pages and details with explicit tenant predicates. Text searches have a limited allowance.",
       "tags": [
         "gateway",
         "postgres",
@@ -1895,7 +1895,7 @@
       "type": "file",
       "name": "ProcessingProgress.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
-      "summary": "Compares the consumer position with the offset stored next to the events. Goes back when the database is behind and holds everything when the topic was replaced.",
+      "summary": "Compares the consumer position with the offset stored next to the events. Goes back when the database is behind and holds everything when the topic was replaced or lost its log.",
       "tags": [
         "recovery",
         "kafka"
@@ -1907,7 +1907,7 @@
       "type": "file",
       "name": "ProcessingConfirmer.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
-      "summary": "Gives operators the time through which everything accepted is stored or set aside, and removes settled entries from the ledger. Alarms the operator when two customers claim one record.",
+      "summary": "Has every stored position checked against the broker, which reports wait for. Gives operators the time through which everything accepted is stored or set aside, and removes settled entries from the ledger. Alarms the operator when two customers claim one record.",
       "tags": [
         "recovery",
         "coverage"
@@ -2079,7 +2079,7 @@
       "type": "file",
       "name": "RawTopic.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java",
-      "summary": "Knows the ID and the ends of the raw topic. Without an answer enrichment waits.",
+      "summary": "Knows the ID and the ends of the raw topic, and whether its log still has the last stored record. Without an answer enrichment waits.",
       "tags": [
         "recovery",
         "kafka"
@@ -2091,7 +2091,7 @@
       "type": "file",
       "name": "AuditDeadLetters.java",
       "filePath": "shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java",
-      "summary": "Sets a failed record aside with a dead letter and a receipt. Asks the ledger whose a damaged record is, and alarms the operator when it is nobody’s.",
+      "summary": "Sets a failed record aside with a dead letter and a receipt. Holds the offset if the receipt there is of another event. Asks the ledger whose a damaged record is, and alarms the operator when it is nobody’s.",
       "tags": [
         "common",
         "dead-letter",
@@ -2129,7 +2129,7 @@
       "type": "file",
       "name": "TopicAdmin.java",
       "filePath": "shared/common-lib/src/main/java/com/auditflow/common/kafka/TopicAdmin.java",
-      "summary": "Asks the broker about topics for intake and enrichment. A topic that was made again has another ID. A client whose question failed is replaced.",
+      "summary": "Asks the broker about topics for intake, enrichment and alerting. A topic that was made again has another ID. A client whose question failed is replaced.",
       "tags": [
         "common",
         "kafka",
