@@ -1,6 +1,7 @@
 package com.auditflow.gateway.controllers;
 
 import com.auditflow.gateway.DatabaseTest;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -35,6 +36,12 @@ class SharedPoolTest extends DatabaseTest {
     private static final int AT_ONCE = 24;
 
     private final HttpClient http = HttpClient.newHttpClient();
+
+    /** Deleting this many rows leaves their pages behind, and other tests look at what the planner makes of the size. */
+    @AfterEach
+    void leaveNoDeadRows() {
+        jdbc.execute("TRUNCATE audit_events, audit_event_counts, alert_history");
+    }
 
     @Test
     void oneCustomersSlowSummariesLeaveTheOthersAConnection() throws Exception {
