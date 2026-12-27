@@ -185,6 +185,42 @@ class EnrollmentSchemaTest {
                 "acme 50-60 EVENTS_REFUSED", "acme 70-70 TIMES_UNCERTAIN");
     }
 
+    /** One break per page of an idle collector is 240 an hour. Beyond that nothing is dropped, only told less exactly. */
+    @Test
+    void aSourceThatBreaksAllTheTimeAddsOnlySoManySpansInAnHour() throws SQLException {
+        byte[] credential = mysqlSource("breaks-always", "acme");
+        byte[] calm = mysqlSource("calm", "acme");
+        record(credential, T, T.plusSeconds(1), "FIRST_ENROLLMENT");
+        for (int i = 1; i < 240; i++) {
+            record(credential, T.plusSeconds(10 * i), T.plusSeconds(10 * i + 1), "EVENTS_REFUSED");
+        }
+        assertThat(spans("breaks-always")).hasSize(240).last().isEqualTo("acme 2390-2391 EVENTS_REFUSED");
+
+        record(credential, T.plusSeconds(2391), T.plusSeconds(2399), null);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            record(credential, T.plusSeconds(2400), T.plusSeconds(2401), "EVENTS_REFUSED");
+        }
+        assertThat(spans("breaks-always")).as("the latest gap takes in what was proven since").hasSize(240)
+                .last().isEqualTo("acme 2400-2401 EVENTS_REFUSED");
+        assertThat(gaps("breaks-always")).endsWith("2371-2380 EVENTS_REFUSED", "2381-2400 EVENTS_REFUSED");
+
+        for (int i = 241; i < 260; i++) {
+            record(credential, T.plusSeconds(10 * i), T.plusSeconds(10 * i + 1), i % 2 == 0 ? "EVENTS_REFUSED" : "RECORDING_OFF");
+        }
+        assertThat(gaps("breaks-always")).as("each reason stays, once").hasSize(240)
+                .endsWith("2371-2380 EVENTS_REFUSED", "2381-2580 EVENTS_REFUSED", "2401-2590 RECORDING_OFF");
+        assertThat(record(credential, T.plusSeconds(2591), T.plusSeconds(2600), null)).isEqualTo(T.plusSeconds(2600));
+        assertThat(spans("breaks-always")).as("what follows is proven as before").last().isEqualTo("acme 2590-2600 RECORDING_OFF");
+
+        record(calm, T, T.plusSeconds(1), "FIRST_ENROLLMENT");
+        record(calm, T.plusSeconds(10), T.plusSeconds(11), "RECORDING_OFF");
+        assertThat(spans("calm")).as("another source has its own allowance").hasSize(2);
+
+        owner("UPDATE source_coverage SET opened_at = opened_at - interval '1 hour' WHERE source_id = 'breaks-always'");
+        record(credential, T.plusSeconds(2700), T.plusSeconds(2701), "RECORDING_OFF");
+        assertThat(gaps("breaks-always")).as("an hour later").endsWith("2401-2590 RECORDING_OFF", "2600-2700 RECORDING_OFF");
+    }
+
     @Test
     void onlyTheFirstSpanCanBeAFirstEnrollment() throws SQLException {
         byte[] credential = mysqlSource("mislabelled", "acme");

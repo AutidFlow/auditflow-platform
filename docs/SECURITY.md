@@ -242,7 +242,13 @@ needs. Readers receive no signing key and have no evidence volume mounted.
 Monitor consumer lag, dead-letter arrivals, conflicting event IDs, pending publications,
 oldest unsettled publication age, pending
 notifications and failed deliveries. Quotas and concurrency limits apply per
-instance. Size the total database connection budget across replicas. Never
+instance. Size the total database connection budget across replicas. In each
+gateway a customer gets one download, one dry run and two report summaries or
+text searches at a time. All customers together get
+`audit.database.heavy-requests` (4) of the first two and
+`audit.database.look-ups` (4) of the others. The gateway does not start unless
+both together are fewer than `AUDIT_DATABASE_POOL` (10). Beyond that a request
+gets 429, and the console asks once more after two seconds. Never
 infer complete delivery from a green liveness probe. Create alarms for
 `auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed`,
 `auditflow.enrichment.disputed` and `auditflow.enrichment.topic.replaced`. Each one means that

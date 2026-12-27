@@ -51,6 +51,8 @@ Coverage starts at enrollment, once the first page is read. Events that `AGENT_S
 
 If the collector stops after recording a break and before saving its checkpoint, the next start finds the break again and records a second gap next to the first. It never shows less than was lost. For a first enrollment this reads as a lost checkpoint and replays up to 28 hours from before it. Repeated gaps with the same reason that touch become one, also when gaps with other reasons touch them.
 
+The registry keeps up to 240 breaks per source and hour one by one, one for each page at the default `agent.poll-ms` of 15 seconds. A source that breaks more often gets wider gaps for the rest of that hour. They take in the short periods that were proven between the breaks. Every reason stays listed and no gap is left out, but where exactly each of them began and ended is lost. A collector that catches up on a log full of refused events can get there too. Find out why they are refused.
+
 Keep the clock of the source database right. The registry refuses a claim that ends more than five minutes ahead of its own clock, and the collector holds the checkpoint until that time has come. A session can date its log rows in a time zone of its own. A refused event that seems to come from the future counts at the time its page was read.
 
 ### Rows with another time

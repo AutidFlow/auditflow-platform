@@ -1,0 +1,110 @@
+package com.auditflow.gateway.controllers;
+
+import com.auditflow.gateway.DatabaseTest;
+import org.junit.jupiter.api.Test;
+
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** All customers share one pool of connections, and one of them must not be able to empty it. */
+class SharedPoolTest extends DatabaseTest {
+
+    private static final Instant FROM = Instant.parse("2026-08-01T00:00:00Z");
+    private static final Instant TO = Instant.parse("2026-09-01T00:00:00Z");
+    private static final String WINDOW = "from=" + FROM + "&to=" + TO;
+
+    /** Far more than the connections there are, as several browsers can ask. */
+    private static final int AT_ONCE = 24;
+
+    private final HttpClient http = HttpClient.newHttpClient();
+
+    @Test
+    void oneCustomersSlowSummariesLeaveTheOthersAConnection() throws Exception {
+        manySpansAndConflicts("acme");
+        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/reports/soc2/summary?" + WINDOW)).isLessThan(Duration.ofSeconds(2));
+    }
+
+    /** No index helps with a piece of text, so a search reads every event of its period. */
+    @Test
+    void oneCustomersSlowSearchesLeaveTheOthersAConnection() throws Exception {
+        jdbc.update("""
+                INSERT INTO audit_events (event_id, customer_id, occurred_at, event_type, resource)
+                SELECT 'e-' || i, 'acme', ?::timestamptz + i * interval '1 second', 'AUTH_EVENT', repeat('orders ', 60)
+                FROM generate_series(1, 150000) i""", FROM.toString());
+        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/audit-logs?q=nowhere&" + WINDOW)).isLessThan(Duration.ofSeconds(2));
+    }
+
+    /** @return the longest that one ordinary request of another customer took */
+    private Duration othersWaitWhileAcmeAsksFor(String path) throws Exception {
+        event("e-1", "other-co", FROM.plusSeconds(60), "controls", "SOC2:CC6.1");
+        AtomicBoolean enough = new AtomicBoolean();
+        Set<Integer> answers = ConcurrentHashMap.newKeySet();
+        List<CompletableFuture<Void>> running = new ArrayList<>();
+        for (int i = 0; i < AT_ONCE; i++) {
+            running.add(askUntil(enough, answers, path));
+        }
+        Duration longest = Duration.ZERO;
+        try {
+            Thread.sleep(1_000); // all of them are asking by now
+            for (int round = 0; round < 10; round++) {
+                for (String ordinary : List.of("/api/v1/audit-logs?" + WINDOW, "/api/v1/stats?" + WINDOW,
+                        "/api/v1/reports/soc2/summary?" + WINDOW, "/api/v1/audit-logs?q=nothing&" + WINDOW)) {
+                    Instant asked = Instant.now();
+                    HttpResponse<String> answer = http.send(request("other-co", ordinary), HttpResponse.BodyHandlers.ofString());
+                    Duration took = Duration.between(asked, Instant.now());
+                    assertThat(answer.statusCode()).as(ordinary + " after " + took + ": " + answer.body()).isEqualTo(200);
+                    longest = took.compareTo(longest) > 0 ? took : longest;
+                }
+            }
+        } finally {
+            enough.set(true);
+            running.forEach(CompletableFuture::join);
+        }
+        // It gets its own answers too, and hears when to come back for the rest
+        assertThat(answers).containsExactlyInAnyOrder(200, 429);
+        return longest;
+    }
+
+    private CompletableFuture<Void> askUntil(AtomicBoolean enough, Set<Integer> answers, String path) {
+        return http.sendAsync(request("acme", path), HttpResponse.BodyHandlers.ofString()).thenCompose(answer -> {
+            answers.add(answer.statusCode());
+            return enough.get() ? CompletableFuture.completedFuture(null) : askUntil(enough, answers, path);
+        });
+    }
+
+    private HttpRequest request(String customer, String path) {
+        return HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path)).header("X-Customer-Id", customer).build();
+    }
+
+    private void manySpansAndConflicts(String customer) {
+        for (String source : List.of("db-1", "db-2", "db-3")) {
+            insert("ingestion_sources", "source_id", source, "customer_id", customer, "kind", "mysql", "approval_ref", "A",
+                    "mysql_instance", UUID.randomUUID(), "dedicated", true, "enrolled_at", FROM.minus(Duration.ofDays(900)));
+            // one break every six minutes for two years, up to the end of the period
+            jdbc.update("""
+                    INSERT INTO source_coverage (customer_id, source_id, span, claimed_from, covered_from, covered_to,
+                                                 opened_because, confirmed_at)
+                    SELECT ?, ?, i, at, at, at + interval '5 minutes', 'EVENTS_REFUSED', at
+                    FROM (SELECT i, ?::timestamptz - (175000 - i) * interval '6 minutes' AS at FROM generate_series(1, 175000) i) s""",
+                    customer, source, TO.toString());
+        }
+        jdbc.update("""
+                INSERT INTO event_conflicts (customer_id, event_id, evidence_key, evidence_sha256, occurred_at)
+                SELECT ?, 'e-1', 'customer_id=' || ? || '/' || i, encode(sha256(i::text::bytea), 'hex'),
+                       ?::timestamptz + i * interval '1 second'
+                FROM generate_series(1, 300000) i""", customer, customer, FROM.toString());
+    }
+}

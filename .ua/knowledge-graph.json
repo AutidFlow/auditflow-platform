@@ -1178,7 +1178,7 @@
       "type": "file",
       "name": "HeavyWork.java",
       "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/data/HeavyWork.java",
-      "summary": "Limits simultaneous expensive report and preview operations.",
+      "summary": "Limits simultaneous reports and dry runs, and separately summaries and text searches, so that no customer can empty the connection pool.",
       "tags": [
         "gateway",
         "limits",

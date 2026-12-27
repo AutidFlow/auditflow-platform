@@ -174,6 +174,49 @@ class ReportCoverageTest extends DatabaseTest {
                 .andExpect(jsonPath("$.coverage.sources[0].sourceId").value("acme-late"));
     }
 
+    /** Years of spans around the period change nothing in it, unless a later one says that it lost something from then. */
+    @Test
+    void onlyTheSpansThatTouchThePeriodCount() throws Exception {
+        source("acme-db", "acme", "mysql", BEFORE, null);
+        for (int i = 1; i <= 5; i++) {
+            span("acme-db", "acme", i, day(-10 + i), day(-10 + i).plusSeconds(60), i == 1 ? "FIRST_ENROLLMENT" : "RECORDING_OFF");
+        }
+        span("acme-db", "acme", 6, day(4), day(34), "LOG_REPLACED"); // the gap before it began long before the period
+        for (int i = 7; i <= 12; i++) {
+            span("acme-db", "acme", i, day(28 + i), day(28 + i).plusSeconds(60), "RECORDING_OFF");
+        }
+        summary("acme").andExpect(jsonPath("$.coverage.sources[0].gapCount").value(1))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[0].from").value(day(-5).plusSeconds(60).toString()))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[0].to").value(day(4).toString()))
+                .andExpect(jsonPath("$.coverage.sources[0].coveredFrom").value(day(4).toString()))
+                .andExpect(jsonPath("$.coverage.sources[0].coveredThrough").value(TO.toString()));
+
+        span("acme-db", "acme", 13, day(20), day(50), day(51), "EVENTS_REFUSED");
+        span("acme-db", "acme", 14, day(-3), day(51), day(52), "TIMES_UNCERTAIN");
+        span("acme-db", "acme", 15, day(45), day(52), day(53), "EVENTS_REFUSED");
+        summary("acme").andExpect(jsonPath("$.coverage.sources[0].gapCount").value(3))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[*].from").value(equalTo(
+                        List.of(day(-5).plusSeconds(60).toString(), day(20).toString(), day(-3).toString()))))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[*].to").value(equalTo(
+                        List.of(day(4).toString(), day(50).toString(), day(51).toString()))));
+    }
+
+    /** What ends before the period or starts after it is no part of it, however many spans there are. */
+    @Test
+    void aPeriodBetweenAllSpansHasNothingButItsGap() throws Exception {
+        source("acme-db", "acme", "mysql", BEFORE, null);
+        span("acme-db", "acme", 1, BEFORE, day(-5), "FIRST_ENROLLMENT");
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.gapCount").value(0));
+        span("acme-db", "acme", 2, day(40), day(41), "CHECKPOINT_LOST");
+        span("acme-db", "acme", 3, day(42), day(43), "CHECKPOINT_LOST");
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.gapCount").value(1))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[0].from").value(day(-5).toString()))
+                .andExpect(jsonPath("$.coverage.sources[0].gaps[0].to").value(day(40).toString()))
+                .andExpect(jsonPath("$.coverage.sources[0].coveredFrom").isEmpty());
+    }
+
     /** None of these is known to have lost anything, and none can prove that it did not. */
     @ParameterizedTest
     @ValueSource(strings = {"api", "never started", "enrolled later", "retired"})

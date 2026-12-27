@@ -5,36 +5,59 @@ import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.Semaphore;
 import java.util.function.Supplier;
 
 /**
- * Room for the few requests that cost far more than the rest: a report, a
- * dry run. Each keeps a database connection for as long as it takes, and
- * the pool is shared by every customer. So a customer gets one of a kind
- * at a time, and all of them together never hold more than a few
- * connections. Whoever does not fit is told to come back (429), which the
- * console does by itself.
+ * Room for the requests that can cost far more than the rest. Each keeps a
+ * database connection for as long as it takes, and the pool is shared by
+ * every customer. So a customer gets only a few at a time, and all of them
+ * together always leave connections for everything else. Whoever does not
+ * fit is told to come back (429), which the console does by itself.
+ *
+ * <p>Long work, a report or a dry run, is one of a kind per customer.
+ * Look-ups, a report's summary or a text search, are normally short, so a
+ * customer gets two. They have room of their own: a download does not keep
+ * anyone from a summary, nor the other way round.
  *
  * <p>Per instance of the gateway, like the pool it protects.
  */
 @Component
 public class HeavyWork {
 
-    private final Semaphore room;
-    private final Set<String> underWay = ConcurrentHashMap.newKeySet();
+    private static final int LOOK_UPS_PER_CUSTOMER = 2;
 
-    public HeavyWork(@Value("${audit.database.heavy-requests:4}") int atOnce) {
+    private final Semaphore room;
+    private final Semaphore lookUpRoom;
+    private final Map<String, Integer> underWay = new HashMap<>();
+
+    public HeavyWork(@Value("${audit.database.heavy-requests:4}") int atOnce,
+                     @Value("${audit.database.look-ups:4}") int lookUpsAtOnce,
+                     @Value("${spring.datasource.hikari.maximum-pool-size:10}") int connections) {
+        if (atOnce + lookUpsAtOnce >= connections) {
+            throw new IllegalArgumentException(
+                    "audit.database.heavy-requests and look-ups together must leave a connection of the pool for everything else");
+        }
         this.room = new Semaphore(atOnce);
+        this.lookUpRoom = new Semaphore(lookUpsAtOnce);
     }
 
     /** @param what as in "a dry run" */
     public <T> T run(String customerId, String what, Supplier<T> work) {
-        String mine = what + '/' + customerId;
-        if (!underWay.add(mine)) {
-            throw comeBack(what + " is already running for this customer; try again in a moment");
+        return within(room, what + '/' + customerId, 1, what + " is already running for this customer; try again in a moment", work);
+    }
+
+    /** For what is short unless the customer has a lot of data. */
+    public <T> T lookUp(String customerId, Supplier<T> work) {
+        return within(lookUpRoom, "/" + customerId, LOOK_UPS_PER_CUSTOMER,
+                "summaries or searches are already running for this customer; try again in a moment", work);
+    }
+
+    private <T> T within(Semaphore room, String mine, int limit, String busy, Supplier<T> work) {
+        if (!enter(mine, limit)) {
+            throw comeBack(busy);
         }
         try {
             if (!room.tryAcquire()) {
@@ -46,8 +69,21 @@ public class HeavyWork {
                 room.release();
             }
         } finally {
-            underWay.remove(mine);
+            leave(mine);
         }
+    }
+
+    private synchronized boolean enter(String mine, int limit) {
+        int before = underWay.getOrDefault(mine, 0);
+        if (before == limit) {
+            return false;
+        }
+        underWay.put(mine, before + 1);
+        return true;
+    }
+
+    private synchronized void leave(String mine) {
+        underWay.computeIfPresent(mine, (key, running) -> running == 1 ? null : running - 1);
     }
 
     private static ResponseStatusException comeBack(String why) {

@@ -70,8 +70,11 @@ audit:
     statement-timeout: 10s
     idle-timeout: 30s
     # How many reports and dry runs, all customers together, may hold a
-    # connection at the same time. Keep it well below the pool size.
+    # connection at the same time.
     heavy-requests: 4
+    # The same for report summaries and text searches, beside those above. The
+    # gateway does not start unless both together are fewer than the pool has.
+    look-ups: 4
     # How many events a dry run looks at before it says how far back it got.
     dry-run-events: 50000
   auth:

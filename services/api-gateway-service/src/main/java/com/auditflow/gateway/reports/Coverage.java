@@ -17,9 +17,7 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Whether a customer's period was fully collected, stored and kept.
@@ -96,28 +94,47 @@ final class Coverage {
     }
 
     private List<SourceCoverage> sources() {
-        Map<String, SourceCoverage> sources = new LinkedHashMap<>();
         // A source can deliver what happened before it was enrolled.
-        // Read every source: one that was not active can still have lost something dated in the period.
-        jdbc.query(TenantJdbc.cursor("""
-                SELECT s.source_id, s.kind, c.gap_from, c.covered_from, c.covered_to, c.opened_because,
-                       least(s.enrolled_at, s.earliest_event_at) < ? AND (s.retired_at IS NULL OR s.retired_at > ?) AS active
-                FROM ingestion_sources s
-                LEFT JOIN (
-                    SELECT source_id, span, covered_from, covered_to, opened_because,
-                           least(claimed_from, lag(covered_to) OVER (PARTITION BY source_id ORDER BY span)) AS gap_from
-                    FROM source_coverage
-                    WHERE customer_id = ?) c ON c.source_id = s.source_id
-                WHERE s.customer_id = ?
-                ORDER BY s.source_id, c.span""",
-                Timestamp.from(to), Timestamp.from(from), customerId, customerId), (RowCallbackHandler) row -> {
-            String id = row.getString("source_id");
-            String kind = row.getString("kind");
-            boolean active = row.getBoolean("active");
-            sources.computeIfAbsent(id, key -> new SourceCoverage(id, kind, active)).add(row);
-        });
-        return sources.values().stream().filter(source -> source.active || source.gapCount > 0)
+        // Look at every source: one that was not active can still have lost something dated in the period.
+        List<SourceCoverage> sources = jdbc.query("""
+                SELECT source_id, kind,
+                       least(enrolled_at, earliest_event_at) < ? AND (retired_at IS NULL OR retired_at > ?) AS active
+                FROM ingestion_sources WHERE customer_id = ? ORDER BY source_id""",
+                (row, i) -> new SourceCoverage(row.getString("source_id"), row.getString("kind"), row.getBoolean("active")),
+                Timestamp.from(to), Timestamp.from(from), customerId);
+        sources.forEach(this::addSpans);
+        return sources.stream().filter(source -> source.active || source.gapCount > 0)
                 .sorted(Comparator.comparing(SourceCoverage::status).reversed()).toList();
+    }
+
+    /**
+     * A source can have years of spans, so read those of the period only.
+     * They are in the order of their ends. The first is the one that ends in
+     * the period or later, and the one before it says where its gap starts.
+     * The second that ends after the period begins after it too. Of those
+     * behind that one, a report needs what is dated back into the period.
+     * One source at a time, or Postgres expects too many rows to use the index.
+     */
+    private void addSpans(SourceCoverage source) {
+        jdbc.query(TenantJdbc.cursor("""
+                WITH period AS (
+                    SELECT (SELECT span FROM source_coverage WHERE customer_id = ? AND source_id = ? AND covered_to >= ?
+                            ORDER BY covered_to, span LIMIT 1) - 1 AS first,
+                           (SELECT span FROM source_coverage WHERE customer_id = ? AND source_id = ? AND covered_to > ?
+                            ORDER BY covered_to, span OFFSET 1 LIMIT 1) AS last)
+                SELECT span, covered_from, covered_to, opened_because,
+                       least(claimed_from, lag(covered_to) OVER (ORDER BY span)) AS gap_from
+                FROM source_coverage
+                WHERE customer_id = ? AND source_id = ? AND span >= (SELECT first FROM period)
+                  AND span <= (SELECT coalesce(last, 2147483647) FROM period)
+                UNION ALL
+                SELECT span, covered_from, covered_to, opened_because, claimed_from
+                FROM source_coverage
+                WHERE customer_id = ? AND source_id = ? AND span > (SELECT last FROM period)
+                  AND claimed_from < covered_from AND claimed_from <= ?
+                ORDER BY span""",
+                customerId, source.id, Timestamp.from(from), customerId, source.id, Timestamp.from(to),
+                customerId, source.id, customerId, source.id, Timestamp.from(to)), (RowCallbackHandler) source::add);
     }
 
     /** They name nobody, and hold for every period that begins before they end. */
@@ -203,13 +220,16 @@ final class Coverage {
      */
     private LeftOut conflicts() {
         return jdbc.queryForObject("""
-                SELECT count(DISTINCT (event_id, evidence_sha256)) FILTER (WHERE occurred_at IS NOT NULL) AS dated,
-                       count(DISTINCT (event_id, evidence_sha256)) FILTER (WHERE occurred_at IS NULL) AS undated,
-                       min(occurred_at) AS earliest
-                FROM event_conflicts
-                WHERE customer_id = ? AND (occurred_at >= ? AND occurred_at < ?
-                                           OR occurred_at IS NULL AND recorded_at + interval '5 minutes' >= ?)""",
-                LeftOut::of, customerId, Timestamp.from(from), Timestamp.from(to), Timestamp.from(from));
+                SELECT count(at) AS dated, count(*) FILTER (WHERE undated) AS undated, min(at) AS earliest
+                FROM (SELECT min(occurred_at) AS at, bool_or(occurred_at IS NULL) AS undated
+                      FROM (SELECT event_id, evidence_sha256, occurred_at FROM event_conflicts
+                            WHERE customer_id = ? AND occurred_at >= ? AND occurred_at < ?
+                            UNION ALL
+                            SELECT event_id, evidence_sha256, occurred_at FROM event_conflicts
+                            WHERE customer_id = ? AND occurred_at IS NULL AND recorded_at >= ?) conflict
+                      GROUP BY event_id, evidence_sha256) version""",
+                LeftOut::of, customerId, Timestamp.from(from), Timestamp.from(to),
+                customerId, Timestamp.from(from.minusSeconds(300)));
     }
 
     /** How far retention reaches into the period, or null if it does not. */
@@ -256,9 +276,6 @@ final class Coverage {
 
         private void add(ResultSet span) throws SQLException {
             Instant starts = instant(span, "covered_from");
-            if (starts == null) {
-                return;
-            }
             Instant ends = instant(span, "covered_to");
             String reason = span.getString("opened_because");
             if (!reason.equals("FIRST_ENROLLMENT")) {

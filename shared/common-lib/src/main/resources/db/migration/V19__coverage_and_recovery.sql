@@ -17,8 +17,9 @@ CREATE TABLE ${flyway:defaultSchema}.source_coverage (
     -- Starts of the last two claims that made this gap. A page holds at most
     -- two with one reason, so this tells a repeated page from a new loss.
     last_starts timestamptz[] NOT NULL DEFAULT '{}',
-    -- Our clock at the last claim
+    -- Our clock at the last claim, and at the one that added this span
     confirmed_at timestamptz NOT NULL,
+    opened_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (customer_id, source_id, span),
     CHECK (span = 1 OR opened_because <> 'FIRST_ENROLLMENT'),
     CHECK (claimed_from <= covered_from),
@@ -27,6 +28,11 @@ CREATE TABLE ${flyway:defaultSchema}.source_coverage (
 -- A claim looks for its own repetition while it holds the source
 CREATE INDEX source_coverage_claims
     ON ${flyway:defaultSchema}.source_coverage (customer_id, source_id, opened_because, claimed_from);
+-- A report looks for the first span that reaches into its period, and for later ones that lost something from it
+CREATE INDEX source_coverage_period
+    ON ${flyway:defaultSchema}.source_coverage (customer_id, source_id, covered_to, span);
+CREATE INDEX source_coverage_backdated
+    ON ${flyway:defaultSchema}.source_coverage (customer_id, source_id, span, claimed_from) WHERE claimed_from < covered_from;
 REVOKE ALL ON ${flyway:defaultSchema}.source_coverage FROM PUBLIC;
 
 -- Null means a proven source with no history. Anything else unproven fails,
@@ -98,6 +104,18 @@ BEGIN
            SET covered_to = greatest(c.covered_to, proven_to), confirmed_at = clock_timestamp()
          WHERE c.customer_id = tenant AND c.source_id = source AND c.span = latest.span;
         RETURN greatest(latest.covered_to, proven_to);
+    END IF;
+
+    -- A report reads every span of its period, on connections that all customers
+    -- share. With 240 new ones in an hour, a break for each page that an idle
+    -- collector reads, the latest gap takes in what was proven after it, and
+    -- the new one joins it below. That adds no more than one span per reason.
+    IF EXISTS (SELECT FROM ${flyway:defaultSchema}.source_coverage c
+               WHERE c.customer_id = tenant AND c.source_id = source AND c.span = latest.span - 239
+                 AND c.opened_at > clock_timestamp() - interval '1 hour') THEN
+        UPDATE ${flyway:defaultSchema}.source_coverage c SET covered_from = c.covered_to
+         WHERE c.customer_id = tenant AND c.source_id = source AND c.span = latest.span;
+        latest.covered_from := latest.covered_to;
     END IF;
 
     -- The new gap can touch one with the same reason. Both are one gap then, or a
@@ -591,6 +609,9 @@ END $$;
 -- any period that began before it was recorded. The digest of its content says
 -- that a record that was set aside before is this version.
 ALTER TABLE ${flyway:defaultSchema}.event_conflicts ADD COLUMN occurred_at timestamptz, ADD COLUMN source_sha256 text;
+-- Everything that a report's count needs, for a customer and a period
+CREATE INDEX event_conflicts_period ON ${flyway:defaultSchema}.event_conflicts (customer_id, occurred_at, recorded_at)
+    INCLUDE (event_id, evidence_sha256);
 GRANT INSERT (occurred_at, source_sha256) ON ${flyway:defaultSchema}.event_conflicts TO auditflow_enrichment;
 ALTER POLICY capture ON ${flyway:defaultSchema}.event_conflicts WITH CHECK (occurred_at IS NOT NULL);
 
