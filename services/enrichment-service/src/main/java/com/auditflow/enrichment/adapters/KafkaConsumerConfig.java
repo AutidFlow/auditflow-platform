@@ -112,7 +112,7 @@ public class KafkaConsumerConfig {
         // Same partition on the DLT as on the source topic, so per-key
         // ordering survives the trip and an operator can find the record.
         AuditDeadLetters deadLetters = new AuditDeadLetters(deadLetterKafkaTemplate, deadLetterTopic, deliveryTimeout,
-                jdbc, "enrichment", record -> progress.passed(List.of(record)));
+                jdbc, "enrichment", progress::followed, record -> progress.passed(List.of(record)), meterRegistry);
 
         // The data-loss alarm in the infra repo reads this counter: any
         // non-zero minute means an event the pipeline could not store is

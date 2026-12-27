@@ -2,6 +2,7 @@ package com.auditflow.enrichment.adapters;
 
 import com.auditflow.common.kafka.KafkaConnection;
 import com.auditflow.enrichment.TestDatabase;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
@@ -46,19 +47,21 @@ class ProcessingConfirmerIntegrationTest {
                 return super.queryForObject(sql, type);
             }
         };
-        ProcessingProgress progress = new ProcessingProgress(jdbc, RAW);
-        ProcessingConfirmer confirmer = new ProcessingConfirmer(jdbc, progress, kafka, RAW);
+        RawTopic topic = new RawTopic(kafka, RAW);
+        ProcessingProgress progress = new ProcessingProgress(jdbc, topic, new SimpleMeterRegistry());
+        ProcessingConfirmer confirmer = new ProcessingConfirmer(jdbc, progress, topic);
         try {
             confirmer.confirm();
             assertThat(through(owner)).isEmpty();
 
             Timestamp accepted = owner.queryForObject("SELECT clock_timestamp()", Timestamp.class);
+            progress.follow(topic.id());
             progress.passed(List.of(new ConsumerRecord<>(RAW, 0, 0, "acme", "")));
             confirmer.confirm();
             // The time the end was read for, and not the time it was reached
             assertThat(through(owner)).singleElement().satisfies(time -> assertThat(time).isBefore(accepted));
         } finally {
-            confirmer.close();
+            topic.close();
         }
     }
 

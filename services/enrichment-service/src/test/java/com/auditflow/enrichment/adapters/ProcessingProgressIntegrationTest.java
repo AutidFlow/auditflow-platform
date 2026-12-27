@@ -1,6 +1,7 @@
 package com.auditflow.enrichment.adapters;
 
 import com.auditflow.common.enums.EventType;
+import com.auditflow.common.kafka.KafkaConnection;
 import com.auditflow.common.kafka.KafkaRetries;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.enrichment.TestDatabase;
@@ -20,12 +21,16 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @Testcontainers(disabledWithoutDocker = true)
 class ProcessingProgressIntegrationTest {
 
     @Container
     static final PostgreSQLContainer POSTGRES = TestDatabase.container();
+
+    private static final String TOPIC = "AbCdEfGhIjKlMnOpQrStU1";
+    private static final String ANOTHER = "ZbCdEfGhIjKlMnOpQrStU2";
 
     private static JdbcTemplate owner;
 
@@ -36,13 +41,13 @@ class ProcessingProgressIntegrationTest {
 
     @Test
     void aConsumerThatLostThePartitionMovesProgressNeitherBackNorOverAHole() {
-        ProcessingProgress stale = new ProcessingProgress(new JdbcTemplate(TestDatabase.writer(POSTGRES)), "raw");
-        ProcessingProgress current = new ProcessingProgress(new JdbcTemplate(TestDatabase.writer(POSTGRES)), "raw");
+        ProcessingProgress stale = progress("raw");
+        ProcessingProgress current = progress("raw");
 
         stale.passed(records(0, 0, 1, 2));
         current.passed(records(0, 3, 4, 5));
         stale.passed(records(0, 1, 2, 3));
-        assertThat(current.stored()).isEqualTo(Map.of(0, 6L));
+        assertThat(current.stored(TOPIC)).isEqualTo(Map.of(0, 6L));
 
         // The database is restored while the stale one still holds a batch
         owner.update("UPDATE processing_progress SET next_offset = 2 WHERE topic = 'raw'");
@@ -50,13 +55,13 @@ class ProcessingProgressIntegrationTest {
         // Neither partition of a batch passes without the other
         assertThatExceptionOfType(KafkaRetries.Held.class).isThrownBy(() -> stale.passed(
                 List.of(records(0, 2).get(0), records(1, 5).get(0))));
-        assertThat(current.stored()).isEqualTo(Map.of(0, 2L));
+        assertThat(current.stored(TOPIC)).isEqualTo(Map.of(0, 2L));
     }
 
     @Test
     void eventsThatDoNotFollowOnWhatStorageHoldsAreNotStoredEither() {
         JdbcTemplate jdbc = new JdbcTemplate(TestDatabase.writer(POSTGRES));
-        ProcessingProgress progress = new ProcessingProgress(jdbc, "atomic");
+        ProcessingProgress progress = progress("atomic");
         AuroraWriterAdapter storage = new AuroraWriterAdapter(jdbc, new SimpleMeterRegistry());
         EvidenceBatch evidence = EvidenceBatch.of(List.of(AuditEvent.builder().eventId("1").customerId("acme")
                 .timestamp(Instant.parse("2026-09-01T12:00:00Z")).type(EventType.DATABASE_QUERY).action("SELECT").build()));
@@ -68,7 +73,32 @@ class ProcessingProgressIntegrationTest {
 
         storage.writeEvidence(evidence, () -> progress.passed(records(7, 0)));
         assertThat(owner.queryForObject("SELECT count(*) FROM audit_events", Integer.class)).isOne();
-        assertThat(progress.stored()).containsEntry(7, 1L);
+        assertThat(progress.stored(TOPIC)).containsEntry(7, 1L);
+    }
+
+    @Test
+    void positionsOfAnotherTopicWithTheNameAreNeitherReadNorMoved() {
+        ProcessingProgress before = progress("replaced");
+        before.passed(records(0, 0, 1, 2));
+        ProcessingProgress after = progress("replaced");
+
+        assertThatExceptionOfType(KafkaRetries.Held.class).isThrownBy(() -> after.stored(ANOTHER));
+        assertThatExceptionOfType(KafkaRetries.Held.class).isThrownBy(() -> after.follow(ANOTHER));
+        // Nor does it go on with the topic it knew
+        assertThatExceptionOfType(KafkaRetries.Held.class).isThrownBy(() -> after.passed(records(0, 3)));
+
+        owner.queryForList("SELECT accept_replaced_topic('replaced', ?, clock_timestamp())", ANOTHER);
+        // A batch of the old one that was still on its way. The container holds it like any outage.
+        assertThatThrownBy(() -> before.passed(records(0, 3))).matches(KafkaRetries::mustHold);
+        assertThat(after.follow(ANOTHER)).isEqualTo(Map.of(0, 0L));
+    }
+
+    /** With a topic already followed, so nothing here asks a broker. */
+    private static ProcessingProgress progress(String name) {
+        var progress = new ProcessingProgress(new JdbcTemplate(TestDatabase.writer(POSTGRES)),
+                new RawTopic(new KafkaConnection("localhost:1", false), name), new SimpleMeterRegistry());
+        progress.follow(TOPIC);
+        return progress;
     }
 
     private static List<ConsumerRecord<String, String>> records(int partition, long... offsets) {

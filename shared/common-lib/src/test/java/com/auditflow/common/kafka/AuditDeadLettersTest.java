@@ -2,6 +2,7 @@ package com.auditflow.common.kafka;
 
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.model.AuditEvent;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeAll;
@@ -43,7 +44,7 @@ class AuditDeadLettersTest {
         var runtime = new JdbcTemplate(new DriverManagerDataSource(POSTGRES.getJdbcUrl(), "alerts", "local-fixture"));
         var inserted = new int[1];
         var letters = new AuditDeadLetters(new KafkaTemplate<>(producers), "dead", Duration.ofMillis(300),
-                runtime, "alerting", record -> inserted[0]++);
+                runtime, "alerting", () -> "", record -> inserted[0]++, new SimpleMeterRegistry());
 
         assertThatThrownBy(() -> letters.setAside(new ConsumerRecord<>("events", 0, 7, "acme", event)))
                 .isInstanceOf(RuntimeException.class);

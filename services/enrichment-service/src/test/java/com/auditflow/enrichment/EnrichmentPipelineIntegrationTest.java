@@ -200,7 +200,7 @@ class EnrichmentPipelineIntegrationTest {
 
         /** As ingestion-service declares it. */
         @Bean
-        NewTopic rawTopic() {
+        NewTopic declaredRawTopic() {
             return KafkaConnection.topic(RAW, 6, Duration.ofDays(1));
         }
 

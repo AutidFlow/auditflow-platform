@@ -3,8 +3,12 @@ package com.auditflow.common.kafka;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.model.EventPrivacy;
 import com.auditflow.common.model.Identifiers;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -15,10 +19,12 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * A DLT is another data sink. Rebuild each record from approved fields. In particular
@@ -30,8 +36,14 @@ import java.util.function.Consumer;
  * It is inserted first and committed last, with the dead letter in between: a receipt
  * without a dead letter cannot exist, and without a database nothing is set aside.
  * After a crash in between, the record comes again and leaves a second, equal dead letter.
+ *
+ * <p>The receipt of a damaged record goes to the customer it was accepted from, or
+ * else to the one its key names. It then names no event. If nobody can tell, the
+ * record was accepted from nobody: that is for operators, and in no report.
  */
 public final class AuditDeadLetters {
+
+    private static final Logger log = LoggerFactory.getLogger(AuditDeadLetters.class);
 
     private static final Instant FIRST = Instant.parse("0001-01-01T00:00:00Z");
     private static final Instant LAST = Instant.parse("9999-12-31T00:00:00Z");
@@ -42,21 +54,34 @@ public final class AuditDeadLetters {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final String consumer;
+    private final Supplier<String> topicId;
     private final Consumer<ConsumerRecord<?, ?>> withReceipt;
+    private final Counter unattributed;
+
+    /** Whose a record is. The customer is null if nobody can tell. */
+    private record Owner(String customer, String event, String source, String occurredAt) {
+    }
 
     /**
      * @param consumer    whose receipts these are, {@code enrichment} or {@code alerting}
+     * @param topicId     of the raw topic that the record at hand is from. Empty for any other topic:
+     *                    intake's ledger knows only the raw one.
      * @param withReceipt what else to write in the receipt's transaction
      */
     public AuditDeadLetters(KafkaTemplate<Object, Object> template, String topic, Duration timeout,
-                            JdbcTemplate jdbc, String consumer, Consumer<ConsumerRecord<?, ?>> withReceipt) {
+                            JdbcTemplate jdbc, String consumer, Supplier<String> topicId,
+                            Consumer<ConsumerRecord<?, ?>> withReceipt, MeterRegistry registry) {
         this.template = template;
         this.topic = topic;
         this.timeout = timeout;
         this.jdbc = jdbc;
         this.transaction = new TransactionTemplate(new DataSourceTransactionManager(jdbc.getDataSource()));
         this.consumer = consumer;
+        this.topicId = topicId;
         this.withReceipt = withReceipt;
+        this.unattributed = Counter.builder("auditflow." + consumer + ".unattributed")
+                .description("Records set aside that nobody is known to have sent")
+                .register(registry);
     }
 
     /** Returns once the dead letter is acknowledged and its receipt committed. The offset may pass then. */
@@ -64,24 +89,39 @@ public final class AuditDeadLetters {
         // Only an event that agrees with its key proves whose it is
         AuditEvent proven = record.key() instanceof String key && Identifiers.isValid(key)
                 && record.value() instanceof AuditEvent event && key.equals(event.getCustomerId()) ? event : null;
-        transaction.executeWithoutResult(status -> {
-            insertReceipt(record, proven);
+        Owner owner = transaction.execute(status -> {
+            Owner found = proven == null ? ownerOfDamaged(record)
+                    : new Owner(proven.getCustomerId(), validOrNull(proven.getEventId()), validOrNull(proven.getSourceId()),
+                            timeOrNull(proven.getTimestamp()));
+            insertReceipt(record, found);
             withReceipt.accept(record);
-            publish(record, proven);
+            publish(record, proven, found.customer());
+            return found;
         });
+        if (owner.customer() == null) {
+            unattributed.increment();
+            log.error("Nobody is known to have sent {}-{}@{}, which was set aside",
+                    record.topic(), record.partition(), record.offset());
+        }
     }
 
-    private void insertReceipt(ConsumerRecord<?, ?> record, AuditEvent proven) {
+    private Owner ownerOfDamaged(ConsumerRecord<?, ?> record) {
+        List<Owner> accepted = topicId.get().isEmpty() ? List.of() : jdbc.query(
+                "SELECT customer_id, source_id, occurred_at FROM accepted_event(?, ?, ?, ?)",
+                (row, i) -> new Owner(row.getString(1), null, row.getString(2), row.getString(3)),
+                record.topic(), topicId.get(), record.partition(), record.offset());
+        return accepted.isEmpty() ? new Owner(record.key() instanceof String key ? validOrNull(key) : null, null, null, null)
+                : accepted.get(0);
+    }
+
+    private void insertReceipt(ConsumerRecord<?, ?> record, Owner owner) {
         jdbc.update("""
-                INSERT INTO set_aside_events (consumer, topic, partition, record_offset,
+                INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset,
                                               customer_id, event_id, source_id, occurred_at, broker_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?::timestamptz, coalesce(?::timestamptz, clock_timestamp()))
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?::timestamptz, coalesce(?::timestamptz, clock_timestamp()))
                 ON CONFLICT DO NOTHING
-                """, consumer, record.topic(), record.partition(), record.offset(),
-                proven == null ? null : proven.getCustomerId(),
-                proven == null ? null : validOrNull(proven.getEventId()),
-                proven == null ? null : validOrNull(proven.getSourceId()),
-                proven == null ? null : timeOrNull(proven.getTimestamp()),
+                """, consumer, record.topic(), topicId.get(), record.partition(), record.offset(),
+                owner.customer(), owner.event(), owner.source(), owner.occurredAt(),
                 // Negative when the record has none
                 record.timestamp() < 0 ? null : timeOrNull(Instant.ofEpochMilli(record.timestamp())));
     }
@@ -96,8 +136,7 @@ public final class AuditDeadLetters {
                 : time.plusNanos(500).truncatedTo(ChronoUnit.MICROS).toString();
     }
 
-    private void publish(ConsumerRecord<?, ?> record, AuditEvent proven) {
-        String key = record.key() instanceof String id && Identifiers.isValid(id) ? id : null;
+    private void publish(ConsumerRecord<?, ?> record, AuditEvent proven, String key) {
         Object value = "{\"replayable\":false}".getBytes(StandardCharsets.UTF_8);
         if (proven != null && Identifiers.isValid(proven.getEventId())
                 && (proven.getSourceId() == null || Identifiers.isValid(proven.getSourceId()))) {

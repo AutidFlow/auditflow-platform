@@ -108,7 +108,8 @@ public class AuroraWriterAdapter implements StorageSink {
     // that blocked INSERT. Only exact line matches prove a legacy replay.
     private static final String COMPARE = """
             WITH compared AS (
-                SELECT sent.customer_id, sent.event_id, sent.source_id, sent.evidence_key, sent.evidence_sha256,
+                SELECT sent.customer_id, sent.event_id, sent.source_id, sent.occurred_at,
+                       sent.evidence_key, sent.evidence_sha256,
                        stored.evidence_key AS canonical_key, stored.evidence_sha256 AS canonical_sha256,
                        (stored.evidence_sha256 = sent.evidence_sha256
                         OR stored.source_sha256 = sent.source_sha256) IS TRUE AS equivalent
@@ -126,9 +127,10 @@ public class AuroraWriterAdapter implements StorageSink {
                 FROM compared WHERE equivalent ORDER BY customer_id, event_id, evidence_key, evidence_sha256
                 ON CONFLICT DO NOTHING
             )
-            INSERT INTO event_conflicts
-                (customer_id, event_id, source_id, evidence_key, evidence_sha256, canonical_key, canonical_sha256)
-            SELECT customer_id, event_id, source_id, evidence_key, evidence_sha256, canonical_key, canonical_sha256
+            INSERT INTO event_conflicts (customer_id, event_id, source_id, occurred_at,
+                                         evidence_key, evidence_sha256, canonical_key, canonical_sha256)
+            SELECT customer_id, event_id, source_id, occurred_at,
+                   evidence_key, evidence_sha256, canonical_key, canonical_sha256
             FROM compared WHERE NOT equivalent ORDER BY customer_id, event_id, evidence_key, evidence_sha256
             ON CONFLICT DO NOTHING
             """.formatted(BATCH);
