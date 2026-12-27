@@ -452,7 +452,7 @@ damaged_records() {
   loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=COMPLETE load-03=UNVERIFIED
   loader drill.mjs keep damaged "$from" "$to" load-01 load-03
   compose stop enrichment-service
-  # Its key is damaged too and names somebody else. Only the ledger knows better.
+  # Its key is damaged too and names somebody else. Only the ledger says whose it is.
   kafka kafka-console-producer --topic audit-events --property parse.key=true --property key.separator='|' <<< 'load-03|not-an-event'
   read -r partition offset more < <(kafka kafka-console-consumer --topic audit-events --from-beginning --timeout-ms 10000 \
     --property print.partition=true --property print.offset=true --property print.key=true 2>/dev/null |
@@ -464,8 +464,9 @@ SELECT record_accepted_batch(verifier, 'audit-events', (SELECT DISTINCT topic_id
 FROM ingestion_credentials WHERE source_id='mysql-load-02' AND revoked_at IS NULL AND expires_at > now()
 ORDER BY issued_at DESC LIMIT 1;
 SQL
-  # In the same partition, which the ledger reaches since the first one. Elsewhere it would concern everybody.
-  kafka kafka-console-producer --topic audit-events --property parse.key=true --property key.separator='|' <<< 'a damaged key|not-an-event'
+  # The ledger reaches back to it, because load-01 has events in this partition. Elsewhere it would concern
+  # everybody. Its key is one that nobody may believe, so load-01 must not hear of it.
+  kafka kafka-console-producer --topic audit-events --property parse.key=true --property key.separator='|' <<< 'load-01|not-an-event'
   loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=UNVERIFIED:pending load-03=UNVERIFIED
   compose up -d --no-build --no-deps --pull never --wait --wait-timeout 150 enrichment-service
   wait_for_state 'both receipts' "count(*) FILTER (WHERE customer_id='load-02' AND source_id='mysql-load-02')=1

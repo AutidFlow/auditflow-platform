@@ -205,7 +205,8 @@ content is stored or retired. If it was left out as a conflict, it counts there.
 Content is compared by its digest. Where a digest is missing, as on an event
 from before version 16, the time has to be the same, or before the horizon for
 a retired ID. The receipt of a damaged record names no event, so it never counts
-as resolved. When two submissions share an ID, the first one is stored
+as resolved. Whose it is comes from the ledger of accepted events and never from
+the key of the record. When two submissions share an ID, the first one is stored
 and the other is in `event_conflicts` only. `conflictCount` says how many
 versions were left out. An exact repetition is not one.
 

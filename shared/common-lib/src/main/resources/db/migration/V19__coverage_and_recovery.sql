@@ -333,7 +333,7 @@ CREATE TABLE ${flyway:defaultSchema}.accepted_batches (
     latest timestamptz NOT NULL,
     accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     lost boolean NOT NULL DEFAULT false,
-    disputed boolean NOT NULL DEFAULT false, -- another customer claims these positions too
+    disputed boolean NOT NULL DEFAULT false, -- whose these positions are is in doubt
     CHECK (latest >= earliest)
 );
 CREATE INDEX accepted_batches_position
@@ -343,7 +343,7 @@ REVOKE ALL ON ${flyway:defaultSchema}.accepted_batches FROM PUBLIC;
 ALTER TABLE ${flyway:defaultSchema}.accepted_batches ENABLE ROW LEVEL SECURITY;
 
 -- The first position on record in each partition. From there on, what is not in
--- accepted_batches is stored, or was accepted from nobody. Before it, and in a partition
+-- accepted_batches is stored, or was accepted from nobody so far. Before it, and in a partition
 -- without a row, it can be anybody's. A restored backup does not know what it
 -- has forgotten, so its owner deletes these rows before enrichment starts.
 -- No later claim lowers the position: one customer's credential would then take
@@ -434,12 +434,11 @@ END $$;
 -- found the log intact after the entry was made. Otherwise the log can have been
 -- lost, and the position can be that of an older record.
 --
--- Remove what is stored. First give a receipt that no readable event
--- proves to the customer it was accepted from: the entry may be newer than the
--- receipt, and a damaged key can name somebody else. But intake makes the entry
--- within seconds of the record. A receipt from long before it is of another record.
--- A receipt with a source is already given. If another customer has it, or also
--- claims its position, the claim is disputed: nothing moves, and the entry stays,
+-- Remove what is stored. First give a receipt that is nobody's to the customer
+-- the record was accepted from: the entry may be newer than the receipt. If another
+-- customer has the receipt, or also claims its position, the claim is disputed. So it is
+-- if nobody has it and the entry came long after it, because intake makes the
+-- entry within seconds of the record. Then nothing moves, and the entry stays,
 -- pending for whoever made it, until an operator decides. Once the log is known
 -- to be lost, an entry from after the last check can be of the new log. It then
 -- claims another record at that position.
@@ -459,7 +458,8 @@ BEGIN
     ), claims AS (
         SELECT d.id, d.customer_id, d.source_id, CASE WHEN d.earliest = d.latest THEN d.earliest END AS occurred_at,
                s.topic, s.topic_id, s.partition, s.record_offset,
-               s.source_id IS NOT NULL AND s.customer_id <> d.customer_id
+               s.customer_id IS DISTINCT FROM d.customer_id
+                       AND (s.customer_id IS NOT NULL OR d.accepted_at > s.recorded_at + interval '1 minute')
                    OR EXISTS (SELECT FROM ${flyway:defaultSchema}.accepted_batches o
                               WHERE o.topic = d.topic AND o.topic_id = d.topic_id AND o.partition = d.partition AND NOT o.lost
                                 AND o.last_offset >= s.record_offset AND s.record_offset = ANY (o.offsets)
@@ -468,7 +468,6 @@ BEGIN
           FROM done d JOIN ${flyway:defaultSchema}.set_aside_events s
             ON s.consumer = 'enrichment' AND s.topic = d.topic AND s.topic_id = d.topic_id AND s.partition = d.partition
            AND s.record_offset = ANY (d.offsets) AND s.log_lost_at = 'infinity' AND s.event_id IS NULL
-           AND d.accepted_at <= s.recorded_at + interval '1 minute'
     ), attributed AS (
         UPDATE ${flyway:defaultSchema}.set_aside_events s
            SET customer_id = c.customer_id, source_id = c.source_id, occurred_at = c.occurred_at
@@ -533,13 +532,15 @@ BEGIN
 END $$;
 
 -- Whose a damaged record of the raw topic is, for its receipt. Call within the
--- transaction that writes it. One row, and nulls mean nobody can tell. named is the
--- customer in the record's key, if that is a valid one. It counts only where the ledger
--- shows that intake accepted nothing at this position. Where the ledger does not
--- reach back to it, the key can be damaged too and the record can be anybody's, so
--- everybody hears of it. sent_at is the broker's time of the record, if it has one.
+-- transaction that writes it. One row, and nulls mean nobody can tell. Only the
+-- ledger names a customer, and only if no other one claims the position. The key of
+-- the record can be damaged like the rest. If the ledger reaches back to the position and
+-- has no entry, intake told nobody that the record was accepted, or is about to write
+-- the entry, which then gets the receipt when it is settled. Where the ledger does not
+-- reach, the record can be anybody's, so everybody hears of it. sent_at is the broker's
+-- time of the record, if it has one.
 CREATE FUNCTION ${flyway:defaultSchema}.owner_of_damaged(
-    from_topic text, from_topic_id text, from_partition integer, at_offset bigint, named text, sent_at timestamptz
+    from_topic text, from_topic_id text, from_partition integer, at_offset bigint, sent_at timestamptz
 ) RETURNS TABLE (customer_id varchar, source_id varchar, occurred_at timestamptz)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 #variable_conflict use_column
@@ -574,15 +575,7 @@ BEGIN
         customer_id := NULL;
         source_id := NULL;
         occurred_at := NULL;
-    ELSIF claimants = 0 AND reached THEN
-        -- Around the loss of a log, an entry that counts as lost can be of this very
-        -- record. Its customer has been told, and the key proves nothing against it.
-        IF NOT EXISTS (SELECT FROM ${flyway:defaultSchema}.accepted_batches b
-                       WHERE b.topic = from_topic AND b.topic_id = from_topic_id AND b.partition = from_partition
-                         AND b.lost AND at_offset = ANY (b.offsets)) THEN
-            customer_id := named;
-        END IF;
-    ELSIF claimants = 0 THEN
+    ELSIF claimants = 0 AND NOT reached THEN
         PERFORM ${flyway:defaultSchema}.note_interruption(least(sent_at, clock_timestamp()), 'OWNER_UNKNOWN');
     END IF;
     RETURN NEXT;
@@ -756,7 +749,7 @@ REVOKE ALL ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, 
     ${flyway:defaultSchema}.accept_lost_log(text, timestamptz),
     ${flyway:defaultSchema}.confirm_processing(timestamptz), ${flyway:defaultSchema}.refresh_earliest_events(),
     ${flyway:defaultSchema}.record_accepted_batch(bytea, text, text, integer, bigint[], timestamptz, timestamptz),
-    ${flyway:defaultSchema}.owner_of_damaged(text, text, integer, bigint, text, timestamptz),
+    ${flyway:defaultSchema}.owner_of_damaged(text, text, integer, bigint, timestamptz),
     ${flyway:defaultSchema}.settle_accepted_batches(integer),
     ${flyway:defaultSchema}.outstanding_events(text, timestamptz, timestamptz),
     ${flyway:defaultSchema}.note_interruption(timestamptz, text),
@@ -767,7 +760,7 @@ GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.record_accepted_batch(
 GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, text, integer, bigint, integer, bigint),
     ${flyway:defaultSchema}.record_position_check(text, text, integer, bigint, timestamptz, bigint),
     ${flyway:defaultSchema}.confirm_processing(timestamptz),
-    ${flyway:defaultSchema}.owner_of_damaged(text, text, integer, bigint, text, timestamptz),
+    ${flyway:defaultSchema}.owner_of_damaged(text, text, integer, bigint, timestamptz),
     ${flyway:defaultSchema}.settle_accepted_batches(integer),
     ${flyway:defaultSchema}.record_expired_records(text, text, integer, bigint, timestamptz) TO auditflow_enrichment;
 GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.outstanding_events(text, timestamptz, timestamptz)

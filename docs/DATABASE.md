@@ -187,11 +187,12 @@ recorded, they are unverified. The code tour lists
   because a batch that reaches into the period counts as a whole. Enrichment
   removes settled rows with `settle_accepted_batches`. Rows marked `lost`
   stay, and so does the disclosure. A row marked `disputed` claims a set-aside
-  record that is or may be another customer's. It stays until
+  record that is or may be another customer's, or came long after its receipt. It stays until
   [somebody has decided](RECOVERY.md#damaged-records).
 - `ledger_starts` has the first position on record in each partition of a raw
   topic. From there on `accepted_batches` names everybody who lost something, and
-  a position without a row is stored or was accepted from nobody. Before that it can be anybody's.
+  a position without a row is stored, or was accepted from nobody, or intake is about to
+  write the row. Before that it can be anybody's.
   The first entry of a partition sets it, and no later one lowers it. Only
   `accept_lost_log` does, if the ledger was already kept when the log was lost.
   `passed` says that storage has got that far.
@@ -224,9 +225,8 @@ recorded, they are unverified. The code tour lists
 - `set_aside_events` holds one receipt per record and consumer that gave up on
   it, with no payload. A damaged record gets the customer that the ledger has
   for its position, if that entry was made before the receipt or up to a
-  minute after it and no other customer claims the position. Without a row its
-  key decides, but only from where the ledger begins, and not if an entry there
-  was lost with its log. Otherwise `customer_id` is null. The receipt of a readable event
+  minute after it and no other customer claims the position. Otherwise
+  `customer_id` is null. The key of the record is never used. The receipt of a readable event
   has its `source_sha256`. It counts as resolved when that content is stored,
   retired or recorded as a conflict.
   Its position includes the ID of the topic and, for enrichment, the time at

@@ -274,7 +274,9 @@ through which the deployment has stored everything is closed to customers.
 
 Normally nothing. Intake records whose event is at which position before it
 answers, so events that expire, were on a replaced topic or on a log that the
-broker lost are reported to the customers who sent them. No other report changes.
+broker lost, or cannot be read are reported to the customers who sent them. No other
+report changes. For a record that cannot be read, only this ledger names a customer. Its
+key can be damaged too, and is never used.
 
 The exception is a loss that the ledger cannot rule out for anybody. Then every
 customer is told that records may be missing, and no report on a period that begins
@@ -285,8 +287,6 @@ happens in four cases:
   expired or were on a replaced topic.
 - A record from before this ledger, that a restored ledger has forgotten, or that
   was read before the first entry of its partition, [is damaged](RECOVERY.md#damaged-records).
-  Its key is as doubtful as the rest, so the customer that it names hears no more
-  than the others.
 - A topic is [replaced](PUBLICATION.md#a-recreated-raw-topic) and one of its partitions never got an accepted event.
   Nothing shows since when the ledger covers that partition, so this also
   happens **without any loss**. It is likely with few customers.

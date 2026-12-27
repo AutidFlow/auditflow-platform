@@ -1,5 +1,6 @@
 package com.auditflow.gateway.data;
 
+import com.jayway.jsonpath.JsonPath;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -14,10 +15,14 @@ import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /** The private ledger of accepted events, through the logins that write, settle and read it. */
 class AcceptedEventsTest extends RuntimeLoginTest {
@@ -108,7 +113,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
             }
             if (!workload.equals("enrichment")) {
                 denied(db, "SELECT settle_accepted_batches(1)");
-                denied(db, "SELECT * FROM owner_of_damaged('t', 't', 0, 1, 'first', now())");
+                denied(db, "SELECT * FROM owner_of_damaged('t', 't', 0, 1, now())");
                 denied(db, "SELECT record_expired_records('t', 't', 0, 1, now())");
                 denied(db, "SELECT record_position_check('t', 't', 0, 1, now(), NULL)");
                 denied(db, "SELECT topic_id FROM processing_progress");
@@ -346,12 +351,10 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(sweep()).isEqualTo(2);
     }
 
-    /** The key was damaged too, or the receipt came before the ledger entry. Neither may leave the period looking whole. */
-    @ParameterizedTest
-    @ValueSource(strings = {"nobody", "foreign"})
-    void aReceiptIsGivenToWhoeverTheEventWasAcceptedFrom(String key) {
-        String named = key.equals("nobody") ? null : key;
-        setAside(TOPIC, 7, named, null);
+    /** The receipt came before the ledger entry. That must not leave the period looking whole. */
+    @Test
+    void aReceiptIsGivenToWhoeverTheEventWasAcceptedFrom() {
+        setAside(TOPIC, 7, null, null);
         setAside(TOPIC, 8, "foreign", "proven");
         accept(source("first"), TOPIC, "{6,7}");
         progress(TOPIC, 9);
@@ -371,32 +374,32 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     /** At least one of them did not send it, and nobody can tell which. The first to be asked must not win. */
     @ParameterizedTest
     @CsvSource({"first, second, ", "second, first, ", "first, second, first", "second, first, first", "first, second, foreign"})
-    void aPositionThatTwoCustomersClaimIsAttributedToNeither(String one, String other, String key) {
+    void aPositionThatTwoCustomersClaimIsAttributedToNeither(String one, String other, String holder) {
         accept(source(one), TOPIC, "{6,7}");
         accept(source(other), TOPIC, "{7,8}");
-        assertThat(ownerOf(TOPIC, 7, key)).as("whatever the key says").isEqualTo("- - -");
-        assertThat(ownerOf(TOPIC, 6, key)).startsWith(one + " shop-" + one);
+        assertThat(ownerOf(TOPIC, 7)).isEqualTo("- - -");
+        assertThat(ownerOf(TOPIC, 6)).startsWith(one + " shop-" + one);
         assertThat(interruptions()).as("they are known").isEmpty();
 
         setAside(TOPIC, 6, null, null);
-        setAside(TOPIC, 7, key, null);
+        setAside(TOPIC, 7, holder, null);
         progress(TOPIC, 9);
         for (int attempt = 0; attempt < 2; attempt++) {
             sweep();
-            assertThat(jdbc.queryForObject(RECEIPT, String.class, 7)).as("it keeps what it has").isEqualTo(key == null ? "-" : key);
+            assertThat(jdbc.queryForObject(RECEIPT, String.class, 7)).as("it keeps what it has").isEqualTo(holder == null ? "-" : holder);
             assertThat(jdbc.queryForObject(RECEIPT, String.class, 6)).isEqualTo(one);
             for (String claimant : List.of(one, other)) {
                 assertThat(outstanding(claimant)).as(claimant + " was told that it is accepted")
-                        .isEqualTo(claimant.equals(key) ? "0/0 -" : "1/0 0");
+                        .isEqualTo(claimant.equals(holder) ? "0/0 -" : "1/0 0");
             }
         }
     }
 
-    /** Whoever comes later finds it already given to somebody, or named by its key and confirmed. */
+    /** Whoever comes later finds it already given to somebody. */
     @ParameterizedTest
-    @CsvSource({"first, second, ", "second, first, ", "first, second, first", "second, first, second"})
-    void aLaterClaimDoesNotTakeAReceiptFromAnotherCustomer(String one, String other, String key) {
-        setAside(TOPIC, 7, key, null);
+    @CsvSource({"first, second, ", "second, first, ", "first, second, first"})
+    void aLaterClaimDoesNotTakeAReceiptFromAnotherCustomer(String one, String other, String holder) {
+        setAside(TOPIC, 7, holder, null);
         for (String claimant : List.of(one, other)) {
             accept(source(claimant), TOPIC, "{7}");
             progress(TOPIC, 9);
@@ -407,29 +410,13 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(outstanding(other)).isEqualTo("1/0 0");
     }
 
-    /** The receipt is of a topic that was replaced, and the entry of the one after it, which starts at 0 again. */
-    @ParameterizedTest
-    @ValueSource(strings = {"nobody", "foreign"})
-    void aReceiptFromLongBeforeAnEntryIsNotForIt(String key) {
-        String named = key.equals("nobody") ? null : key;
-        setAside(TOPIC, 7, named, null);
-        jdbc.update("UPDATE set_aside_events SET recorded_at = recorded_at - interval '10 minutes'");
-        accept(source("first"), TOPIC, "{6,7}");
-        progress(TOPIC, 9);
-        assertThat(sweep()).isOne();
-
-        assertThat(jdbc.queryForMap("SELECT customer_id, source_id FROM set_aside_events"))
-                .containsEntry("customer_id", named).containsEntry("source_id", null);
-    }
-
     @Test
     void theWorkerFindsWhoAnUnreadableRecordWasAcceptedFrom() {
         accept(source("first"), TOPIC, "{1,3}");
         accept(login("ingestion"), source("second"), TOPIC, "{2}", T, T);
-        assertThat(ownerOf(TOPIC, 3, "foreign")).isEqualTo("first shop-first -");
-        assertThat(ownerOf(TOPIC, 2, "foreign")).as("the only one of its batch").isEqualTo("second shop-second 2026-08-10");
-        assertThat(ownerOf(TOPIC, 4, "foreign")).as("accepted from nobody, so its key decides").isEqualTo("foreign - -");
-        assertThat(ownerOf(TOPIC, 4, null)).isEqualTo("- - -");
+        assertThat(ownerOf(TOPIC, 3)).isEqualTo("first shop-first -");
+        assertThat(ownerOf(TOPIC, 2)).as("the only one of its batch").isEqualTo("second shop-second 2026-08-10");
+        assertThat(ownerOf(TOPIC, 4)).as("accepted from nobody").isEqualTo("- - -");
         assertThat(interruptions()).isEmpty();
 
         setAside(TOPIC, 2, null, null);
@@ -438,24 +425,23 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(jdbc.queryForObject("SELECT occurred_at FROM set_aside_events", Timestamp.class).toInstant()).isEqualTo(T);
     }
 
-    /** A key that names somebody proves nothing about a record that the ledger does not know. It can be anybody's. */
     @Test
     void aDamagedRecordFromBeforeTheLedgerIsNobodysAndConcernsEverybody() {
         accept(source("first"), TOPIC, "{5}");
-        assertThat(ownerOf(TOPIC, 4, "foreign", "2026-09-01T03:14:15.926Z")).isEqualTo("- - -");
+        assertThat(ownerOf(TOPIC, 4, "2026-09-01T03:14:15.926Z")).isEqualTo("- - -");
         List<String> told = List.of("OWNER_UNKNOWN 2026-09-02T00:00:00Z");
         assertThat(interruptions()).isEqualTo(told);
         for (String topic : List.of(TOPIC, NEW_TOPIC)) {
-            assertThat(ownerOf(topic, 3, null, "2026-09-01T19:00:00Z")).isEqualTo("- - -");
+            assertThat(ownerOf(topic, 3, "2026-09-01T19:00:00Z")).isEqualTo("- - -");
         }
         assertThat(interruptions()).as("the same day again").isEqualTo(told);
 
         jdbc.update("DELETE FROM ledger_starts");
-        assertThat(ownerOf(TOPIC, 5, "foreign")).as("a restored ledger still has the entries it has").startsWith("first shop-first");
+        assertThat(ownerOf(TOPIC, 5)).as("a restored ledger still has the entries it has").startsWith("first shop-first");
         assertThat(interruptions()).isEqualTo(told);
         for (String sentAt : new String[]{null, Instant.now().plusSeconds(86_400).toString()}) {
             jdbc.update("DELETE FROM processing_interruptions");
-            assertThat(ownerOf(TOPIC, 6, "foreign", sentAt)).isEqualTo("- - -");
+            assertThat(ownerOf(TOPIC, 6, sentAt)).isEqualTo("- - -");
             assertThat(interruptions()).as("sent at " + sentAt).containsExactly("OWNER_UNKNOWN " + jdbc.queryForObject(
                     "SELECT date_trunc('day', now() + interval '5 minutes', 'UTC') + interval '24 hours'", Timestamp.class).toInstant());
         }
@@ -464,7 +450,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     /** Enrichment can be faster than the first entry of a partition. Its customer still gets the receipt, and the notice stays. */
     @Test
     void aRecordThatIsReadBeforeTheVeryFirstEntryIsGivenToItsCustomerLater() {
-        assertThat(ownerOf(TOPIC, 0, "foreign")).isEqualTo("- - -");
+        assertThat(ownerOf(TOPIC, 0)).isEqualTo("- - -");
         setAside(TOPIC, 0, null, null);
         accept(source("first"), TOPIC, "{0}");
         progress(TOPIC, 1);
@@ -473,7 +459,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(interruptions()).hasSize(1);
     }
 
-    /** Its entry is settled by then, so the ledger would call it nobody's, and a damaged key somebody else's. */
+    /** Its entry is settled by then, so the ledger would call it nobody's. */
     @Test
     void aRecordThatIsReadAgainKeepsItsReceipt() {
         String sentAt = "2026-09-01T12:00:00Z";
@@ -482,9 +468,9 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         jdbc.update("UPDATE set_aside_events SET broker_at = ?::timestamptz", sentAt);
         progress(TOPIC, 9);
         assertThat(sweep()).isOne();
-        assertThat(ownerOf(TOPIC, 7, "foreign", sentAt)).startsWith("first shop-first");
+        assertThat(ownerOf(TOPIC, 7, sentAt)).startsWith("first shop-first");
         jdbc.update("DELETE FROM ledger_starts");
-        assertThat(ownerOf(TOPIC, 7, "foreign", sentAt)).startsWith("first shop-first");
+        assertThat(ownerOf(TOPIC, 7, sentAt)).startsWith("first shop-first");
         assertThat(interruptions()).as("before the ledger too").isEmpty();
 
         accept(source("second"), TOPIC, "{9}");
@@ -493,12 +479,12 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp())", Long.class);
         String receipts = "SELECT customer_id || ' ' || (log_lost_at = 'infinity') FROM set_aside_events";
         assertThat(jdbc.queryForList(receipts, String.class)).containsExactly("first false");
-        assertThat(ownerOf(TOPIC, 7, "foreign", "2026-09-01T12:00:01Z")).as("a record of the new log").isEqualTo("foreign - -");
-        assertThat(ownerOf(TOPIC, 7, "foreign", null)).as("nothing proves that it is the same one").isEqualTo("foreign - -");
+        assertThat(ownerOf(TOPIC, 7, "2026-09-01T12:00:01Z")).as("a record of the new log").isEqualTo("- - -");
+        assertThat(ownerOf(TOPIC, 7, null)).as("nothing proves that it is the same one").isEqualTo("- - -");
         assertThat(jdbc.queryForList(receipts, String.class)).containsExactly("first false");
-        assertThat(ownerOf(TOPIC, 7, "foreign", sentAt)).as("one that the broker has kept").startsWith("first shop-first");
+        assertThat(ownerOf(TOPIC, 7, sentAt)).as("one that the broker has kept").startsWith("first shop-first");
         assertThat(jdbc.queryForList(receipts, String.class)).as("no second receipt").containsExactly("first true");
-        assertThat(ownerOf(TOPIC, 9, "foreign")).as("on record as lost").isEqualTo("- - -");
+        assertThat(ownerOf(TOPIC, 9)).as("on record as lost").isEqualTo("- - -");
         assertThat(interruptions()).isEmpty();
     }
 
@@ -719,10 +705,155 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                 String.class)).containsExactly("shop-second");
     }
 
+    /**
+     * The worker can read a damaged record before intake has put it on record. Until then nobody was told that it is
+     * accepted. From then on its customer hears of it, and nobody else ever does.
+     *
+     * @param passed whether storage has passed it too before the entry comes
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aDamagedRecordIsInNoReportButThatOfItsCustomer(boolean passed) throws Exception {
+        byte[] first = theLedgerIsKept();
+        setAsideDamaged(5);
+        if (passed) {
+            progress(TOPIC, 6);
+        }
+        reports("COMPLETE", "COMPLETE");
+        assertThat(interruptions()).isEmpty();
+
+        accept(first, TOPIC, "{5}");
+        reports("UNVERIFIED pending=1", "COMPLETE");
+        progress(TOPIC, 6);
+        reports("UNVERIFIED pending=1", "COMPLETE");
+        for (int sweep = 0; sweep < 2; sweep++) {
+            sweep();
+            reports("INCOMPLETE setAside=1", "COMPLETE");
+        }
+    }
+
+    /** Intake can stop for longer than anybody expects. An operator has to decide, and until then the report does not forget the event. */
+    @Test
+    void anEntryLongAfterTheReceiptStaysPending() throws Exception {
+        byte[] first = theLedgerIsKept();
+        setAsideDamaged(5);
+        jdbc.update("UPDATE set_aside_events SET recorded_at = recorded_at - interval '10 minutes'");
+        accept(first, TOPIC, "{4,5}");
+        progress(TOPIC, 6);
+        for (int sweep = 0; sweep < 2; sweep++) {
+            sweep();
+            reports("UNVERIFIED pending=1", "COMPLETE");
+            assertThat(jdbc.queryForObject(RECEIPT, String.class, 5)).isEqualTo("-");
+        }
+    }
+
+    @Test
+    void aDamagedRecordThatTwoCustomersClaimLeavesNeitherReportComplete() throws Exception {
+        byte[] first = theLedgerIsKept();
+        setAsideDamaged(5);
+        accept(first, TOPIC, "{5}");
+        accept(covered("third"), TOPIC, "{5}");
+        progress(TOPIC, 6);
+        for (int sweep = 0; sweep < 2; sweep++) {
+            sweep();
+            reports("UNVERIFIED pending=1", "COMPLETE");
+            assertThat(report("third")).isEqualTo("UNVERIFIED pending=1");
+        }
+        check(6, "clock_timestamp()", 0);
+        jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp())", Long.class);
+        setAsideDamaged(5);
+        reports("INCOMPLETE lost=1", "COMPLETE");
+        assertThat(report("third")).isEqualTo("INCOMPLETE lost=1");
+    }
+
+    /** The entries of what was stored are settled, so the ledger no longer says whose the records are that are read again. */
+    @Test
+    void aDamagedRecordThatIsReadAgainAfterALostLogIsInNoReportButThatOfItsCustomer() throws Exception {
+        byte[] first = theLedgerIsKept();
+        accept(first, TOPIC, "{5}");
+        event("stored", "first", T);
+        progress(TOPIC, 6);
+        assertThat(sweep()).isOne();
+        reports("COMPLETE", "COMPLETE");
+        check(6, "clock_timestamp()", 0);
+        jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp())", Long.class);
+
+        setAsideDamaged(5);
+        reports("COMPLETE", "COMPLETE");
+        assertThat(jdbc.queryForObject(RECEIPT, String.class, 5)).isEqualTo("-");
+        assertThat(interruptions()).isEmpty();
+        accept(first, TOPIC, "{5}"); // if it is of the new log after all
+        reports("UNVERIFIED pending=1", "COMPLETE");
+        progress(TOPIC, 6);
+        sweep();
+        reports("INCOMPLETE setAside=1", "COMPLETE");
+
+        accept(first, TOPIC, "{7}");
+        check(6, "clock_timestamp()", 0);
+        jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp())", Long.class);
+        reports("INCOMPLETE setAside=1 lost=1", "COMPLETE");
+        setAsideDamaged(7);
+        progress(TOPIC, 8);
+        sweep();
+        reports("INCOMPLETE setAside=1 lost=1", "COMPLETE");
+    }
+
+    /** Two customers with a database that covers the period, and a ledger that begins at 0. */
+    private byte[] theLedgerIsKept() {
+        byte[] first = covered("first");
+        covered("foreign");
+        accept(first, TOPIC, "{0}");
+        progress(TOPIC, 1);
+        assertThat(sweep()).isOne();
+        return first;
+    }
+
+    private byte[] covered(String customer) {
+        String source = "db-" + customer;
+        insert("ingestion_sources", "source_id", source, "customer_id", customer, "kind", "mysql", "approval_ref", "A",
+                "mysql_instance", UUID.randomUUID(), "dedicated", true, "enrolled_at", T.minusSeconds(7200));
+        insert("source_coverage", "customer_id", customer, "source_id", source, "span", 1, "claimed_from", T.minusSeconds(7200),
+                "covered_from", T.minusSeconds(7200), "covered_to", T.plusSeconds(7200), "opened_because", "FIRST_ENROLLMENT",
+                "confirmed_at", T.plusSeconds(7200));
+        return credential(source);
+    }
+
+    /** As enrichment does it. */
+    private void setAsideDamaged(long offset) {
+        login("enrichment").update("""
+                INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, customer_id, source_id, occurred_at, broker_at)
+                SELECT 'enrichment', 'audit-events', ?, 0, ?, o.*, ?::timestamptz
+                FROM owner_of_damaged('audit-events', ?, 0, ?, ?::timestamptz) o
+                ON CONFLICT DO NOTHING""", TOPIC, offset, T.toString(), TOPIC, offset, T.toString());
+    }
+
+    private void reports(String first, String foreign) throws Exception {
+        assertThat(report("first")).isEqualTo(first);
+        assertThat(report("foreign")).as("somebody else").isEqualTo(foreign);
+    }
+
+    /** The status that this customer reads, and every count that is not 0. */
+    private String report(String customer) throws Exception {
+        String summary = mockMvc.perform(as(customer, get("/api/v1/reports/soc2/summary"))
+                        .param("from", T.minusSeconds(3600).toString()).param("to", T.plusSeconds(3600).toString()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        Map<String, Object> coverage = JsonPath.read(summary, "$.coverage");
+        var found = new StringBuilder((String) coverage.get("status"));
+        for (var count : List.of("setAside", "setAsideUndated", "pendingCount", "lostCount", "interruptionCount")) {
+            if ((int) coverage.get(count) > 0) {
+                found.append(' ').append(count.replace("Count", "")).append('=').append(coverage.get(count));
+            }
+        }
+        return found.toString();
+    }
+
     private byte[] source(String customer) {
         insert("ingestion_sources", "source_id", "shop-" + customer, "customer_id", customer, "kind", "api", "approval_ref", "A");
-        return jdbc.queryForObject("SELECT sha256(convert_to(token, 'UTF8')) FROM issue_ingestion_credential(?)", byte[].class,
-                "shop-" + customer);
+        return credential("shop-" + customer);
+    }
+
+    private byte[] credential(String source) {
+        return jdbc.queryForObject("SELECT sha256(convert_to(token, 'UTF8')) FROM issue_ingestion_credential(?)", byte[].class, source);
     }
 
     private void accept(byte[] credential, String topicId, String offsets) {
@@ -773,16 +904,16 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         return worker.queryForObject("SELECT settled FROM settle_accepted_batches(?)", Integer.class, size);
     }
 
-    private String ownerOf(String topicId, long offset, String key) {
-        return ownerOf(topicId, offset, key, "2026-09-01T12:00:00Z");
+    private String ownerOf(String topicId, long offset) {
+        return ownerOf(topicId, offset, "2026-09-01T12:00:00Z");
     }
 
     /** Customer, source and day, as the worker finds them for a damaged record. */
-    private String ownerOf(String topicId, long offset, String key, String sentAt) {
+    private String ownerOf(String topicId, long offset, String sentAt) {
         return login("enrichment").queryForObject("""
                 SELECT concat_ws(' ', coalesce(customer_id, '-'), coalesce(source_id, '-'),
                                  coalesce((occurred_at AT TIME ZONE 'UTC')::date::text, '-'))
-                FROM owner_of_damaged('audit-events', ?, 0, ?, ?, ?::timestamptz)""", String.class, topicId, offset, key, sentAt);
+                FROM owner_of_damaged('audit-events', ?, 0, ?, ?::timestamptz)""", String.class, topicId, offset, sentAt);
     }
 
     private int setAside(String topicId, long offset, String customer, String event) {

@@ -154,18 +154,18 @@ class ProcessingRecoveryIntegrationTest {
         assertThat(receipts(next)).containsExactly(
                 receipt(sent.get(1), customer, "shared", "crm", T),
                 receipt(sent.get(2), neighbour, "shared", "erp", T),
-                // Only the key says whose these are. It does not say when they happened.
-                receipt(sent.get(3), customer, null, null, null),
-                receipt(sent.get(4), customer, null, null, null),
-                // The ledger knows better than a key
+                // Only the key says whose these are, and a key names nobody
+                receipt(sent.get(3), null, null, null, null),
+                receipt(sent.get(4), null, null, null, null),
                 receipt(sent.get(5), neighbour, null, "erp", T),
                 // One of two events, so its time is not known
                 receipt(sent.get(6), customer, null, "crm", null),
                 receipt(sent.get(7), null, null, null, null));
-        await().untilAsserted(() -> assertThat(unattributed()).isEqualTo(unknown + 1));
+        await().untilAsserted(() -> assertThat(unattributed()).isEqualTo(unknown + 3));
         assertThat(log.getOut()).contains("Nobody is known to have sent audit-events-2@" + sent.get(7).offset())
                 .doesNotContain("private-malformed", "no key");
         assertThat(letters(neighbour)).hasSize(2);
+        assertThat(letters(customer)).as("the readable one and the one on record").hasSize(2);
     }
 
     /** After a restore, or before the first entry of a partition. A key that names another customer is damaged like the rest. */
@@ -200,7 +200,7 @@ class ProcessingRecoveryIntegrationTest {
         assertThat(receipts(3, next)).isEqualTo(nobodys);
 
         RecordMetadata reached = publish(raw(3, customer, "damaged")).get(0);
-        await().untilAsserted(() -> assertThat(receipts(3, reached.offset())).containsExactly(receipt(reached, customer, null, null, null)));
+        await().untilAsserted(() -> assertThat(receipts(3, reached.offset())).containsExactly(receipt(reached, null, null, null, null)));
         assertThat(inspector.queryForList(unknown, Timestamp.class)).isEqualTo(told);
     }
 
@@ -623,7 +623,7 @@ class ProcessingRecoveryIntegrationTest {
         }
         long breaks = kept > 0 ? ends().get(partition) : 0;
         RecordMetadata damaged = publish(record(partition, event(neighbour, "3").build()), raw(partition, neighbour, "damaged")).get(1);
-        accepted(neighbour, "erp", T, T, partition, damaged.offset() - 1);
+        accepted(neighbour, "erp", T, T, partition, damaged.offset() - 1, damaged.offset());
         await().untilAsserted(() -> assertThat(progress()).isEqualTo(ends()));
         await().untilAsserted(() -> assertThat(outstanding(neighbour)).isEqualTo("0/0"));
         long held = progress().get(partition);

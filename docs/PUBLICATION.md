@@ -62,8 +62,8 @@ up to seven days by default. Stored events count as replays, and records that
 were set aside before get a second dead letter and their first receipt. If
 anything in a partition has expired by then, this also records a
 `RECORDS_EXPIRED` interruption, because nothing shows that it was stored or whose it was.
-A record from before the ledger that nobody can read records `OWNER_UNKNOWN`, whatever
-[its key says](RECOVERY.md#damaged-records).
+A record from before the ledger that nobody can read records
+[`OWNER_UNKNOWN`](RECOVERY.md#damaged-records).
 Reports on periods that begin no later than the end of that UTC day stay incomplete.
 
 An unavailable database holds the offset for as long as it lasts. No event

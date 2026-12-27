@@ -39,10 +39,9 @@ import java.util.function.Supplier;
  * If the receipt at its position is of another record, neither passes for the other: the
  * offset is held.
  *
- * <p>The receipt of a damaged record names no event. It goes to the customer it was
- * accepted from. If intake's ledger shows that this was nobody, or is not about
- * this topic, it goes to the one that the key names. If the ledger cannot
- * tell, or two customers claim the record, it goes to nobody, which is for operators.
+ * <p>The receipt of a damaged record names no event. Only intake's ledger says whose the
+ * record is, and it knows only the raw topic. Without its word the receipt goes to
+ * nobody, which is for operators. The key can be damaged like the rest and proves nothing.
  */
 public final class AuditDeadLetters {
 
@@ -113,12 +112,10 @@ public final class AuditDeadLetters {
     }
 
     private Owner ownerOfDamaged(ConsumerRecord<?, ?> record, String from, String sentAt) {
-        String named = record.key() instanceof String key ? validOrNull(key) : null;
-        // Intake's ledger knows only the raw topic
-        return !consumer.equals("enrichment") ? new Owner(named, null, null, null) : jdbc.queryForObject(
-                "SELECT customer_id, source_id, occurred_at FROM owner_of_damaged(?, ?, ?, ?, ?, ?::timestamptz)",
+        return !consumer.equals("enrichment") ? new Owner(null, null, null, null) : jdbc.queryForObject(
+                "SELECT customer_id, source_id, occurred_at FROM owner_of_damaged(?, ?, ?, ?, ?::timestamptz)",
                 (row, i) -> new Owner(row.getString(1), null, row.getString(2), row.getString(3)),
-                record.topic(), from, record.partition(), record.offset(), named, sentAt);
+                record.topic(), from, record.partition(), record.offset(), sentAt);
     }
 
     private void insertReceipt(ConsumerRecord<?, ?> record, String from, String sentAt, Owner owner, String digest) {

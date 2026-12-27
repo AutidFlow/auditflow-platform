@@ -18,10 +18,11 @@ notifications. It also checks the status, reasons and counts in the SOC 2
 reports of all three customers, and that none of them can read what belongs to
 another. An event for an old
 period arrives while enrichment is stopped, and again before the restore. After
-the restore one accepted record and one that nobody sent are damaged, and then
-the queue drops an accepted event of one customer. Last, a session dates its
-activity in another time zone. A damaged record from between the backup and the
-loss is not in it, because no later report of that day could be complete.
+the restore one accepted record and one that nobody sent are damaged, both with
+the key of a customer whose record it is not, and then the queue drops an
+accepted event of one customer. Last, a session dates its activity in another
+time zone. A damaged record from between the backup and the loss is not in it,
+because no later report of that day could be complete.
 `ProcessingRecoveryIntegrationTest` and `ReportCoverageTest` have that case. It prints
 recovery seconds and measured loss per drill and fails on any difference it
 cannot explain.
@@ -328,9 +329,8 @@ and approval changes made since the previous one. For a source, keep the exact
 
    It lacks what was accepted after the backup, but still says that it knows
    everything. If some of that expires before it is read again, only this makes
-   the reports incomplete. And if some of it [is damaged](#damaged-records), only
-   this keeps it from the customer that a damaged key names. Intake begins a new
-   one when it opens.
+   the reports incomplete. The same goes for what [is damaged](#damaged-records)
+   of it. Intake begins a new one when it opens.
 10. Start enrichment. Its stored positions are behind the consumer group, so it
     goes back by itself. Never reset its group. **Keep the gateway closed until
     all three hold.** The ledger of accepted events is as old as the backup, so
@@ -378,19 +378,23 @@ the access log cannot show who read or exported data in it.
 A record on the raw topic can be too damaged to say whose it is. Intake put on
 record which customer and source it accepted at each position before it
 answered them, so enrichment looks there. The receipt then names that customer
-and source, and only their report changes.
+and source, and only their report changes. **Nothing else names a customer.** The
+key of the record can be damaged like the rest, so it proves nothing, even if it is
+a valid customer ID.
 
 **Without an entry it matters whether the ledger reaches back to the record.**
 `ledger_starts` has the first position on record in each partition.
 
-- From there on, no entry means that intake told nobody that this record was
-  accepted. Something other than intake wrote it, or intake could not finish and
-  answered 503. The key of the record decides, if it is a valid customer ID.
-  Otherwise no report mentions it. If an entry there was lost with its log, the
-  record can be the one it was about, so nobody is named then either.
+- From there on, no entry normally means that intake told nobody that this record
+  was accepted. Something other than intake wrote it, or intake could not finish and
+  answered 503. No report mentions it. There are three exceptions. Enrichment can be
+  faster than intake, which writes the entry after Kafka has the record. As soon as
+  the entry is there, the event is pending in the report of its customer, and
+  within seconds the receipt is theirs. If the entry was lost with its log, its
+  customer has been told that. And a record that is read again after a lost log can
+  have been stored before.
 - Before that position, or in a partition without one, the record can be
-  anybody's, and its key can be damaged like the rest. So nobody is named, not
-  even the customer in the key. `processing_interruptions` gets `OWNER_UNKNOWN`,
+  anybody's. `processing_interruptions` gets `OWNER_UNKNOWN`,
   and no report on a period that begins no later than the end of that UTC day is complete,
   [for any customer](SECURITY.md#what-a-loss-tells-other-customers). This concerns
   records from before V19, records that a restored database has forgotten, and a
@@ -398,6 +402,10 @@ and source, and only their report changes.
   its partition. Nothing takes the notice back, also not when the owner is found.
 
 A receipt that is already there keeps its customer when the record is read again.
+
+The ledger is about the raw topic only. A damaged record on `audit-events-enriched`
+gets a receipt without a customer. Its event is stored, so no report changes, but
+its rules were not checked and it cannot be replayed.
 
 A receipt with a null `customer_id` is an alarm for the operator:
 
@@ -408,7 +416,7 @@ A receipt with a null `customer_id` is an alarm for the operator:
 Create alarms for both counters in the infrastructure repository. Find out who
 can write to the topic. The alarm can come a moment too early, when enrichment
 is faster than the ledger. Then the receipt gets its customer within seconds.
-Never guess one.
+Never guess one, and do not take one from the key.
 
 **Two customers can claim one record.** Intake never gives out a position twice,
 so one of the claims is false: a credential or an ingestion instance is not to be
@@ -417,6 +425,11 @@ one customer to the other. A claim that does not match the receipt stays in the
 ledger as `disputed`, and the event is pending in the reports of whoever made it.
 The counter `auditflow.enrichment.disputed` goes up and the log has an error.
 Create an alarm for it too.
+
+An entry that was made more than a minute after a receipt without a customer is
+disputed as well. Intake needs only seconds, so the entry can be about another
+record. It was stopped for that long, or its claim is false. The event stays pending
+for that customer until you decide.
 
 ```sql
 SELECT id, customer_id, source_id, topic_id, partition, offsets, accepted_at FROM accepted_batches WHERE disputed;

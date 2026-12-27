@@ -429,7 +429,7 @@ class ReportCoverageTest extends DatabaseTest {
         assertThat(everyFormat("acme")).isEqualTo(before);
     }
 
-    /** Accepted between a backup and the loss of the database, and damaged since. Its key names a customer, and proves nothing. */
+    /** Accepted between a backup and the loss of the database, and damaged since. */
     @Test
     void aDamagedRecordThatARestoredLedgerHasForgottenConcernsEverybodyAndNamesNobody() throws Exception {
         for (String customer : List.of("acme", "other-co")) {
@@ -440,7 +440,7 @@ class ReportCoverageTest extends DatabaseTest {
         jdbc.update("""
                 INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, customer_id, source_id, occurred_at, broker_at)
                 SELECT 'enrichment', 'audit-events', repeat('b', 22), 0, 7, o.*, ?::timestamptz
-                FROM owner_of_damaged('audit-events', repeat('b', 22), 0, 7, 'other-co', ?::timestamptz) o""", day(20).toString(), day(20).toString());
+                FROM owner_of_damaged('audit-events', repeat('b', 22), 0, 7, ?::timestamptz) o""", day(20).toString(), day(20).toString());
 
         for (String customer : List.of("acme", "other-co")) {
             summary(customer).andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))

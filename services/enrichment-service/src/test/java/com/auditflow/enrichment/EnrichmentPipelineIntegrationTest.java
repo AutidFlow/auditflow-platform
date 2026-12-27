@@ -52,6 +52,7 @@ import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -59,6 +60,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -450,12 +452,6 @@ class EnrichmentPipelineIntegrationTest {
 
     @Test
     void whatCannotBeStoredIsDeadLetteredAndEverythingAroundItArrivesInOrder() {
-        // Before the ledger, a damaged record would be nobody's, and so would its letter
-        await().untilAsserted(() -> {
-            inspector.update("INSERT INTO ledger_starts SELECT topic, topic_id, partition, 0 FROM processing_progress"
-                    + " WHERE topic_id IS NOT NULL ON CONFLICT DO NOTHING");
-            assertThat(inspector.queryForObject("SELECT count(*) FROM ledger_starts", Integer.class)).isEqualTo(6);
-        });
         List<ProducerRecord<String, byte[]>> records = new ArrayList<>();
         List<String> good = new ArrayList<>();
         for (int i = 0; i < 400; i++) {
@@ -472,12 +468,18 @@ class EnrichmentPipelineIntegrationTest {
         }
 
         records.get(250).headers().add("private-header", "private-content".getBytes(StandardCharsets.UTF_8));
-        publish(records);
+        RecordMetadata malformed = publish(records).get(100);
 
         await().untilAsserted(() -> assertThat(enriched()).hasSize(398));
         assertThat(enriched()).extracting(AuditEvent::getEventId).isEqualTo(good);
         assertThat(rows()).containsExactlyInAnyOrderElementsOf(good);
-        List<ConsumerRecord<String, byte[]>> letters = await().until(this::deadLettered, list -> list.size() == 2);
+        await().untilAsserted(() -> assertThat(deadLettered()).hasSize(1));
+        // Its key names the customer, and that proves nothing
+        ConsumerRecord<String, byte[]> nobodys = everythingOn(DEAD, null).stream()
+                .filter(letter -> letter.partition() == malformed.partition()
+                        && ByteBuffer.wrap(letter.headers().lastHeader("kafka_dlt-original-offset").value()).getLong() == malformed.offset())
+                .findFirst().orElseThrow();
+        List<ConsumerRecord<String, byte[]>> letters = List.of(nobodys, deadLettered().get(0));
         assertThat(new String(letters.get(0).value(), StandardCharsets.UTF_8)).isEqualTo("{\"replayable\":false}");
         assertThat(new String(letters.get(1).value(), StandardCharsets.UTF_8))
                 .contains(customer + "-poison", "SELECT doc ?");
@@ -671,7 +673,7 @@ class EnrichmentPipelineIntegrationTest {
             while (end.entrySet().stream().anyMatch(entry -> consumer.position(entry.getKey()) < entry.getValue())) {
                 consumer.poll(Duration.ofMillis(200)).forEach(records::add);
             }
-            return records.stream().filter(record -> tenant.equals(record.key())).toList();
+            return records.stream().filter(record -> Objects.equals(tenant, record.key())).toList();
         }
     }
 

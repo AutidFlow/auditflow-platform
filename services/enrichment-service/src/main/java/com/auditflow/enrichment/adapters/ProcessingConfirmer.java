@@ -56,7 +56,7 @@ class ProcessingConfirmer {
         this.progress = progress;
         this.topic = topic;
         this.disputed = Counter.builder("auditflow.enrichment.disputed")
-                .description("Accepted batches that claim a record of another customer. Neither is believed")
+                .description("Accepted batches that claim a record that is or may be another customer's. Nobody is believed")
                 .register(registry);
     }
 

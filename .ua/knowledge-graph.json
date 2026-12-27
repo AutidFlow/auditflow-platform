@@ -1907,7 +1907,7 @@
       "type": "file",
       "name": "ProcessingConfirmer.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
-      "summary": "Has every stored position checked against the broker, which reports wait for. Gives operators the time through which everything accepted is stored or set aside, and removes settled entries from the ledger. Alarms the operator when two customers claim one record.",
+      "summary": "Has every stored position checked against the broker, which reports wait for. Gives operators the time through which everything accepted is stored or set aside, and removes settled entries from the ledger. Alarms the operator when a claim on a set-aside record is in dispute.",
       "tags": [
         "recovery",
         "coverage"
@@ -2091,7 +2091,7 @@
       "type": "file",
       "name": "AuditDeadLetters.java",
       "filePath": "shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java",
-      "summary": "Sets a failed record aside with a dead letter and a receipt. Holds the offset if the receipt there is of another event. Asks the ledger whose a damaged record is, and alarms the operator when it is nobody’s.",
+      "summary": "Sets a failed record aside with a dead letter and a receipt. Holds the offset if the receipt there is of another event. Only the ledger says whose a damaged record is. Alarms the operator when it is nobody’s.",
       "tags": [
         "common",
         "dead-letter",
@@ -2104,7 +2104,7 @@
       "type": "file",
       "name": "AcceptedEventsTest.java",
       "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
-      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events, and that a claim on another customer's record moves nothing.",
+      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events, that a claim on another customer's record moves nothing, and that a damaged record is in no report but that of the customer it was accepted from.",
       "tags": [
         "test",
         "coverage",

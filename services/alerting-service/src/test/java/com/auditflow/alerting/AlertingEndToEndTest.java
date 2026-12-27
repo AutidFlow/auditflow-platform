@@ -44,6 +44,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 import static com.auditflow.alerting.testing.TestDatabase.alertsFor;
@@ -314,14 +315,15 @@ class AlertingEndToEndTest {
         awaitSent("first");
         assertThat(alertsFor("second")).hasSize(1);
         await().untilAsserted(() -> assertThat(events("dropped")).isEqualTo(droppedBefore + 5));
-        assertThat(meters.counter("auditflow.alerting.unattributed").count()).isEqualTo(unattributed + 1);
-        assertThat(deadLetters("acme", 4)).hasSize(4).containsOnly("{\"replayable\":false}");
-        // The key says whose they are. No receipt names an event it cannot prove, or the other tenant.
+        assertThat(meters.counter("auditflow.alerting.unattributed").count()).isEqualTo(unattributed + 4);
+        assertThat(deadLetters("acme", 1)).containsExactly("{\"replayable\":false}");
+        assertThat(deadLetters(null, 4)).containsOnly("{\"replayable\":false}");
+        // Only an event that agrees with its key says whose it is. No receipt names an event it cannot prove, or a customer.
         assertThat(jdbc().queryForList("""
                 SELECT concat_ws('/', consumer, topic, coalesce(customer_id, '-'), coalesce(event_id, '-'))
                 FROM set_aside_events WHERE topic_id = ? ORDER BY customer_id
-                """, String.class, enrichedTopicId())).containsExactly("alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/acme/-",
-                "alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/-/-");
+                """, String.class, enrichedTopicId())).containsExactly("alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/-/-",
+                "alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/-/-");
     }
 
     private static String enrichedTopicId() throws Exception {
@@ -431,7 +433,7 @@ class AlertingEndToEndTest {
             consumer.subscribe(List.of(DEAD_LETTERS));
             await().atMost(Duration.ofSeconds(20)).until(() -> {
                 for (ConsumerRecord<String, byte[]> record : consumer.poll(Duration.ofMillis(200))) {
-                    if (key.equals(record.key())) {
+                    if (Objects.equals(key, record.key())) {
                         found.add(record.value() == null ? null : new String(record.value(), StandardCharsets.UTF_8));
                     }
                 }
