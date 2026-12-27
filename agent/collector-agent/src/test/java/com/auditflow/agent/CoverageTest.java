@@ -26,6 +26,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.mysql.MySQLContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
@@ -52,6 +53,7 @@ import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -473,6 +475,15 @@ class CoverageTest {
             Files.writeString(checkpoint, before.replaceAll("\"highest\":\"[^\"]+\"",
                     "\"highest\":\"" + now().minus(Duration.ofHours(1)) + "\""));
             assertThat(saved()).isNotEqualTo(before);
+            restart();
+        }
+
+        /** Leaves what the last release would have saved. */
+        void savedByTheLastRelease() throws IOException {
+            ObjectNode cursor = (ObjectNode) AuditJson.mapper().readTree(saved()).get("cursor");
+            ((ObjectNode) cursor.get("log")).retain("recording", "settings", "changedAt");
+            cursor.remove("highest");
+            Files.writeString(checkpoint, AuditJson.mapper().writeValueAsString(Map.of("binding", binding, "cursor", cursor)));
             restart();
         }
 
@@ -982,10 +993,14 @@ class CoverageTest {
         acme.db.execute("CREATE PROCEDURE shop.elsewhere() SET @padding = '" + "x".repeat(15 << 20) + "', time_zone = '-03:00'");
         try {
             acme.poll();
-            Files.writeString(acme.checkpoint, acme.saved().replaceAll(",\"zonedLasting\":[^,}]+", ""));
-            acme.restart();
+            acme.savedByTheLastRelease();
             acme.poll();
-            assertThat(acme.saved()).contains("\"zonedLasting\":true");
+            // which ends every session that has set it
+            acme.restartServer();
+            acme.poll();
+            acme.afterAnHourOfSilence();
+            acme.poll();
+            assertThat(acme.reasons()).last().isEqualTo("TIMES_UNCERTAIN");
         } finally {
             acme.db.execute("DROP PROCEDURE shop.elsewhere");
         }
@@ -1471,17 +1486,16 @@ class CoverageTest {
     @Test
     void anAttemptThatAnOlderCheckpointPassedCounts() throws Exception {
         acme.poll();
-        List<Span> before = acme.spans();
         tryToLeaveTheLog("SET SESSION sql_log_off = 1");
         acme.poll();
-        ledger.update("DELETE FROM source_coverage WHERE customer_id = 'acme' AND span = 2");
+        ledger.execute("TRUNCATE source_coverage");
         Files.writeString(acme.checkpoint, acme.saved().replace("\"recording\":false", "\"recording\":true")
-                .replace(", a statement tried to set sql_log_off", "")
-                .replaceAll(",\"(?:silentRun|lasting)\":[^,}]+", ""));
-        acme.restart();
+                .replace(", a statement tried to set sql_log_off", ""));
+        acme.savedByTheLastRelease();
         acme.poll();
         acme.poll();
-        assertOpenGap(before);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF");
+        assertThat(acme.spans()).allSatisfy(span -> assertThat(span.to).isEqualTo(span.from));
     }
 
     /** Large inserts are ordinary. MySQL looks at the part that the collector does not read. */
@@ -1547,8 +1561,11 @@ class CoverageTest {
         }
         acme.poll();
         assertThat(acme.reasons()).isEqualTo(hidden ? List.of("FIRST_ENROLLMENT", "RECORDING_OFF") : List.of("FIRST_ENROLLMENT"));
-        assertThat(acme.saved()).contains("\"lasting\":" + lasting, "\"zonedLasting\":" + lasting);
-        assertThat(acme.saved().matches("(?s).*\"zonedRun\":[^n].*")).isEqualTo(hidden);
+        JsonNode traces = AuditJson.mapper().readTree(acme.saved()).at("/cursor/log/traces");
+        for (JsonNode trace : List.of(traces.required("logOff"), traces.required("timeZone"))) {
+            assertThat(trace.required("lasting").booleanValue()).isEqualTo(lasting);
+            assertThat(trace.hasNonNull("run")).isEqualTo(hidden);
+        }
     }
 
     /** With log_raw, everything that a client sends at once is one row. */
@@ -1673,6 +1690,24 @@ class CoverageTest {
         assertGap(acme.spans(), 1, "RECORDING_OFF", unknown, unknown);
     }
 
+    /** The attempt from before the restart must not pass for the one after it. */
+    @Test
+    void anAttemptOnARunWithAnUnknownStartStillCounts() throws Exception {
+        acme.poll();
+        List<Span> before = acme.spans();
+        tryToLeaveTheLog("SET SESSION sql_log_off = 1");
+        acme.poll();
+        acme.restartServer();
+        tryToLeaveTheLog("SET SESSION sql_log_off = 1");
+        acme.before("performance_schema", () -> {
+            throw new PermissionDeniedDataAccessException("synthetic", null);
+        });
+        acme.poll();
+        acme.poll();
+        acme.poll();
+        assertOpenGap(before);
+    }
+
     @Test
     void aReplacedLogWithABacklogIsStillAGapUpToWhereItWasNoticed() {
         acme.restart(Duration.ZERO, 5);
@@ -1735,10 +1770,9 @@ class CoverageTest {
     void aCheckpointOfTheLastReleaseProvesNothingFromBeforeTheUpgrade() throws Exception {
         acme.poll();
         acme.run("while_upgrading");
-        Files.writeString(acme.checkpoint, acme.saved().replaceAll(",\"startedAt\":[^,}]+", ""));
         ledger.execute("TRUNCATE source_coverage");
         Instant upgraded = acme.now();
-        acme.restart();
+        acme.savedByTheLastRelease();
         acme.poll();
         acme.poll();
         assertThat(acme.received("while_upgrading")).hasSize(1);
