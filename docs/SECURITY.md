@@ -182,9 +182,11 @@ stack uses 16. Plan for the table locks during constraint validation.
   attach a different digest to an earlier alert.
 - **Read the coverage before the evidence.** A report without an event does
   not prove that nothing happened unless its coverage is complete. The status
-  names only the customer's own sources and records. What the deployment lost
-  or could not attribute is stated to every customer alike, without saying
-  whose it was. A download whose lines disagree with its totals fails.
+  names only the customer's own sources and records. It counts what intake
+  accepted from this customer and storage does not have, and what was left out
+  because another event has the same ID. What the deployment lost is stated to
+  every customer alike, to the UTC day and without saying whose it was. A
+  record that nobody was told about changes no report. A download whose lines disagree with its totals fails.
 - **Treat exports as sensitive.** Reports can include user IDs, resources and
   IP addresses. Restrict download locations and delete copies according to
   the customer's retention policy. Alert messages omit the query, resource,
@@ -241,7 +243,15 @@ Monitor consumer lag, dead-letter arrivals, conflicting event IDs, pending publi
 oldest unsettled publication age, pending
 notifications and failed deliveries. Quotas and concurrency limits apply per
 instance. Size the total database connection budget across replicas. Never
-infer complete delivery from a green liveness probe.
+infer complete delivery from a green liveness probe. Create alarms for
+`auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed` and
+`auditflow.enrichment.topic.replaced`. Each one means that
+[somebody has to act](RECOVERY.md#damaged-records).
+
+Customers share raw partitions, so a backlog from one of them can delay the
+events of another. A customer whose events wait sees them as not stored yet in
+a report. That says something about the customer's own data only. The time
+through which the deployment has stored everything is closed to customers.
 
 Check partition assignments as well as lag. A consumer assigned just one
 partition can report zero lag while five partitions are unattended. On a

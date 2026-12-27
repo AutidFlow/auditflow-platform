@@ -24,10 +24,11 @@ drill_checkpoint
 drill_log
 drill_set_aside
 drill_restore
-unattributable_record
+damaged_records
 
 observe
-loader drill.mjs inject "$alerting"
+loader drill.mjs inject
+compose exec -T collector-tls node receivers.mjs proxy-limited
 assert_isolated
 compose logs --no-color | awk '
   /marker-0[0-9]|actor-0[0-9]|af1_[0-9a-f]{64}|orders AS|not-an-event/ {bad++}
@@ -35,4 +36,4 @@ compose logs --no-color | awk '
 containers=$(compose ps --quiet)
 docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' $containers |
   awk '$1!="false" || $2!=0 || $3!="true" {bad++} END {exit !(NR==14 && !bad)}'
-echo "Passed. Five recovery drills and one unattributable record. Run time ${SECONDS}s."
+echo "Passed. Five recovery drills and two damaged records. Run time ${SECONDS}s."

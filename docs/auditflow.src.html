@@ -157,7 +157,7 @@ body .guide button.primary:disabled { background:var(--bg); color:var(--text-dim
 <div class="ve-player">
 <ol class="ve-cap">
 <li data-n="1/8">Ingestion checks the token’s enrolled customer and source, validates fields and rejects nonempty raw logs.</li>
-<li data-n="2/8">Kafka acknowledges the event. Ingestion can now return HTTP 202 for this single submission.</li>
+<li data-n="2/8">Kafka acknowledges the event and ingestion records its position for this customer. Only then does it return HTTP 202 for this single submission.</li>
 <li data-n="3/8">Enrichment marks LOGIN_FAILURE as medium risk and attaches control references such as SOC2 CC6.1.</li>
 <li data-n="4/8">Enrichment uploads one file per customer and UTC day, then records the confirmed object digest.</li>
 <li data-n="5/8">Postgres commits the first event and its publication together. Conflicts stay separate from rule evaluation.</li>
@@ -174,7 +174,7 @@ body .guide button.primary:disabled { background:var(--bg); color:var(--text-dim
 </figure>
 <div class="asides">
 <details><summary>What if the intake receipt gets lost?</summary><p>Retry with the same event ID and timestamp. The database counts the event once per customer. A retry can leave a second evidence object.</p></details>
-<details><summary>How would a report show that something is missing?</summary><p>Each report states its coverage in words. A lost checkpoint, a replaced log or a restarted database leaves a gap with a time and a reason. Only the customer whose source it was sees it. An event that could not be stored makes the period incomplete until it is replayed.</p></details>
+<details><summary>How would a report show that something is missing?</summary><p>Each report states its coverage in words. A lost checkpoint, a replaced log or a restarted database leaves a gap with a time and a reason. Only the customer whose source it was sees it. An event that could not be stored makes the period incomplete until it is replayed. One that was accepted and is not stored yet leaves the period unverified.</p></details>
 <details><summary>What if storage fails?</summary><p>Enrichment retries smaller batches. Check <code>audit-events.DLT</code> after retries. An occupied key without proof needs <a href="PUBLICATION.md#interruptions">independent verification</a>.</p></details>
 <details><summary>Can an alert arrive twice?</summary><p>Yes. A crash after sending but before saving success can trigger a second send. A missing receipt leaves delivery unconfirmed. Compare the receiver’s records.</p></details>
 </div>

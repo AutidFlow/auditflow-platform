@@ -357,19 +357,27 @@ async function report(tenant) {
   let pending = '';
   let rows = 0;
   let header = true;
+  let coverage = false;
   function consume(line) {
     if (header) {
-      check(line === 'occurred_at,event_id,type,action,user_id,resource,ip_address,risk,anomalous,controls,evidence_key,evidence_sha256,source_id,coverage_status',
-        tenant + ' unexpected CSV header');
+      check(line === 'record,occurred_at,event_id,type,action,user_id,resource,ip_address,risk,anomalous,controls,evidence_key,'
+        + 'evidence_sha256,source_id,coverage_status,confirmed_through,gap_count,gaps,set_aside,set_aside_undated,pending,lost,'
+        + 'conflicts,conflicts_undated,expired_before,interruptions', tenant + ' unexpected CSV header');
       header = false;
       return;
     }
     onlyTenant(tenant, line, 'SOC2 CSV');
-    const cells = line.split(',');
-    check(cells.length === 14 && !line.includes('"') && cells[4].startsWith(tenant + '-') &&
+    if (!coverage) {
+      // API sources cannot prove continuity. Everything accepted is stored by now, once.
+      coverage = true;
+      check(line === 'coverage' + ','.repeat(14) + 'UNVERIFIED,,0,,0,0,0,0,0,0,,', tenant + ' unexpected coverage in CSV');
+      return;
+    }
+    check(line.startsWith('event,') && line.endsWith(',UNVERIFIED' + ','.repeat(11)), tenant + ' CSV line without its coverage');
+    const cells = line.split(',').slice(1);
+    check(cells.length === 25 && !line.includes('"') && cells[4].startsWith(tenant + '-') &&
       cells[5].startsWith(tenant + '-') && cells[10].startsWith('customer_id=' + tenant + '/') &&
-      /^[0-9a-f]{64}$/.test(cells[11]) && cells[12] === 'source-' + tenant &&
-      ['UNVERIFIED', 'INCOMPLETE'].includes(cells[13]), // API sources cannot prove continuity
+      /^[0-9a-f]{64}$/.test(cells[11]) && cells[12] === 'source-' + tenant,
       tenant + ' unexpected CSV data, source or evidence pointer');
     const index = indexFor(tenant, cells[1]);
     check(!seen[index], tenant + ' duplicate CSV event');
@@ -392,7 +400,7 @@ async function report(tenant) {
   }
   finishBatch();
   check(verified === digests.length, tenant + ' incomplete CSV evidence checks');
-  check(!header && pending + decoder.decode() === '' && rows === n && !seen.includes(0),
+  check(!header && coverage && pending + decoder.decode() === '' && rows === n && !seen.includes(0),
     `${tenant} incomplete CSV, read ${rows} rows of ${n}`);
   metrics.csvRows += rows;
   const log = await request(tenant, '/access-log?limit=20');

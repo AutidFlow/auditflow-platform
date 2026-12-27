@@ -5,7 +5,7 @@ Keep the existing partition count and customer routing key. Drain old writers be
 
 ## Acknowledgement boundaries
 
-1. Intake acceptance means the raw Kafka topic acknowledged a submission. The event may still be a replay or conflict.
+1. Intake acceptance means the raw Kafka topic acknowledged a submission and the [ledger of accepted events](DATABASE.md#coverage-and-recovery-records) has it. If only the ledger fails, the source gets 503 and sends it again. The event may still be a replay or conflict.
 2. Enrichment writes minimized evidence to S3 first. Each successful conditional PUT commits a separate [upload receipt](DATABASE.md#upload-receipts). An occupied key requires an exact receipt for the bucket, key and whole-object digest. PostgreSQL then commits each first version with its pending `event_publications` batch and the position completed in the raw partition, all in one transaction. After it, raw consumer offsets may advance. Retrying this step creates no second obligation for the same customer and event.
 3. Two publication workers per enrichment process poll for committed work, including work left by previous processes. Each leases one customer's oldest pending batch for 30 seconds. Locked or unexpired earlier batches block later work for that customer. Workers skip busy customers and poll again after 100 ms when idle.
 4. Each receipt must match the committed customer, event IDs, evidence keys and line digests. The publisher checks the entire JSONL batch before sending anything. Each Kafka value is the original minimized UTF-8 line without its LF. Verification uses the committed copy and requires no S3 read permission.
@@ -52,9 +52,10 @@ without the last commits, under a running worker.
 | --- | --- |
 | No row | Nothing is proven, whatever the consumer group has committed. The worker treats the position as 0, and the rows below apply. |
 | Behind | It goes back to the stored offset. Events that are stored already count as replays. |
-| Behind the earliest retained record | It records a `RECORDS_EXPIRED` interruption, logs an error and goes on with the earliest record. Those events are lost to storage. Reports on every period up to then become incomplete. |
+| Behind the earliest retained record | It records a `RECORDS_EXPIRED` interruption, marks what the ledger has of those records as lost, logs an error and goes on with the earliest record. Reports on every period up to the end of that UTC day become incomplete. |
 | Ahead, within the topic | It reads the records again. |
-| Beyond the end of the topic | It logs an error, holds every partition of that consumer and confirms nothing. Another topic took this name or the broker lost data. See [below](#a-recreated-raw-topic). |
+| Beyond the end of the topic | It logs an error, holds every partition of that consumer and confirms nothing. The broker lost data. See [below](#a-recreated-raw-topic). |
+| Of a topic with another ID | The same, and `auditflow.enrichment.topic.replaced` counts up. Another topic took this name. See [below](#a-recreated-raw-topic). |
 
 The first start on V19 finds no rows. It reads the retained raw topic once more,
 up to seven days by default. Stored events count as replays, and records that
@@ -73,27 +74,58 @@ Every five seconds `ProcessingConfirmer` reads the database clock and then the
 end of every raw partition. Once storage has reached all of those ends, that
 time becomes `processing_confirmed.through`. A stopped worker, a held partition
 or any failed check leaves it where it is. Compare it with the current time to
-find a stalled deployment.
+find a stalled deployment. It appears in no report. What a customer waits for
+is in the ledger, which enrichment sweeps on the same schedule.
 
 ### A recreated raw topic
 
-The worker sees that a topic was recreated or truncated only while the topic ends
-before the stored offset. **Once new records take it past that offset, nothing
-detects it.** The worker goes on from the stored offset and skips every record
-below it. Those events were accepted, and reports can still read complete.
+Every topic has an ID of its own, which a new topic of the same name does not
+get. Storage knows the ID that its positions belong to. If the broker has
+another one, enrichment stores nothing, confirms nothing and counts up
+`auditflow.enrichment.topic.replaced`. Create an alarm for it. Intake goes on
+and records events under the new ID. They stay pending until the new topic is
+accepted. While intake cannot read an ID it accepts nothing and answers 503.
 
-So whenever the raw topic was recreated, truncated or restored, whatever its
-end offset is now:
+1. Create the topic with six partitions and its retention, seven days by
+   default, unless ingestion has done so. It declares its topics only when it
+   starts, and a topic that the broker creates by itself has neither.
+2. Compare the last records that you still have of the old topic with the
+   stored events. Ask the sources to submit again what is missing.
+3. Wait at least ten seconds after the replacement, until every ingestion
+   instance has read the new ID. Then run this as the database owner, with the
+   latest time at which intake can still have written to the old topic:
+
+   ```sql
+   SELECT accept_replaced_topic('audit-events', '<new topic ID>', '<time>');
+   ```
+
+   `kafka-topics.sh --describe` prints the ID. The function marks everything
+   accepted on the old topic and never stored as lost, starts the new one at 0
+   and records `TOPIC_REPLACED`. No report on a period up to the end of that UTC
+   day is complete, for any customer. It returns how many events were lost.
+4. Run the same command again ten seconds later. It resets nothing. It only
+   settles what an instance recorded late under the old ID.
+5. Wait until `processing_confirmed.through` passes the current time.
+
+**A topic that lost its log and kept its ID** shows only while it ends before
+the stored offset. Once new records take it past that offset, nothing detects
+it, and the worker skips every record below it. If that happened, or a topic
+was truncated or restored:
 
 1. Stop ingestion and enrichment before anything else is accepted. Collectors
    hold their position and API senders must retry.
 2. Compare the retained records of each partition with the stored events and
    `set_aside_events`.
-3. As the database owner, set `processing_progress.next_offset` of each
-   partition to its earliest offset that is not stored. For a new topic that
-   is 0. Ask the sources to submit again what the old topic lost.
+3. As the database owner call
+   `note_interruption(clock_timestamp(), 'RECORDS_EXPIRED')`. Then set
+   `processing_progress.next_offset` of each partition to its earliest offset
+   that is not stored, or to 0 for an empty log. Set `lost` on the rows of
+   `accepted_batches` that are neither stored nor on the topic any more. Ask the
+   sources to submit those again.
 4. Start enrichment, wait for `processing_confirmed.through` to pass that time,
    and then start ingestion.
+
+Never delete a position or lower one to silence the error alone.
 
 ### After restoring a database
 
@@ -114,7 +146,9 @@ carry. These are the steps that concern publication:
    retries. Its receipt names the customer and event, so the period is
    reported incomplete until a replay has stored it.
 4. Start enrichment and watch `processing_confirmed.through` pass the time of
-   the restore.
+   the restore. Keep intake and the gateway closed until `accepted_batches` has no
+   rows left except those marked `lost`. The restored ledger does not know what
+   was accepted after the backup.
 5. Move alerting back before starting it, as described below.
 6. Check `processing_interruptions` for records that had expired, and
    `set_aside_events` for what is left. Record the missing receipts and replay
@@ -143,12 +177,6 @@ its cooldown. Events are matched against the rules of now, so one from before
 a rule existed can raise an alert too. Alerting cannot read events older than
 the seven-day retention of the enriched topic. If its lag reached back
 further, list that period as unresolved.
-
-If storage is beyond the end of a topic, find out what happened to the topic
-first. If its earlier log is really gone, stop enrichment. As the database
-owner call `record_processing_interruption(clock_timestamp(), 'RECORDS_EXPIRED')`
-and set `next_offset` to 0 for the affected partitions. Never delete the row
-or lower an offset to silence the error alone.
 
 ## Local verification and recovery
 

@@ -2,6 +2,7 @@ package com.auditflow.agent.collector;
 
 import com.auditflow.agent.SourceBinding;
 import com.auditflow.agent.collector.CoverageClaim.Reason;
+import com.auditflow.agent.collector.LogInterpreter.Silence;
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.sql.SqlRedactor;
@@ -54,10 +55,16 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private static final String FIXTURE = """
             SELECT @@global.server_uuid, customer_id, mysql_instance
             FROM auditflow_fixture.synthetic_source LIMIT 2""";
-    private static final String READ = """
+    private static final String ROWS = """
             SELECT event_time, UNIX_TIMESTAMP(event_time) AS written, user_host, thread_id, @@global.server_uuid AS instance_id,
-                   thread_id = CONNECTION_ID() AS ours, command_type, LEFT(argument, ?) AS argument
-            FROM mysql.general_log LIMIT ?, ?""";
+                   thread_id = CONNECTION_ID() AS ours, command_type, LEFT(argument, ?) AS argument,
+                   LENGTH(argument) >= ? AS cut
+            FROM mysql.general_log""";
+    private static final String READ = ROWS + " LIMIT ?, ?";
+    /** The rows that can be about leaving the log. As latin1 any bytes are text, and case does not matter. */
+    private static final String SILENCING = ROWS + " " + """
+            WHERE command_type IN ('Query', 'Execute') AND (LENGTH(argument) >= ?
+                OR CONVERT(argument USING latin1) COLLATE latin1_general_ci LIKE '%sql|_log|_off%' ESCAPE '|')""";
     private static final String COUNT = "SELECT COUNT(*) FROM mysql.general_log";
     private static final String TIMES =
             "SELECT event_time, UNIX_TIMESTAMP(event_time) AS written FROM mysql.general_log";
@@ -65,7 +72,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private static final String DRIVER = "SET character_set_results = NULL";
 
     private static final Set<String> OWN =
-            Stream.of(INSTANCE, FIXTURE, READ, COUNT, TIMES, DRIVER, LogSettings.CLOCK, LogSettings.SETTINGS,
+            Stream.of(INSTANCE, FIXTURE, READ, SILENCING, COUNT, TIMES, DRIVER, LogSettings.CLOCK, LogSettings.SETTINGS,
                             LogSettings.START, LogSettings.LAST_CHANGE,
                             "SET net_write_timeout=600", "SET net_write_timeout = 600")
                     .map(SqlRedactor.MYSQL::redact).collect(Collectors.toUnmodifiableSet());
@@ -83,8 +90,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      */
     private static final long MAX_STATEMENT = Math.min(LONGEST_STATEMENT, Runtime.getRuntime().maxMemory() / 16);
 
-    /** A row says when it was written in the time zone of its session, which can be most of a day off. */
-    private static final Duration REPLAY = Duration.ofHours(24);
+    /** A row says when it was written in the time zone of its session. From +14:00 to -13:59 is the most it can be off. */
+    private static final Duration ZONES = Duration.ofHours(28);
     /** The registry takes no claim that is further ahead of its own clock. */
     private static final Duration AHEAD = Duration.ofMinutes(5);
 
@@ -193,7 +200,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             Page page = new Page(from);
             page.readBy = settings.now();
             LogState state = new LogState(false, "mysql.general_log is unreadable", null, null,
-                    LogState.silentRun(from.log(), false, settings.startedAt()));
+                    LogState.silentRun(from.log(), false, settings.startedAt()),
+                    from.log() == null ? null : from.log().lasting());
             pending = finish(page, settings, state, from, false);
             settled = from;
         }
@@ -201,6 +209,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     }
 
     private List<AuditEvent> collect(JdbcTemplate jdbc, LogSettings settings, Checkpoint from) {
+        boolean examined = from.log() != null && from.log().lasting() != null;
+        Silence earlier = examined ? new Silence(null, from.log().lasting()) : silence(jdbc);
         Page page = read(jdbc, from);
         boolean rotated = !page.matches;
         if (rotated) {
@@ -208,21 +218,35 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             page = read(jdbc, new Checkpoint(0, null, from.since(), from.log()));
         }
         page.readBy = LogSettings.clock(jdbc);
-        Instant silence = page.interpreter.silence();
-        Instant silentRun = LogState.silentRun(from.log(), silence != null && thisRun(silence, settings),
-                settings.startedAt());
+        Silence silence = earlier.and(page.interpreter.silence());
+        Instant silentRun = LogState.silentRun(from.log(),
+                silence.latest() != null && thisRun(silence.latest(), settings), settings.startedAt());
         LogState state = new LogState(settings.toTable() && !settings.silent() && settings.startedAt() != null
-                && silentRun == null, settings.text() + (silentRun == null ? ""
-                : ", a statement tried to set sql_log_off"),
-                settings.changedAt(), settings.startedAt(), silentRun);
+                && silentRun == null && !silence.lasting(), settings.text()
+                + (silentRun == null ? "" : ", a statement tried to set sql_log_off")
+                + (silence.lasting() ? ", a routine, trigger or event can set sql_log_off" : ""),
+                settings.changedAt(), settings.startedAt(), silentRun, silence.lasting());
         List<AuditEvent> events = finish(page, settings, state, from, rotated);
         settled = from;
         return events;
     }
 
+    /** What the rows that no page has can say about it. One that was already read by the last release is one of them. */
+    private Silence silence(JdbcTemplate jdbc) {
+        return jdbc.query(SILENCING, rows -> {
+            Silence found = Silence.NONE;
+            while (rows.next()) {
+                LogRow row = row(rows);
+                found = StatementClassifier.classify(row.text(), row.cut()).map(it -> Silence.of(row, it))
+                        .orElse(Silence.NONE).and(found);
+            }
+            return found;
+        }, MAX_STATEMENT, MAX_STATEMENT, MAX_STATEMENT);
+    }
+
     /** Whether a row can have been written since the server started. If in doubt, it was. */
     private static boolean thisRun(Instant written, LogSettings settings) {
-        return settings.startedAt() == null || written.isAfter(settings.startedAt().minus(REPLAY));
+        return settings.startedAt() == null || written.isAfter(settings.startedAt().minus(ZONES));
     }
 
     /**
@@ -247,7 +271,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         if (through == null && startupLookback.isZero()) {
             return new Checkpoint(jdbc.queryForObject(COUNT, Long.class), null, now, null);
         }
-        Instant since = through == null ? now.minus(startupLookback) : through.minus(REPLAY);
+        Instant since = through == null ? now.minus(startupLookback) : through.minus(ZONES);
         // Stream just the times to locate the first row to replay.
         long offset = jdbc.query(TIMES, rows -> {
             long before = 0;
@@ -288,7 +312,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             }
             page.more = watched == batchSize && rows.next() || page.count >= batchSize + OWN_ROWS;
             return page;
-        }, MAX_STATEMENT, overlap ? start.position() - 1 : 0L, batchSize + OWN_ROWS + (overlap ? 1 : 0));
+        }, MAX_STATEMENT, MAX_STATEMENT, overlap ? start.position() - 1 : 0L, batchSize + OWN_ROWS + (overlap ? 1 : 0));
     }
 
     private LogRow row(ResultSet rows) throws SQLException {
@@ -304,7 +328,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         boolean ours = rows.getBoolean("ours") && (!command.equals("Query") && !command.equals("Execute")
                 || OWN.contains(SqlRedactor.MYSQL.redact(text)));
         return new LogRow(id, LogSettings.instant(rows.getBigDecimal("written")),
-                rows.getString("user_host"), thread, ours, command, text);
+                rows.getString("user_host"), thread, ours, command, text, rows.getBoolean("cut"));
     }
 
     private final class Page {

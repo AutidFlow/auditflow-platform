@@ -14,8 +14,12 @@ bash docker/recovery/run.sh
 It uses three customers who share event IDs. Two of them have a database
 source each. After each drill it compares every event that a sender was told
 was accepted with stored rows, evidence objects, publications and alerts, and
-reads the reports of all three customers. It prints recovery seconds and
-measured loss per drill and fails on any difference it cannot explain.
+reads the reports of all three customers. What happens to one customer must
+leave the reports of the others the same byte for byte. An event for an old
+period arrives while enrichment is stopped, and again before the restore. After
+the drills one accepted record and one that nobody sent are damaged. It prints
+recovery seconds and measured loss per drill and fails on any difference it
+cannot explain.
 
 **Recovery objectives are yours to agree with each customer.** The drill times
 come from a handful of events on one machine. They show that a procedure
@@ -32,9 +36,12 @@ repository does not configure them. Prove each one in the target environment.
    position of the `alerting-service` consumer group.
 2. Stop enrichment and alerting, then run the [schema job](DATABASE.md)
    through V19. This release refuses to start without it.
-3. Start ingestion of this release **before any collector**. A new collector
-   holds its checkpoint until ingestion records coverage. It loses nothing
-   while it waits, but it does not advance.
+3. Start ingestion of this release **before any collector**, and leave no older
+   instance running. An older one accepts events that no report knows are
+   pending. A new collector holds its checkpoint until ingestion records
+   coverage. It loses nothing while it waits, but it does not advance. The
+   ingestion identity must be allowed to describe the raw topic. Until it has
+   read the topic's ID it is not ready and answers every event with 503.
 4. Start enrichment. It has no stored positions yet, so it
    [reads the retained raw topic once more](PUBLICATION.md#resuming-from-storage),
    seven days by default. Expect a backlog, replays and a second dead letter
@@ -55,6 +62,7 @@ Run these as the database owner. They return no event content.
 
 ```sql
 SELECT through, clock_timestamp() - through AS behind FROM processing_confirmed;
+SELECT customer_id, lost, sum(cardinality(offsets)) AS events, min(earliest), min(accepted_at) FROM accepted_batches GROUP BY 1, 2;
 SELECT consumer, customer_id IS NULL AS unattributed, count(*) FROM set_aside_events GROUP BY 1, 2;
 SELECT to_at, reason FROM processing_interruptions ORDER BY to_at DESC LIMIT 20;
 SELECT customer_id, source_id, span, opened_because, claimed_from, covered_from
@@ -67,22 +75,23 @@ record appears only in the reports of the customer it belongs to.
 ## 1. Enrichment stopped
 
 **Signs.** `processing_confirmed.through` stands still while raw lag grows.
-Reports on the time since then are unverified, for every customer.
+A customer's report is unverified for each period from which intake accepted
+something that is not stored yet, however old the period is. A customer who
+sent nothing sees no difference.
 
 1. Leave ingestion and the collectors running. Kafka keeps what they accept
    for the retention of the raw topic, seven days by default. That is the
    time you have. The exception is a raw topic that was recreated or lost
-   data: stop ingestion until [the positions are reconciled](PUBLICATION.md#a-recreated-raw-topic).
-   Issue no report until step 3 is done. A late event accepted in the outage
-   can belong to a period that was confirmed before it and still reads complete.
-   Each report says through when accepted events are processed.
+   data: [settle that first](PUBLICATION.md#a-recreated-raw-topic).
 2. Fix the cause and start enrichment. If the object store is down, keep
    enrichment stopped until it is back. Otherwise it sets events aside one by one.
 3. Wait until `through` passes the time of the start.
-4. Read a report on the period. It is complete again if nothing else broke.
+4. Read a report on the period. It is complete again if nothing else broke and
+   no API source sent anything from it.
 
 **Loss.** None within the retention. After it, `RECORDS_EXPIRED` marks every
-period up to the last expired record as incomplete for all customers.
+period up to the end of that UTC day as incomplete for all customers. Whoever
+lost events also sees at most how many.
 
 ## 2. Collector checkpoint lost
 
@@ -94,7 +103,7 @@ span with `CHECKPOINT_LOST`.
 2. Give the collector a private, persistent volume. If its credential is gone
    too, [issue another one](SOURCES.md#rotation-and-withdrawal).
 3. Start the collector. It finds its earlier coverage in the registry and
-   replays the log from 24 hours before the last confirmed time.
+   replays the log from 28 hours before the last confirmed time.
 4. Expect a burst. The replay also reports the polling of the previous
    collector, several statements per poll, because it recognises only the
    statements of its running session as its own. Those events carry the
@@ -108,15 +117,24 @@ incomplete, because the replay cannot show that the log is whole.
 ## 3. Source log replaced or not recording
 
 **Signs.** `LOG_REPLACED` after somebody truncated, rotated or swapped
-`mysql.general_log`. `RECORDING_OFF` after the log was off, and after **every
+`mysql.general_log`. `RECORDING_OFF` while the log is off, and after **every
 restart of the source server**. The settings before a restart cannot be read
 afterwards, so each one is a disclosed gap, planned or not. Tell customers
 about planned restarts and keep them short.
 
+`RECORDING_OFF` shows as a gap of a single moment, at the last proven time,
+until recording is back. One that stays open although the log is on has
+[another cause](SOURCES.md#sessions-outside-the-log): a session may have left
+the log, or somebody tried to. The `AUDIT_CONFIG_CHANGE` event of that source
+says which account it was.
+
 1. Preserve the old log table if it still exists. The collector never reads it.
 2. Check `general_log`, `log_output` and who can change them.
 3. Leave the collector running, or start it. It reads the new log from its
-   start and confirms coverage from then on.
+   start and confirms coverage from then on. If a session may have left the
+   log, coverage starts again only after a **restart of the source server**.
+   A routine, trigger or event that can take sessions out of it ends the coverage
+   of this enrollment for good.
 4. Compare the old log with the stored events. Statements between the last
    confirmed time and the replacement exist only there. Agree with the
    customer how to record them. No command imports them.
@@ -131,8 +149,8 @@ passes that moment, and then rotate. The gap is still disclosed, but empty.
 consumer that gave up.
 
 If `consumer` is `enrichment`, the event is **not stored**. The report of its
-customer is incomplete for that time, or unverified if the record has no
-readable time.
+customer is incomplete for that time. Without a readable time, the time it
+arrived counts, and other periods it can belong to are unverified.
 
 1. Fix the cause first. After an object without an upload receipt, verify the
    object and [record the receipt](PUBLICATION.md#interruptions).
@@ -146,9 +164,8 @@ readable time.
 5. Replay before the dead-letter topic expires, seven days by default.
 
 If `consumer` is `alerting`, the event is stored and reports are not affected.
-Only its rules were not checked. No command repeats that. Follow
-[the manual check](DELIVERY.md#dead-letters-and-legacy-evidence) and tell the customer
-about any match.
+Only its rules were not checked. Run the same replay with
+`--consumer=alerting`. An event that already has its alert gets no second one.
 
 ## 5. Database lost, restore from a backup
 
@@ -233,9 +250,15 @@ and approval changes made since the previous one. For a source, keep the exact
    ```
 
 9. Start enrichment. Its stored positions are behind the consumer group, so it
-   goes back by itself. Never reset its group. Wait until
-   `processing_confirmed.through` passes the time of the restore and no
-   publication is pending.
+   goes back by itself. Never reset its group. **Keep the gateway closed until
+   all three hold.** The ledger of accepted events is as old as the backup, so
+   until then a report does not know what is still missing.
+   - `processing_confirmed.through` has passed the time of the restore.
+   - `accepted_batches` has no rows, except those with `lost`.
+   - No publication is pending.
+
+   Then run `SELECT refresh_earliest_events();` as the owner. It finds out again
+   which sources sent events from before they were enrolled.
 10. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
    to before the backup, minus its lag then. Check the offsets of the dry run,
    then use `--execute`. `Falling back to latest known offset` is expected for
@@ -265,19 +288,27 @@ backup, except for what you repeated from the list. They exist nowhere else.
 A refusal is lost too if the collector's quarantine file is gone. Record the period in the incident, because
 the access log cannot show who read or exported data in it.
 
-## Records that name no customer
+## Damaged records
 
-A record on the raw topic can be too damaged to say whose it is. Enrichment
-stores a receipt with a null `customer_id`, which only the owner can see. The
-database adds an `UNATTRIBUTED_RECORD` interruption for that UTC day. No report on
-a period before the end of that day is complete, for any customer, and
-all of them read the same words. The report does not say how many records there
-were or suggest whose they are.
+A record on the raw topic can be too damaged to say whose it is. Intake put on
+record which customer and source it accepted at each position before it
+answered them, so enrichment looks there. The receipt then names that customer
+and source, and only their report changes. Without a ledger entry the key of
+the record decides, if it is a valid customer ID.
 
-Trace the record through its topic, partition and offset with the source
-owners. Never guess a customer. When every record of that day is explained,
-the owner can remove the interruption under review. If an event is found to
-be lost, ask its source for a new authorized submission instead.
+If nothing names a customer, **nobody was told that this record was accepted**.
+Something other than intake wrote it, or intake could not finish and answered
+503. The receipt has a null `customer_id` and no report mentions it. It is an
+alarm for the operator:
+
+- an error in the log, `Nobody is known to have sent <topic>-<partition>@<offset>`
+- the counters `auditflow.enrichment.unattributed` and
+  `auditflow.alerting.unattributed`
+
+Create alarms for both counters in the infrastructure repository. Find out who
+can write to the topic. The alarm can come a moment too early, when enrichment
+is faster than the ledger. Then the receipt gets its customer within seconds.
+Never guess one.
 
 ## What cannot be recovered
 

@@ -15,8 +15,11 @@ import java.time.Instant;
  *                  The last release did not save this
  * @param silentRun when the server started on which a session can have left the log, {@link Instant#EPOCH} when that is
  *                  not known; null when none did. Only the end of that run is sure to end the session
+ * @param lasting   whether a routine, trigger or event can take sessions out of the log. A restart does not remove it.
+ *                  Null when nobody has looked at the rows before the first one that was read
  */
-record LogState(boolean recording, String settings, Instant changedAt, Instant startedAt, Instant silentRun) {
+record LogState(boolean recording, String settings, Instant changedAt, Instant startedAt, Instant silentRun,
+                Boolean lasting) {
 
     /** @param startedAt when the server started that is asked now, null when it does not say */
     static Instant silentRun(LogState before, boolean silenced, Instant startedAt) {

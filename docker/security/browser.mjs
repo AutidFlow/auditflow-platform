@@ -3,6 +3,7 @@
 import { chromium } from 'playwright-core';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { readReport } from './client.mjs';
 import { token } from './fixture.mjs';
 
 const origin = 'http://api-gateway-service:8080';
@@ -109,10 +110,8 @@ async function download(page, name, tenant) {
   check(file.suggestedFilename().endsWith('.csv') && data.includes('shared-49') && data.includes(marker(tenant)));
   isolated(data, tenant);
   if (name === 'Download CSV') {
-    const [header, ...covered] = data.trimEnd().split('\r\n');
-    const [, status] = file.suggestedFilename().match(/-(unverified|incomplete)\.csv$/);
-    check(header.endsWith(',source_id,coverage_status') && covered.every(row => row.endsWith(',' + status.toUpperCase())));
-    const rows = covered.map(row => row.slice(0, -status.length - 1));
+    const { coverage, rows } = readReport(data);
+    check(coverage.coverage_status === 'INCOMPLETE' && file.suggestedFilename().endsWith('-incomplete.csv'));
     check(rows.length && rows.every(row => row.includes('customer_id=' + tenant + '/')));
     check(rows.filter(row => row.includes('shared-49')).length === 1);
     const owned = refs.canonical.filter(row => row.customer === tenant);

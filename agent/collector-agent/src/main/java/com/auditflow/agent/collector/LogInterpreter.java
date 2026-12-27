@@ -41,7 +41,7 @@ final class LogInterpreter {
     private final List<AuditEvent> events = new ArrayList<>();
     /** By session, the index in {@link #events} of a login that is still an attempt. */
     private final Map<Long, Integer> attempts = new HashMap<>();
-    private Instant silence;
+    private Silence silence = Silence.NONE;
 
     /** @param newEvent starts an event, with everything on it that is the same for each of them */
     LogInterpreter(Supplier<AuditEvent.Builder> newEvent) {
@@ -52,8 +52,27 @@ final class LogInterpreter {
         return events;
     }
 
-    /** @return the latest time of a statement that can have taken its session out of the log, or null */
-    Instant silence() {
+    /**
+     * What can take sessions out of the log.
+     *
+     * @param latest  the latest time of a statement that can have done it to its own session, or null
+     * @param lasting whether a routine, trigger or event can do it later
+     */
+    record Silence(Instant latest, boolean lasting) {
+
+        static final Silence NONE = new Silence(null, false);
+
+        static Silence of(LogRow row, StatementClassifier.Finding found) {
+            return new Silence(found.silence() ? row.time() : null, found.lasting());
+        }
+
+        Silence and(Silence other) {
+            return new Silence(latest == null || other.latest != null && other.latest.isAfter(latest) ? other.latest : latest,
+                    lasting || other.lasting);
+        }
+    }
+
+    Silence silence() {
         return silence;
     }
 
@@ -110,10 +129,8 @@ final class LogInterpreter {
 
     private void reportUse(LogRow row) {
         if (row.command().equals("Query") || row.command().equals("Execute")) {
-            StatementClassifier.classify(row.text()).ifPresent(found -> {
-                if (found.silence() && (silence == null || row.time().isAfter(silence))) {
-                    silence = row.time();
-                }
+            StatementClassifier.classify(row.text(), row.cut()).ifPresent(found -> {
+                silence = silence.and(Silence.of(row, found));
                 report(row, found.type(), found.action(), found.query());
             });
         } else {

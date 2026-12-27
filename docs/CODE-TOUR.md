@@ -31,10 +31,13 @@ and follow a `POST /api/v1/events`.
    The [fresh-broker configuration](../docker/throughput.yml) trades
    smaller per-partition budgets for more partitions and faster feedback.
    It retains the same aggregate target and a separate per-customer quota.
-4. `EventPublisher` waits for Kafka. A single valid event gets 202. A batch
-   gets 200 with an accepted count and indexed rejections. A source must
-   inspect that receipt. On 429 or 503, retry with the original IDs and
+4. `EventPublisher` waits for Kafka. Then `AcceptedLedger` puts the positions
+   on record for this customer, so that a report can wait for them. Only after
+   both does a single valid event get 202, or a batch 200 with an accepted count
+   and indexed rejections. A source must inspect that receipt. On 429 or 503, retry with the original IDs and
    timestamps. An acknowledgement can be lost after Kafka has stored a record.
+   Without the ID of the raw topic, which `AcceptedLedger` reads every second,
+   intake accepts nothing.
 
 Read `IngestionApiTest`, `AcceptedEventsCanBeStoredTest`, `KafkaOutageTest`
 and [KafkaConnection](../shared/common-lib/src/main/java/com/auditflow/common/kafka/KafkaConnection.java).
@@ -85,12 +88,14 @@ A partial success can leave the same event in two evidence objects. The
 database row points to one. After retries, the listener's error handler
 sets a failed record aside: a dead letter on `audit-events.DLT` and a receipt
 in `set_aside_events`. During a database outage it holds the offset instead.
-`Replay` puts one customer's dead letters back.
+`Replay` puts one customer's dead letters back, for enrichment or alerting.
 
 `ProcessingProgress` stores how far each raw partition is complete, in the
 transaction that stores the events, and resumes from there.
-`ProcessingConfirmer` publishes the time through which everything accepted is
-accounted for. See [resuming from storage](PUBLICATION.md#resuming-from-storage)
+`ProcessingConfirmer` gives operators the time through which everything accepted
+is accounted for, and sweeps settled entries from the ledger. `RawTopic` knows
+the ID of the topic, and nothing is stored from another one of the same name.
+See [resuming from storage](PUBLICATION.md#resuming-from-storage)
 and `ProcessingRecoveryIntegrationTest`.
 
 Read `RiskTableTest`, `ControlCatalogueTest`, `EvidenceBatchTest`,
@@ -167,34 +172,55 @@ Every summary, text file and CSV carries one status for its period.
 
 - **Complete** needs at least one enrolled source, and proven coverage from
   the start to the end by every source active in the period. Everything
-  covered must be stored, with nothing set aside, expired or interrupted.
+  that this customer was told is accepted must be stored, with nothing set
+  aside, lost, left out or expired.
 - **Incomplete** means that something is known to be missing. It can be a
   gap that touches the period, a record of this customer that was set aside
-  and never stored, a start before the retention horizon, or accepted records
-  that expired before they were processed.
+  and never stored, an accepted event that was lost, one that is left out
+  because another event has the same ID, a start before the retention horizon,
+  or accepted records of the deployment that expired or were on a queue that
+  was replaced.
 - **Unverified** is everything else. A source that pushes through the API
-  cannot prove continuity. Nor can a source that never started, was enrolled
-  or retired during the period, or has claims that are not processed yet. The
-  same goes for a record that nobody could attribute, or one of this customer's
+  cannot prove continuity. Nor can a source that never started, or was enrolled
+  or retired during the period. An accepted event that is not stored yet
+  leaves its period unverified too. So does a damaged record of this customer
   without a readable time that arrived outside the period.
 
-A window that ends now is normally unverified, because collection and
-processing run a little behind. `confirmedThrough` says how far the period is
-confirmed without a break. `processedThrough` says through when the deployment has
-processed what it accepted. A late event accepted after that can still be
-missing from a complete period. Unless a gap or a set-aside record stopped it, a
-window that ends there is complete.
+A source counts as active from its enrollment, or from its earliest event if
+that is from before. One that delivers something old makes that old period
+unverified, or needs coverage for it.
+
+A window that ends now is normally unverified, because collection runs a little
+behind. `confirmedThrough` says how far the period is confirmed without a
+break. `pendingCount` and `lostCount` are upper bounds. Intake records
+events in the groups in which they arrived, and a group that reaches into the
+period counts as a whole.
 
 A set-aside record counts as resolved when an event of the same customer, ID and
 time is stored, or when retention has retired that ID and the record is from
-before the horizon. **Complete does not cover conflicts.** When two submissions share an ID, the first
-one is stored and the other is in `event_conflicts` only.
+before the horizon. When two submissions share an ID, the first one is stored
+and the other is in `event_conflicts` only. `conflictCount` says how many
+versions were left out. An exact repetition is not one.
 
 Lists stop at 50 sources, 20 gaps per source and 20 interruptions. The counts
 beside them and the status cover all of them. The text report states the
-coverage before the lines and again at the end. In a CSV it is the last
-column, `coverage_status`, and an incomplete or unverified file also says so
-in its name, because a file without rows has no other place for it.
+coverage before the lines and again at the end.
+
+The first data line of a CSV is about the period and the rest are events. The
+column `record` says `coverage` or `event`, so a period without events has one line.
+
+| Columns | `coverage` line | `event` lines |
+| --- | --- | --- |
+| `occurred_at` to `source_id` | Empty | The event |
+| `coverage_status` | Status of the period | The same |
+| `confirmed_through` | How far the period is confirmed, empty if it is not | Empty |
+| `gap_count`, `gaps` | All gaps, and those that are listed with their source, times and reason | Empty |
+| `set_aside`, `set_aside_undated` | Events that could not be processed, and those without a readable time | Empty |
+| `pending`, `lost` | Accepted and not stored yet, and lost, at most | Empty |
+| `conflicts`, `conflicts_undated` | Left out because of a shared ID, and those without a known time | Empty |
+| `expired_before`, `interruptions` | How far retention reaches in, and what the deployment lost | Empty |
+
+An incomplete or unverified file also says so in its name.
 
 [The recovery runbooks](RECOVERY.md) cover what makes a period incomplete and what can still be recovered.
 

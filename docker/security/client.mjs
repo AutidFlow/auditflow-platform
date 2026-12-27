@@ -45,3 +45,19 @@ export async function answer(url, status, tenant, headers, payload) {
   return {body, headers:response.headers};
 }
 export const request = async (...args) => (await answer(...args)).body;
+
+const columns = 'record,occurred_at,event_id,type,action,user_id,resource,ip_address,risk,anomalous,controls,evidence_key,'
+  + 'evidence_sha256,source_id,coverage_status,confirmed_through,gap_count,gaps,set_aside,set_aside_undated,pending,lost,'
+  + 'conflicts,conflicts_undated,expired_before,interruptions';
+/** The line about the period by column, and the event lines without their record type and coverage. */
+export function readReport(csv) {
+  const [header, first, ...lines] = csv.trimEnd().split('\r\n');
+  check(header === columns, 'Unexpected CSV header');
+  const cells = first.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/);
+  const names = columns.split(',');
+  const coverage = Object.fromEntries(names.map((name, i) => [name, cells[i]]));
+  check(cells.length === names.length && coverage.record === 'coverage', 'CSV says nothing about its period');
+  const end = ',' + coverage.coverage_status + ','.repeat(names.length - names.indexOf('coverage_status') - 1);
+  check(lines.every(line => line.startsWith('event,') && line.endsWith(end)), 'CSV line without its coverage');
+  return {coverage, rows:lines.map(line => line.slice('event,'.length, -end.length))};
+}

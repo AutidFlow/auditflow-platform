@@ -81,7 +81,8 @@ receiver tests cover physical retransmission and successful notifications.
    and run a preview filtered by source. Compare every alert's verified
    key and digest with its [committed event](references.sql). Compare the
    private alert detail with the list, event and context. Stream every SOC 2
-   CSV and require every ID once with the expected source. Hash each ordered
+   CSV. Require its first line to call the period unverified with nothing
+   pending, lost or left out, and every ID once with the expected source. Hash each ordered
    group of event IDs, keys and line digests sharing a timestamp and require
    the corresponding PostgreSQL digest. Only the loader's private tmpfs
    holds these expectations.
@@ -101,6 +102,7 @@ receiver tests cover physical retransmission and successful notifications.
    tenant markers, redacted queries, UTC dates, content hashes and replays.
    [Reconcile](verify.sql) every database pointer and line digest, all dashboard
    buckets, publication receipts in source order, alert links and rule owners.
+   Require an empty ledger of accepted events.
    Attempt a mismatched reference inside a rolled-back transaction. A replay
    may reuse the exact object or repeat a line in it. A different object
    must have an `event_replays` entry pointing to its canonical reference.

@@ -3,6 +3,8 @@ package com.auditflow.agent.collector;
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.sql.SqlRedactor;
 
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
@@ -34,8 +36,9 @@ final class StatementClassifier {
      * @param query   the statement without its data
      * @param silence whether it can take a session out of the log. A value is data, and a statement that fails is
      *                logged like any other, so this says neither which value it set nor whether it did
+     * @param lasting whether it leaves something behind that can do so later, unseen and also after a restart
      */
-    record Finding(EventType type, String action, String query, boolean silence) {
+    record Finding(EventType type, String action, String query, boolean silence, boolean lasting) {
     }
 
     /** From harmless to serious. */
@@ -89,6 +92,8 @@ final class StatementClassifier {
     /** What decides whether statements are logged, and where. */
     private static final String LOGGING = "(?:general_log(?:_file)?|log_output|sql_log_off|log_raw)\\b";
     private static final Pattern SILENCE = Pattern.compile("sql_log_off", Pattern.CASE_INSENSITIVE);
+    private static final Pattern DEFINES = Pattern.compile("(?:CREATE|ALTER)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ROUTINE = Pattern.compile("(?:PROCEDURE|FUNCTION|TRIGGER|EVENT)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern LOGGING_WORD = Pattern.compile("\\b" + LOGGING, Pattern.CASE_INSENSITIVE);
     /** Not {@code app.general_log}, a table of the customer's own, nor {@code @log_output}, a variable of the session's. */
     private static final Pattern LOGGING_NAME =
@@ -113,30 +118,50 @@ final class StatementClassifier {
     private StatementClassifier() {
     }
 
-    /** @return empty when the statement did nothing worth recording */
-    static Optional<Finding> classify(String statement) {
+    /**
+     * @param cut whether the statement went on after this
+     * @return empty when the statement did nothing worth recording
+     */
+    static Optional<Finding> classify(String statement, boolean cut) {
         var redaction = SqlRedactor.MYSQL.inspect(statement);
         String query = redaction.query();
         // Whether a backslash can end a string is up to the session. The
         // redactor cannot know, and a "?" it leaves may then stand for code.
         boolean certain = statement.indexOf('\\') < 0;
+        if (query.isEmpty() && cut) {
+            return Optional.of(new Finding(Kind.ORDINARY.type, OTHER, null, true, false));
+        }
         if (query.isEmpty() || certain && CHATTER.matcher(query).matches()) {
             return Optional.empty();
         }
         Judgement worst = judge(query, certain);
+        Set<String> verbs = new HashSet<>(Set.of(worst.verb));
         // log_raw puts everything a client sends at once into one row
         for (String part : query.split(";")) {
-            worst = worst.or(judge(part, certain));
+            Judgement judged = judge(part, certain);
+            verbs.add(judged.verb);
+            worst = worst.or(judged);
         }
-        if (redaction.ambiguousQuote() || query.length() > SqlRedactor.MAX_LENGTH) {
+        boolean unseen = redaction.ambiguousQuote() || query.length() > SqlRedactor.MAX_LENGTH;
+        if (unseen) {
             worst = worst.or(judgeUnseen(statement, worst.verb));
         } else if (statement.indexOf('"') >= 0) {
             // with ANSI_QUOTES, which any session can set, "general_log" is a name and not a string
             worst = worst.or(judge(SqlRedactor.MYSQL.redact(statement.replace('"', '`')), certain));
         }
         boolean auditing = worst.kind == Kind.AUDITING;
-        return Optional.of(new Finding(worst.kind.type, auditing ? AUDIT_CONFIG_CHANGE : worst.verb, query,
-                auditing && SILENCE.matcher(statement).find()));
+        boolean named = SILENCE.matcher(statement).find();
+        // A routine can keep the statement in a string and run it from there, and that is not logged
+        boolean lasting = (named || cut) && (unseen || verbs.contains("CREATE") || verbs.contains("ALTER"))
+                && definesRoutine(statement);
+        boolean silence = lasting || named && auditing
+                || cut && (verbs.contains(OTHER) || !Collections.disjoint(verbs, CHANGES_LOGGING));
+        return Optional.of(new Finding(worst.kind.type, auditing ? AUDIT_CONFIG_CHANGE : worst.verb, query, silence, lasting));
+    }
+
+    private static boolean definesRoutine(String statement) {
+        Matcher defines = DEFINES.matcher(statement);
+        return defines.find() && ROUTINE.matcher(statement).find(defines.end());
     }
 
     private static Judgement judge(String redacted, boolean certain) {

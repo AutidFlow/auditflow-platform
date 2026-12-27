@@ -111,7 +111,8 @@ curl -fsS -H "$customer" "$api/access-log?limit=5"
   `format=text`. The gateway records each download request in access
   history. Protect exported copies. Summaries and downloads state their
   coverage as `COMPLETE`, `INCOMPLETE` or `UNVERIFIED`. The last two also
-  appear in the CSV file name. See [report coverage](docs/CODE-TOUR.md#what-a-report-can-prove).
+  appear in the CSV file name. The first line of a CSV after the header is
+  about the period, the others are events. See [report coverage](docs/CODE-TOUR.md#what-a-report-can-prove).
 
 When finished, stop the demo. Shutdown keeps named volumes. To start a
 fresh demo later, use a new project name with `-p`.
@@ -182,7 +183,7 @@ separately when running Maven tests.
 
 Run `bash docker/security/run.sh` for the [Phase 1 isolation test](docker/security/README.md)
 and `bash docker/recovery/run.sh` for the [recovery drills](docs/RECOVERY.md).
-It checks the built console in Chromium, an enrolled MySQL collector, signed
+The isolation test checks the built console in Chromium, an enrolled MySQL collector, signed
 requests and fake Slack and email receivers in one isolated Docker project.
 
 Run `bash docker/stress/run.sh` for the [local multi-customer stress

@@ -21,6 +21,9 @@ services:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/auditflow
       SPRING_DATASOURCE_USERNAME: demo_ingestion
       SPRING_DATASOURCE_PASSWORD: synthetic-ingestion
+    healthcheck:
+      # Without the ID of its topic intake accepts nothing, and it needs a moment to read that
+      test: ["CMD-SHELL", "curl -fsS http://localhost:$$SERVER_PORT/actuator/health/readiness"]
     depends_on:
       local-logins: {condition: service_completed_successfully}
   enrichment-service:

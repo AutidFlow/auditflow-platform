@@ -172,23 +172,38 @@ recorded, they are unverified. The code tour lists
   and never from the caller. It decides whether a fresh start is really a
   lost checkpoint, and opens the first span as `LEDGER_BEHIND` when the claim
   says that it continues something. Only an active MySQL source can call it.
+  Losses with the same reason whose gaps touch share one span.
+- `accepted_batches` is the private ledger of what intake accepted and storage
+  does not have yet. `record_accepted_batch` writes a row after Kafka
+  acknowledged a request and before the source hears of it. It takes the
+  customer from the credential too. No runtime login can read the table. A
+  report asks `outstanding_events`, which answers for the customer of the
+  transaction only, with two counts and a time. The counts are upper bounds,
+  because a batch that reaches into the period counts as a whole. Enrichment
+  removes settled rows with `settle_accepted_batches`. Rows marked `lost`
+  stay, and so does the disclosure.
+- `ingestion_sources.earliest_event_at` is the time of the earliest event that
+  a source delivered from before its enrollment. The source counts as active
+  from then on. V19 fills it from the stored events.
 - `processing_progress` and `processing_confirmed` say how far the raw topic
-  is stored. They only move forward. If the raw topic was recreated or
-  truncated, keep intake stopped and [reconcile](PUBLICATION.md#a-recreated-raw-topic), whatever
-  its end offset is now. Only the owner can correct the position.
+  is stored, and under which topic ID. They only move forward. The confirmed
+  time is for operators. Customers cannot read it, because it moves with
+  everybody's traffic. If the raw topic was replaced, [the owner has to accept
+  the new one](PUBLICATION.md#a-recreated-raw-topic).
 - `processing_interruptions` and `retention_horizon` record accepted records
-  that may be missing from storage and how far retention has reached. They
-  describe the deployment and name no customer. An interruption has an end and
-  no start. A late delivery can carry events of any age, so no period that
-  begins before the end is complete.
+  that expired or were on a topic that was replaced, and how far retention has
+  reached. They describe the deployment and name no customer. An interruption
+  ends with a UTC day, so that its time says nothing about anybody's traffic,
+  and it has no start. A late delivery can carry events of any age, so no
+  period that begins before the end is complete.
+- `event_conflicts.occurred_at` is the time of a submission that lost its ID to
+  another version. It makes that period incomplete. Rows from before V19 have
+  no time, and leave the periods they can belong to unverified.
 - `set_aside_events` holds one receipt per record and consumer that gave up on
-  it, with no payload. A record that proves no customer has a null
-  `customer_id`. Only the owner can see it. Check for these after an incident:
+  it, with no payload. A damaged record gets the customer that the ledger has
+  for its position. One that was accepted from nobody has a null `customer_id`.
+  Only the owner can see it, and [it is an alarm](RECOVERY.md#damaged-records):
   `SELECT count(*) FROM set_aside_events WHERE customer_id IS NULL`.
-  When enrichment sets one aside, the database also adds an
-  `UNATTRIBUTED_RECORD` interruption for that UTC day. Every customer sees it
-  alike, because the event could have been anybody's. It stays until the owner
-  has traced the records of that day and removes it under review.
 
 Row policies now apply to `ingestion_sources`, so that customers can read
 their own source IDs, kinds and enrollment dates. If the provisioning login

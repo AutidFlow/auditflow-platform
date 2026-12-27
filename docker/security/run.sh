@@ -46,7 +46,8 @@ check_receivers initial
 # Freeze source traffic before comparing the full inventory to signed exports.
 collector_withdraw
 wait_for_state 'publication drain' "(SELECT count(*) FROM event_conflicts)=7 AND
-  NOT EXISTS (SELECT FROM event_publications WHERE acknowledged_at IS NULL)"
+  NOT EXISTS (SELECT FROM event_publications WHERE acknowledged_at IS NULL)
+  AND NOT EXISTS (SELECT FROM accepted_batches)"
 snapshot | loader check.mjs evidence settled
 loader check.mjs api
 

@@ -33,7 +33,7 @@ The token goes in `X-Audit-Token`. MySQL requests also send `X-Audit-Customer`, 
 
 An enrolled collector confirms each period it has delivered, so that a report can tell missing activity from no activity. Ingestion takes the customer and source from the credential. The binding headers must match, and a claim has only `from`, `to` and `reason`. Any other field is refused.
 
-`GET /api/v1/source/coverage` returns the credential's own `confirmedThrough`, or an explicit null when nothing was ever recorded. `POST` records a claim of at most 1 KiB and returns the resulting time. A refusal is 403, an invalid period or reason is 400 and a registry outage is 503. API sources get 403. The local synthetic profile claims nothing.
+`GET /api/v1/source/coverage` returns the credential's own `confirmedThrough`, or an explicit null when nothing was ever recorded. `POST` records a claim of at most 1 KiB and returns the resulting time. A refusal is 403, an invalid period or reason is 400 and a registry outage is 503. API sources get 403. Coverage has two database connections of its own beside the eight for events. Each source can have one such request in progress, and ten per second with a burst of 100. Beyond that the answer is 429 with `Retry-After`, and the collector repeats the page after that time. The local synthetic profile claims nothing.
 
 For each page the collector delivers the events, records the coverage, checks the enrollment again and only then saves the checkpoint. A failure anywhere repeats the page with the same event IDs and the same claims, after the usual backoff. All times are from the clock of the source database.
 
@@ -41,22 +41,40 @@ A claim continues the previous one from the saved checkpoint. These breaks leave
 
 | Reason | When | The gap ends |
 | --- | --- | --- |
-| `CHECKPOINT_LOST` | There is no checkpoint, but the registry has coverage. Rows still in the log are replayed from 24 hours before the last confirmed time. | When the collector started again. The replay cannot show that the log is whole. |
+| `CHECKPOINT_LOST` | There is no checkpoint, but the registry has coverage. Rows still in the log are replayed from 28 hours before the last confirmed time. | When the collector started again. The replay cannot show that the log is whole. |
 | `LOG_REPLACED` | The last row read is no longer where it was. The new log is read from its start. | When that was noticed. |
-| `RECORDING_OFF` | The log was off or unreadable. Nothing is claimed until it is back. A logging setting that changed between two polls counts too, and so does every restart of the server, because the log can have been off in between. A restart clears the record of earlier changes. | When the log was first seen working again. |
-| `EVENTS_REFUSED` | Ingestion permanently refused an event, which is now only in quarantine. | At the time of the event. Several on one page give two gaps that enclose all of them. |
+| `RECORDING_OFF` | The log was off or unreadable, or [a session may have left it](#sessions-outside-the-log). A logging setting that changed between two polls counts too, and so does every restart of the server, because the log can have been off in between. A restart clears the record of earlier changes. | When the log was first seen working again. Until then the gap shows as the last proven moment and nothing more is claimed. |
+| `EVENTS_REFUSED` | Ingestion permanently refused an event, which is now only in quarantine. | At the time of the event. Several on one page give one gap that encloses all of them. |
 
-Coverage starts at enrollment, once the first page is read. Events that `AGENT_STARTUP_LOOKBACK` finds from before are delivered, but that time stays unproven. A first page with a refused event starts with `EVENTS_REFUSED` and can be followed by `LEDGER_BEHIND` up to the enrollment. `LEDGER_BEHIND` later on means that the registry has less than the collector confirmed, for example after restoring it from a backup. If the source was enrolled after that backup, its first span starts with this reason.
+Coverage starts at enrollment, once the first page is read. Events that `AGENT_STARTUP_LOOKBACK` finds from before are delivered, but that time stays unproven, and reports on it list the source. A first page with a refused event starts with `EVENTS_REFUSED` and can be followed by `LEDGER_BEHIND` up to the enrollment. `LEDGER_BEHIND` later on means that the registry has less than the collector confirmed, for example after restoring it from a backup. If the source was enrolled after that backup, its first span starts with this reason.
 
-If the collector stops after recording a break and before saving its checkpoint, the next start finds the break again and records a second gap next to the first. It never shows less than was lost. For a first enrollment this reads as a lost checkpoint and replays up to 24 hours from before it.
+If the collector stops after recording a break and before saving its checkpoint, the next start finds the break again and records a second gap next to the first. It never shows less than was lost. For a first enrollment this reads as a lost checkpoint and replays up to 28 hours from before it. Repeated gaps with the same reason that touch become one.
 
 Keep the clock of the source database right. The registry refuses a claim that ends more than five minutes ahead of its own clock, and the collector holds the checkpoint until that time has come. A session can date its log rows in a time zone of its own. A refused event that seems to come from the future counts at the time its page was read.
 
 If the clock was ahead and steps back, the period confirmed last can end up to five minutes in the future. A break found before that time has come gets a gap that also reaches back over those five minutes. A break found only after it cannot be told from one that happened later, so its gap starts where that period ended. Correct a clock gradually, and check the logging settings after any step.
 
-A session keeps the `sql_log_off` setting it connected with. Once anybody has set it globally while the server runs, sessions can stay out of the log after it is off again, and a connection pool can keep them for days. The collector goes on delivering what is logged but claims nothing until the server restarts, which ends those sessions. Then it records `RECORDING_OFF`. It also claims nothing while it cannot read when the server started and what was changed since. Both come from `performance_schema`, which every account can read from MySQL 8 on. Older servers deliver events without coverage.
+### Sessions outside the log
 
-The collector cannot see a session that turns off its own logging with `sql_log_off`. Restrict the privilege for it.
+`sql_log_off` takes a session out of the general log. MySQL logs the statement that sets it and nothing that the session does afterwards, and a connection pool can keep such a session for days. The collector goes on delivering what is logged, but it claims nothing more in these cases:
+
+| Seen in the log or the server's settings | Coverage starts again |
+| --- | --- |
+| Somebody set `sql_log_off` globally, or a session set its own | After a restart of the server, which ends those sessions |
+| A statement that can set it, although it failed. MySQL logs a refused attempt just like a successful one. Any account that can log in can therefore end coverage. | After a restart of the server |
+| A statement that can change logging and that is longer than the collector reads, which is a sixteenth of its memory and at most 16 MB. What was cut off can hide the setting. | After a restart of the server |
+| `CREATE` or `ALTER` of a routine, trigger or event whose text names `sql_log_off`. What it does later is not logged, and a restart does not remove it. | Never for this enrollment. A server UUID has one enrollment for its lifetime, so it takes a new server with its own UUID, without that object. |
+
+Each statement is delivered as an `AUDIT_CONFIG_CHANGE` or with its own verb, with the account that sent it. Restrict who may set `sql_log_off` and who may create routines.
+
+Rows are dated in the time zone of the session that wrote them, up to 28 hours from what the server would write. A statement dated less than that before the last restart counts as one from after it, and then takes another restart.
+
+The collector also claims nothing while it cannot read when the server started and what was changed since. Both come from `performance_schema`, which every account can read from MySQL 8 on. Older servers deliver events without coverage. The tests run on MySQL 9.
+
+At the first enrollment, without a checkpoint and after an upgrade the collector searches the rows that are still in the log for such statements before it claims anything. **It cannot see these:**
+
+- A session that left the log before the oldest row that is still there. MySQL 9 records a change of the setting in `performance_schema.variables_info`, so there this shows until the next restart. Restart an older server right before enrolling it.
+- A routine, trigger or event that existed before the oldest row, or that builds the statement from parts so that its text does not name `sql_log_off`. Search `information_schema.routines`, `triggers` and `events` before enrollment, and restrict `CREATE ROUTINE`, `TRIGGER` and `EVENT` afterwards.
 
 [The runbooks](RECOVERY.md) say what to do about each of these gaps. None of them closes one.
 

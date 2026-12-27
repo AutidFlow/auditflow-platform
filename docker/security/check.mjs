@@ -1,6 +1,6 @@
 // Only the fixture loader has the test signing key and source credentials.
 import {ingestionToken} from './fixture.mjs';
-import {bearer, check, confined, customers, expected, gateway, intake, request, requests} from './client.mjs';
+import {bearer, check, confined, customers, expected, gateway, intake, readReport, request, requests} from './client.mjs';
 import {hash} from 'node:crypto';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {readEvidence, reconcile} from './reconcile.mjs';
@@ -69,18 +69,20 @@ async function api() {
     check(alert.alert.event.resource === expected(t) && alert.context.sourceId === source, 'Alert source or event mismatch');
     await request(gateway + '/reports/soc2?format=csv', 403, t, bearer(t));
     const csv = await request(gateway + '/reports/soc2?format=csv', 200, t, bearer(t,'analysts'));
-    const [header, ...lastColumn] = csv.trimEnd().split('\r\n');
-    // Nothing proves what a source that pushes through the API left out
-    const status = /,(UNVERIFIED|INCOMPLETE)$/;
-    check(header.endsWith(',source_id,coverage_status') && lastColumn.every(row => status.test(row)), 'CSV claims full coverage');
-    const rows = lastColumn.map(row => row.replace(status, ''));
+    const {coverage, rows} = readReport(csv);
+    // The changed versions were accepted and are not in the report
+    const conflicts = t === 'load-01' ? 3 : 2;
+    check(coverage.coverage_status === 'INCOMPLETE' && coverage.conflicts === String(conflicts)
+      && ['pending', 'lost', 'set_aside', 'set_aside_undated', 'conflicts_undated'].every(name => coverage[name] === '0'),
+      'CSV does not say what is left out');
     check(rows.some(row => row.includes(',shared-49,')
       && row.includes(',' + expected(t) + ',') && row.endsWith(',' + source)), 'CSV source or event mismatch');
     await request(gateway + '/reports/soc2?format=text', 403, t, bearer(t));
     const text = await request(gateway + '/reports/soc2?format=text', 200, t, bearer(t,'analysts'));
     const lines = text.split('\n');
     check(rows.length === owned.length && text.endsWith('END OF REPORT, ' + owned.length + ' events\n')
-      && /\nCoverage: (UNVERIFIED|INCOMPLETE)\nEND OF REPORT/.test(text)
+      && text.includes('\nCoverage: INCOMPLETE\nEND OF REPORT')
+      && text.includes('\nLeft out because another event has the same ID: ' + conflicts + '\n')
       && lines.filter(line => line.includes(' | source=')).length === owned.length, 'Incomplete report');
     for (const row of owned) {
       check(rows.filter(line => line.includes(',' + row.id + ',' + row.type + ',' + row.action + ',')

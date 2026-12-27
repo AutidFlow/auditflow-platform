@@ -22,7 +22,7 @@ class MySqlGeneralLogCollectorTest {
 
     private static LogRow row(String command, String text) {
         return new LogRow(LogRow.id(NOW, 42, text), NOW, "springstudent[springstudent] @ localhost [127.0.0.1]",
-                42, false, command, text);
+                42, false, command, text, false);
     }
 
     @Test
@@ -51,14 +51,14 @@ class MySqlGeneralLogCollectorTest {
     @ValueSource(strings = {"SET autocommit=1", "SHOW VARIABLES", "select @@session.tx_isolation", "USE app",
             "SET NAMES utf8", "SHOW WARNINGS", "", "/* comment */"})
     void dropsOnlyKnownChatter(String statement) {
-        assertThat(StatementClassifier.classify(statement)).isEmpty();
+        assertThat(StatementClassifier.classify(statement, false)).isEmpty();
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"SELECT MAX(event_time) FROM mysql.general_log", "SELECT * FROM information_schema.tables",
             "SELECT @@a FROM users", "SET @x = (SELECT id FROM users)", "SELECT /* general_log */ * FROM orders"})
     void aSensitiveReadCannotDisappearBecauseOfItsText(String statement) {
-        assertThat(StatementClassifier.classify(statement)).isPresent();
+        assertThat(StatementClassifier.classify(statement, false)).isPresent();
     }
 
     @ParameterizedTest
@@ -67,7 +67,7 @@ class MySqlGeneralLogCollectorTest {
             "DELETE FROM mysql.general_log", "RENAME TABLE mysql.general_log TO mysql.other",
             "ALTER TABLE mysql.general_log ENGINE=CSV", "SET GLOBAL general_log_file = '/tmp/log'"})
     void detectsChangesToAuditSettings(String statement) {
-        var finding = StatementClassifier.classify(statement).orElseThrow();
+        var finding = StatementClassifier.classify(statement, false).orElseThrow();
         assertThat(finding.type()).isEqualTo(EventType.PERMISSION_CHANGE);
         assertThat(finding.action()).isEqualTo("AUDIT_CONFIG_CHANGE");
     }
@@ -76,19 +76,43 @@ class MySqlGeneralLogCollectorTest {
     void onlyAStatementThatCanSetSqlLogOffTakesASessionOutOfTheLog() {
         for (String statement : List.of("SET sql_log_off = 1", "SET @p='C:\\', @@session.sql_log_off=1",
                 "SELECT 1; SET LOCAL SQL_LOG_OFF=1", "CREATE PROCEDURE p() SET sql_log_off=1")) {
-            assertThat(StatementClassifier.classify(statement).orElseThrow().silence()).as(statement).isTrue();
+            assertThat(StatementClassifier.classify(statement, false).orElseThrow().silence()).as(statement).isTrue();
         }
         for (String statement : List.of("SET GLOBAL general_log = 0", "SELECT @@sql_log_off FROM t",
                 "SELECT 'SET sql_log_off = 1' FROM t", "UPDATE t SET note = 'sql_log_off'")) {
-            assertThat(StatementClassifier.classify(statement).orElseThrow().silence()).as(statement).isFalse();
+            assertThat(StatementClassifier.classify(statement, false).orElseThrow().silence()).as(statement).isFalse();
         }
+    }
+
+    @Test
+    void whatOnlyDefinesARoutineIsNotOverWithARestart() {
+        for (String statement : List.of("CREATE PROCEDURE p() SET sql_log_off=1", "ALTER EVENT e DO SET @@sql_log_off = 1",
+                "/*!50003 CREATE*/ /*!50017 DEFINER=`a`@`b`*/ /*!50003 TRIGGER t BEFORE INSERT ON x FOR EACH ROW SET sql_log_off=1 */",
+                "CREATE FUNCTION f() RETURNS INT BEGIN SET @s = 'SET sql_log_off = 1'; PREPARE s FROM @s; RETURN 1; END",
+                "SELECT 1; CREATE EVENT e ON SCHEDULE EVERY 1 DAY DO SET sql_log_off=1")) {
+            var finding = StatementClassifier.classify(statement, false).orElseThrow();
+            assertThat(finding.lasting() && finding.silence()).as(statement).isTrue();
+        }
+        for (String statement : List.of("SET sql_log_off = 1", "CREATE TABLE sql_log_off (id INT)",
+                "INSERT INTO notes VALUES ('CREATE PROCEDURE p() SET sql_log_off=1')", "CREATE PROCEDURE p() SELECT 1")) {
+            assertThat(StatementClassifier.classify(statement, false).orElseThrow().lasting()).as(statement).isFalse();
+        }
+    }
+
+    @Test
+    void whatWasCutOffCountsUnlessItsVerbCannotLeaveTheLog() {
+        for (String statement : List.of("SET @padding = 'xxx", "/* padding", "CREATE TABLE t (id INT")) {
+            assertThat(StatementClassifier.classify(statement, true).orElseThrow().silence()).as(statement).isTrue();
+        }
+        assertThat(StatementClassifier.classify("CREATE PROCEDURE p() BEGIN", true).orElseThrow().lasting()).isTrue();
+        assertThat(StatementClassifier.classify("INSERT INTO t VALUES ('xxx", true).orElseThrow().silence()).isFalse();
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"GRANT SELECT ON app.* TO joe", "CREATE USER jane IDENTIFIED BY 'private'",
             "REVOKE SELECT ON app.* FROM joe", "SET ROLE admin", "SET PASSWORD = 'private'", "DROP ROLE old"})
     void identifiesPermissionChanges(String statement) {
-        var finding = StatementClassifier.classify(statement).orElseThrow();
+        var finding = StatementClassifier.classify(statement, false).orElseThrow();
         assertThat(finding.type()).isEqualTo(EventType.PERMISSION_CHANGE);
         assertThat(finding.query()).doesNotContain("private");
     }
@@ -152,15 +176,15 @@ class MySqlGeneralLogCollectorTest {
     void neitherAnActionNorTheQueryCanCarryLiteralsOrComments() {
         for (int i = 0; i < 100; i++) {
             var finding = StatementClassifier.classify("SELECT\n'private" + i + "', 'O''Brien', 'a\\'b',"
-                    + " 42, 3.14 FROM table2 /* private */").orElseThrow();
+                    + " 42, 3.14 FROM table2 /* private */", false).orElseThrow();
             assertThat(finding.action()).isEqualTo("SELECT");
             assertThat(finding.query()).isEqualTo("SELECT ?, ?, ?");
             var unambiguous = StatementClassifier.classify("SELECT\n'private" + i + "', 'O''Brien', 'a''b',"
-                    + " 42, 3.14 FROM table2 /* private */").orElseThrow();
+                    + " 42, 3.14 FROM table2 /* private */", false).orElseThrow();
             assertThat(unambiguous.action()).isEqualTo("SELECT");
             assertThat(unambiguous.query()).isEqualTo("SELECT ?, ?, ?, ?, ? FROM table2");
         }
-        var with = StatementClassifier.classify("WITH c AS (SELECT 1) DELETE FROM orders").orElseThrow();
+        var with = StatementClassifier.classify("WITH c AS (SELECT 1) DELETE FROM orders", false).orElseThrow();
         assertThat(with.action()).isEqualTo("DELETE");
         String longSql = "SELECT " + "x, ".repeat(900) + "y FROM t";
         assertThat(SqlRedactor.MYSQL.redact(longSql).length()).isLessThanOrEqualTo(2001);

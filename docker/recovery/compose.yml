@@ -27,6 +27,7 @@ services:
   collector-agent:
     environment:
       AGENT_RESOURCE_NAME: orders-load-01
+      AGENT_POLL_MS: "300"
 
   collector-load-02:
     extends: {file: docker/security/collector.yml, service: collector-agent}
@@ -45,6 +46,7 @@ services:
       AGENT_CUSTOMER_ID: load-02
       AGENT_SOURCE_ID: mysql-load-02
       AGENT_RESOURCE_NAME: orders-load-02
+      AGENT_POLL_MS: "300"
     volumes: ["tls:/tls:ro", "agent-load-02:/data"]
     depends_on: !reset null
 
@@ -52,6 +54,9 @@ services:
     environment:
       # A session can date its rows further back than this, and so have one refused
       AUDIT_INGESTION_MAXAGE: 12h
+      # Less than a collector asks for here, so that each one is told to come back later
+      AUDIT_INGESTION_COVERAGERATELIMIT_REQUESTSPERSECOND: "2"
+      AUDIT_INGESTION_COVERAGERATELIMIT_BURST: "10"
 
   enrichment-service:
     environment:

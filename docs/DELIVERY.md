@@ -114,18 +114,19 @@ and offset headers to locate failures. Do not paste payloads into tickets.
 - Either consumer writes a receipt to `set_aside_events` in the transaction
   that also sends the dead letter, before the offset passes. It names the
   record's position and, if the record proves them, its customer, event and
-  source. It outlives the dead letter, which Kafka drops after seven days by
+  source. For a damaged raw record [the ledger](RECOVERY.md#damaged-records)
+  names the customer and source. It outlives the dead letter, which Kafka drops after seven days by
   default. Replay before then.
 - An event in the raw dead-letter topic is missing from storage. Fix the cause,
   then [replay the customer](#replaying-one-customer). The receipt stays and
   counts as resolved once the event is stored with the same time, or retired.
   A different event under the same ID does not resolve it.
 - An event in the enriched dead-letter topic is stored already. Only its rules
-  were not checked. No command republishes it: the dead letter is not the
-  stored line byte for byte, and nothing here proves that it has the canonical
-  digest. Find the event in the console by the customer and event ID, preview
-  the customer's enabled rules against its period, and tell the customer about
-  any match through the approved contact. Record that outcome with the incident.
+  were not checked. Fix the cause and [replay it](#replaying-one-customer) with
+  `--consumer=alerting`. The alert ID comes from the rule and the event, so
+  nothing is alerted twice. Alerting still checks the digest against the stored
+  event, and an event that does not match raises no alert. The receipt stays,
+  because it only says that alerting gave up once. Rules apply as they are now.
 - A marker with `replayable` set to `false` contains no original payload.
   Resolve it with the source owner. Obtain a fresh authorized submission after
   fixing the issue. Never infer a tenant from the marker or republish it.
@@ -146,11 +147,14 @@ immutable objects and previously written Kafka records remain unchanged.
 The command is in the enrichment image and runs once. It needs
 `KAFKA_BOOTSTRAP_SERVERS`, and `SPRING_PROFILES_ACTIVE=aws` where Kafka uses
 IAM. Give it an identity of its own that can read `audit-events.DLT` and
-write `audit-events`. It uses no database and no consumer group.
+write `audit-events`. For `--consumer=alerting` it needs the same on
+`audit-events-enriched.DLT` and `audit-events-enriched`. It uses no database
+and no consumer group. Without `--consumer` it replays for enrichment.
 
 ```sh
 java -cp /app/app.jar com.auditflow.enrichment.Replay --customer=helios-payments
 java -cp /app/app.jar com.auditflow.enrichment.Replay --customer=helios-payments --execute
+java -cp /app/app.jar com.auditflow.enrichment.Replay --customer=helios-payments --consumer=alerting
 ```
 
 Locally, with the demo running:
@@ -169,9 +173,9 @@ docker compose -p auditflow-demo --profile demo run --rm --no-deps --entrypoint 
    started and republishes each distinct event unchanged under the customer's
    key. It refuses markers, unreadable or unminimized events, another payload
    customer, invalid IDs, and letters without exactly the three coordinates of
-   the raw topic.
+   the topic that the consumer reads.
 4. After any failure run the same command again. Storage recognizes an event
    that it already has by its customer, ID and source digest. That holds for
    events that intake stamped with their arrival time too.
-5. Confirm that the events are stored and published. Take refused letters to
-   the source owner.
+5. Confirm that the events are stored and published, or that their alerts
+   exist. Take refused letters to the source owner.

@@ -3,7 +3,7 @@
 // Never print an event, an identifier or a report. Counts are enough.
 import {appendFileSync, existsSync, readFileSync, writeFileSync} from 'node:fs';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {answer, bearer, check, customers, expected, gateway, intake, request, requests} from './client.mjs';
+import {answer, bearer, check, customers, expected, gateway, intake, readReport, request, requests} from './client.mjs';
 import {account, readEvidence} from './reconcile.mjs';
 
 const [, , mode, ...args] = process.argv;
@@ -53,10 +53,10 @@ function notifications(alerts) {
 }
 
 /** The number of receipts that each consumer left is part of what a drill has to expect. */
-function reconciled(stage, alerting, enrichment) {
+function reconciled(stage, alerting, enrichment, unalerted) {
   const snapshot = read('snapshot');
   const entries = acknowledged();
-  const counts = {...account(entries, snapshot, readEvidence(), alertFor, new Set(superseded()), Number(alerting)),
+  const counts = {...account(entries, snapshot, readEvidence(), alertFor, new Set(superseded()), Number(unalerted)),
     ...notifications(snapshot.alerts)};
   const receipts = consumer => snapshot.setAside.filter(row => row.consumer === consumer).length;
   write('counts', counts);
@@ -66,18 +66,26 @@ function reconciled(stage, alerting, enrichment) {
   return counts;
 }
 
-// load-01=INCOMPLETE:CHECKPOINT_LOST:1 is a status, the gap reasons and the number set aside
+// load-01=INCOMPLETE:CHECKPOINT_LOST:conflicts=2 is a status, the reasons of its gaps and what else it has to
+// name: pending, setAside or conflicts. Anything that is not listed must not be there.
 const expectations = list => new Map(list.map(each => {
-  const [customer, rest] = each.split('=');
-  const [status, reasons = '', setAside = '0', interruptions = ''] = rest.split(':');
-  const names = text => text.split(',').filter(Boolean);
-  return [customer, {status, reasons:names(reasons), setAside:Number(setAside), interruptions:names(interruptions)}];
+  const [, customer, status, , rest = ''] = /^([^=]+)=([A-Z]+)(:(.*))?$/.exec(each);
+  const wanted = {status, reasons:[], pending:false, setAside:0, conflicts:0};
+  for (const part of rest.split(':').filter(Boolean)) {
+    const [name, count] = part.split('=');
+    if (count) wanted[name] = Number(count);
+    else if (name === 'pending') wanted.pending = true;
+    else wanted.reasons = name.split(',');
+  }
+  return [customer, wanted];
 }));
 const unique = rows => [...new Set(rows.map(row => row.reason))].sort();
 function difference({coverage}, wanted) {
   const found = {status:coverage.status, reasons:unique(coverage.sources.flatMap(source => source.gaps)),
-    setAside:coverage.setAside, interruptions:unique(coverage.interruptions)};
-  return JSON.stringify(found) === JSON.stringify(wanted) && !coverage.setAsideUndated ? null : JSON.stringify(found);
+    pending:coverage.pendingCount > 0, setAside:coverage.setAside, conflicts:coverage.conflictCount};
+  const nothingElse = !coverage.lostCount && !coverage.setAsideUndated && !coverage.conflictsUndated
+    && !coverage.interruptionCount && !coverage.expiredBefore;
+  return JSON.stringify(found) === JSON.stringify(wanted) && nothingElse ? null : JSON.stringify(found);
 }
 const period = (from, to) => 'from=' + from + '&to=' + to;
 const summary = async (t, from, to) => JSON.parse(await request(gateway + '/reports/soc2/summary?' + period(from, to), 200, t, bearer(t)));
@@ -100,8 +108,25 @@ const phrases = {
   RECORDING_OFF:'the database restarted, or its log was off or could not be checked',
   EVENTS_REFUSED:'events were refused',
   LEDGER_BEHIND:"the collector's confirmation is missing here, for example after a backup was restored",
-  UNATTRIBUTED_RECORD:'a record that nobody could attribute was set aside in this deployment',
 };
+
+/** Every byte that a customer gets about a period, under every format. */
+async function everything(t, from, to) {
+  const file = async format => {
+    const {body, headers} = await answer(gateway + '/reports/soc2?format=' + format + '&' + period(from, to), 200, t, bearer(t, 'analysts'));
+    return [headers.get('content-disposition'), body];
+  };
+  return JSON.stringify([await summary(t, from, to), await file('csv'), await file('text')]);
+}
+async function keep(name, from, to, ...list) {
+  const reports = {};
+  for (const t of list) reports[t] = await everything(t, from, to);
+  write('kept-' + name, reports);
+}
+async function same(name, from, to, ...list) {
+  const reports = read('kept-' + name);
+  for (const t of list) check(await everything(t, from, to) === reports[t], "Another customer's trouble changed a report");
+}
 
 /** Read everything as each customer, then ask for what belongs to each of the others. */
 async function pairs(stage, from, to, ...list) {
@@ -119,9 +144,10 @@ async function pairs(stage, from, to, ...list) {
     check(found.coverage.sources.every(source => source.sourceId.endsWith('-' + t)), 'Foreign source in a summary');
 
     const {body:csv, headers} = await answer(gateway + '/reports/soc2?format=csv&' + period(from, to), 200, t, bearer(t, 'analysts'));
-    const rows = csv.trimEnd().split('\r\n').slice(1);
+    const {coverage, rows} = readReport(csv);
     const suffix = wanted.status === 'COMPLETE' ? '' : '-' + wanted.status.toLowerCase();
-    check(rows.length === within.length && rows.every(row => row.endsWith(',' + wanted.status))
+    check(rows.length === within.length && coverage.coverage_status === wanted.status && coverage.pending === '0'
+      && coverage.lost === '0' && coverage.set_aside === String(wanted.setAside) && coverage.conflicts === String(wanted.conflicts)
       && within.every(row => rows.some(line => line.includes(',' + row.id + ',') && line.includes(',' + row.digest + ','))),
       stage + ' CSV mismatch');
     check(new RegExp(suffix + '\\.csv"?$').test(headers.get('content-disposition'))
@@ -129,10 +155,12 @@ async function pairs(stage, from, to, ...list) {
 
     const {body:text} = await answer(gateway + '/reports/soc2?format=text&' + period(from, to), 200, t, bearer(t, 'analysts'));
     check(text.endsWith('\nCoverage: ' + wanted.status + '\nEND OF REPORT, ' + within.length + ' events\n')
-      && /\nAccepted events processed through: \d/.test(text)
+      && text.includes('\nAccepted events not stored yet: 0\nAccepted events lost before they were stored: 0\n')
+      && text.includes('\nLeft out because another event has the same ID: ' + wanted.conflicts + '\n')
       && text.includes('\nSet aside and not stored: ' + wanted.setAside + '\n'), stage + ' text report mismatch');
     for (const [reason, words] of Object.entries(phrases)) {
-      check(text.includes(words) === [...wanted.reasons, ...wanted.interruptions].includes(reason), 'Text report gives another reason');
+      check(text.includes(words) === wanted.reasons.includes(reason) && coverage.gaps.includes(words) === wanted.reasons.includes(reason),
+        'A file gives another reason');
     }
 
     for (const row of owned.filter(row => row.type === 'DATA_EXPORT')) {
@@ -205,12 +233,12 @@ function objects() {
 }
 
 /** The comparison has to fail for a difference. Prove that on the data of this run. */
-function inject(alerting) {
+function inject() {
   const lines = readEvidence();
   const compare = change => {
     const snapshot = read('snapshot');
     change(snapshot);
-    return account(acknowledged(), snapshot, lines, alertFor, new Set(superseded()), Number(alerting));
+    return account(acknowledged(), snapshot, lines, alertFor, new Set(superseded()));
   };
   const same = (row, other) => row.customer === other.customer && row.id === other.id;
   const row = compare(snapshot => {
@@ -223,7 +251,7 @@ function inject(alerting) {
   const alert = compare(snapshot => snapshot.alerts.pop());
   check(!alert.complete && alert.missingAlerts === 1, 'A missing alert passed');
   const excused = compare(snapshot => snapshot.setAside.push({...snapshot.alerts.pop(), consumer:'alerting'}));
-  check(!excused.complete && excused.unalerted === Number(alerting) + 1, 'An alert that alerting gave up on passed');
+  check(!excused.complete && excused.unalerted === 1, 'An alert that alerting gave up on passed');
   const actor = compare(snapshot => { snapshot.canonical[0].user = 'someone-else'; });
   check(!actor.complete && actor.wrongRows === 1, 'Another user passed');
   check(compare(() => {}).complete, 'The unchanged records do not reconcile');
@@ -237,6 +265,8 @@ switch (mode) {
   case 'show': console.log('  ' + JSON.stringify(read('counts'))); break;
   case 'wait': await wait(...args); break;
   case 'pairs': await pairs(...args); break;
+  case 'keep': await keep(...args); break;
+  case 'same': await same(...args); break;
   case 'remember': write('remembered', read('snapshot')); break;
   case 'unchanged': unchanged(...args); break;
   case 'replayed': replayed(...args); break;
@@ -250,7 +280,7 @@ switch (mode) {
     break;
   }
   case 'alerts-again': alertsAgain(...args); break;
-  case 'inject': inject(...args); break;
+  case 'inject': inject(); break;
   case 'measured': {
     const [stage, seconds, ...more] = args;
     const counts = read('counts');

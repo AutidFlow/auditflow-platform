@@ -416,6 +416,17 @@ class CoverageTest {
             return publisher.ready();
         }
 
+        /** A log that starts with this row. */
+        void logWith(String time, String statement) {
+            db.execute("SET GLOBAL general_log = OFF");
+            db.execute("CREATE TABLE mysql.earlier_log LIKE mysql.general_log");
+            db.execute("INSERT INTO mysql.earlier_log VALUES (" + time + ", 'root[root] @ localhost []', 7, 1, 'Query', '"
+                    + statement + "')");
+            db.execute("RENAME TABLE mysql.general_log TO mysql.replaced_log, mysql.earlier_log TO mysql.general_log");
+            db.execute("DROP TABLE mysql.replaced_log");
+            db.execute("SET GLOBAL general_log = ON");
+        }
+
         void run(String alias) {
             db.execute("SELECT 1 AS " + alias);
         }
@@ -1007,13 +1018,7 @@ class CoverageTest {
     void anAttemptToLeaveTheLogEndsCoverageToo() {
         acme.poll();
         List<Span> before = acme.spans();
-        var session = connection(ACME_SERVER, "agent", "read-only");
-        try {
-            assertThatThrownBy(() -> new JdbcTemplate(session).execute("SET SESSION sql_log_off = 1"))
-                    .isInstanceOf(DataAccessException.class);
-        } finally {
-            session.destroy();
-        }
+        tryToLeaveTheLog("SET SESSION sql_log_off = 1");
         acme.poll();
         acme.restart();
         acme.poll();
@@ -1060,22 +1065,112 @@ class CoverageTest {
         assertThat(acme.spans().get(5).to).isAfterOrEqualTo(acme.received("after_restart").get(0).at);
     }
 
+    /** What a routine does is not in the log, and a restart does not remove it. */
+    @ParameterizedTest
+    @ValueSource(strings = {"SET SESSION sql_log_off = 1",
+            "BEGIN SET @s = 'SET sql_log_off = 1'; PREPARE s FROM @s; EXECUTE s; END"})
+    void aRoutineThatCanLeaveTheLogEndsCoverageForGood(String body) throws Exception {
+        acme.poll();
+        List<Span> before = acme.spans();
+        acme.db.execute("CREATE PROCEDURE shop.leave() " + body);
+        try {
+            acme.poll();
+            assertOpenGap(before);
+            acme.restartServer();
+            acme.run("after_restart");
+            acme.poll();
+            acme.poll();
+            assertThat(acme.received("after_restart")).hasSize(1);
+            assertOpenGap(before);
+
+            Files.delete(acme.checkpoint);
+            acme.restart();
+            acme.poll();
+            acme.poll();
+            assertThat(acme.spans()).last().satisfies(span -> assertThat(span.to).isEqualTo(span.from));
+        } finally {
+            acme.db.execute("DROP PROCEDURE shop.leave");
+        }
+    }
+
+    /** An enrollment skips those rows, but a session that they silenced can still be there. */
+    @Test
+    void anAttemptFromBeforeTheEnrollmentCounts() {
+        tryToLeaveTheLog("SET SESSION sql_log_off = 1");
+        acme.poll();
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF");
+        assertThat(acme.spans()).allSatisfy(span -> assertThat(span.to).isEqualTo(span.from));
+    }
+
+    /** The release before did not look for it, so its silence about it says nothing. */
+    @Test
+    void anAttemptThatAnOlderCheckpointPassedCounts() throws Exception {
+        acme.poll();
+        List<Span> before = acme.spans();
+        tryToLeaveTheLog("SET SESSION sql_log_off = 1");
+        acme.poll();
+        ledger.update("DELETE FROM source_coverage WHERE customer_id = 'acme' AND span = 2");
+        Files.writeString(acme.checkpoint, acme.saved().replace("\"recording\":false", "\"recording\":true")
+                .replace(", a statement tried to set sql_log_off", "")
+                .replaceAll(",\"(?:silentRun|lasting)\":[^,}]+", ""));
+        acme.restart();
+        acme.poll();
+        acme.poll();
+        assertOpenGap(before);
+    }
+
+    /** The log keeps no more than 16 MB of a statement, and the collector may read less. */
+    @Test
+    void aStatementThatIsCutOffCanHideAnAttempt() {
+        acme.poll();
+        List<Span> before = acme.spans();
+        tryToLeaveTheLog("SET @padding = '" + "x".repeat(1 << 24) + "', SESSION sql_log_off = 1");
+        acme.poll();
+        acme.poll();
+        assertOpenGap(before);
+    }
+
+    private void tryToLeaveTheLog(String statement) {
+        var session = connection(ACME_SERVER, "agent", "read-only");
+        try {
+            assertThatThrownBy(() -> new JdbcTemplate(session).execute(statement)).isInstanceOf(DataAccessException.class);
+        } finally {
+            session.destroy();
+        }
+    }
+
     /** The log outlives a restart of the server, and sessions do not. */
     @Test
     void aSessionOfAnEarlierRunOfTheServerNoLongerCounts() {
-        acme.db.execute("SET GLOBAL general_log = OFF");
-        acme.db.execute("CREATE TABLE mysql.earlier_log LIKE mysql.general_log");
-        acme.db.execute("INSERT INTO mysql.earlier_log VALUES (NOW(6) - INTERVAL 2 DAY, 'root[root] @ localhost []', 7, 1,"
-                + " 'Query', 'SET SESSION sql_log_off = 1')");
-        acme.db.execute("RENAME TABLE mysql.general_log TO mysql.replaced_log, mysql.earlier_log TO mysql.general_log");
-        acme.db.execute("DROP TABLE mysql.replaced_log");
-        acme.db.execute("SET GLOBAL general_log = ON");
+        acme.logWith("NOW(6) - INTERVAL 2 DAY", "SET SESSION sql_log_off = 1");
         acme.restart(Duration.ofDays(3), 500);
         acme.poll();
         Instant enrolled = acme.now();
         acme.poll();
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
         assertThat(acme.spans().get(0).to).isAfterOrEqualTo(enrolled);
+    }
+
+    /** Between the time zones that a server and a session can have are 28 hours. */
+    @Test
+    void aRowDatedFarBackCanStillBeOfThisRun() {
+        acme.logWith("(SELECT FROM_UNIXTIME(UNIX_TIMESTAMP() - VARIABLE_VALUE) FROM performance_schema.global_status"
+                + " WHERE VARIABLE_NAME = 'Uptime') - INTERVAL 27 HOUR", "SET SESSION sql_log_off = 1");
+        acme.restart(Duration.ofDays(3), 500);
+        acme.poll();
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF");
+    }
+
+    @Test
+    void aRowDatedFarBackIsReplayedAfterALoss() throws Exception {
+        acme.poll();
+        Files.delete(acme.checkpoint);
+        acme.logWith("NOW(6) - INTERVAL 27 HOUR", "SELECT 1 AS far_marker");
+        acme.restart();
+        acme.poll();
+        assertThat(acme.received("far_marker")).hasSize(1);
     }
 
     @Test

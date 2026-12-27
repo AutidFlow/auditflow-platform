@@ -89,7 +89,8 @@ docker compose -p auditflow-demo --profile demo down
    `EventReader` bounds request size, `InFlight` bounds memory and
    `EventIntake` validates timestamps, checks identity and redacts SQL.
    `EventPublisher` waits for Kafka acknowledgements on `audit-events`
-   keyed by customer. A single event gets 202. A batch gets a 200 receipt
+   keyed by customer. `AcceptedLedger` records the positions before the source
+   hears of it, or the answer is 503. A single event gets 202. A batch gets a 200 receipt
    with indexed rejections. Treat retries as possible duplicate deliveries.
    Keep `audit.ingestion.max-age` aligned with `audit.retention.days`.
 2. **Enrichment, port 8082.** `KafkaConsumerAdapter` orders processors
@@ -100,8 +101,9 @@ docker compose -p auditflow-demo --profile demo down
    Batch sinks run in Spring order. S3 evidence comes first, followed by
    Postgres rows with object keys and line digests, then
    `audit-events-enriched` without `rawLog`. Preserve tenant and event IDs
-   together on every join and deduplication key. Check every implementer
-   when changing a `shared/common-lib` interface.
+   together on every join and deduplication key. Positions belong to one
+   topic ID. Never store from another topic of the same name. Check every
+   implementer when changing a `shared/common-lib` interface.
 3. **Alerting, port 8083.** `matching/RuleBook` refreshes enabled rules from
    Postgres. `recording/AlertOutbox` records deterministic alerts, snapshots
    and cooldowns. `delivery/AlertDispatcher` leases pending alerts and retries
@@ -115,7 +117,8 @@ docker compose -p auditflow-demo --profile demo down
    Operators must provide an auditable reason for another customer's data.
    Their scope allows GET and HEAD only. Store the access record before
    reading. `TenantJdbc` sets a transaction-local role and tenant for row
-   policies. Bind the tenant in SQL too. Review any cross-tenant query with
+   policies. Bind the tenant in SQL too. A report states only facts about its
+   customer, or about the deployment without a hint whose they are. Review any cross-tenant query with
    `DatabaseAccessTest`.
 5. **Console.** `frontend/src/auth/AuthContext.tsx` verifies scope with
    `/api/v1/me`. Keep tokens out of views, clear state across tenant changes

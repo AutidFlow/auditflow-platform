@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-26T22:48:54.000Z",
-    "gitCommitHash": "ab6497b662afcaea18e1a2a5099d6d4a98b00b5e"
+    "analyzedAt": "2026-12-27T02:53:43.000Z",
+    "gitCommitHash": "eb32640342eb8ae644a0d1070c01a299c4a38ca3"
   },
   "nodes": [
     {
@@ -213,7 +213,7 @@
       "type": "file",
       "name": "MySqlGeneralLogCollector.java",
       "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
-      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming. Claims only periods that the log can prove and names every break.",
+      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming. Claims only periods that the log can prove, names every break and stops claiming when a session may have left the log.",
       "tags": [
         "collector",
         "mysql",
@@ -239,7 +239,7 @@
       "type": "file",
       "name": "LogInterpreter.java",
       "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/LogInterpreter.java",
-      "summary": "Turns source log records into audit events while tracking the database session.",
+      "summary": "Turns source log records into audit events while tracking the database session. Notes statements that can take a session out of the log.",
       "tags": [
         "collector",
         "mysql",
@@ -317,7 +317,7 @@
       "type": "file",
       "name": "EnrollmentRegistry.java",
       "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/security/EnrollmentRegistry.java",
-      "summary": "Checks each source credential against the writable PostgreSQL primary. During rotation, both valid credentials resolve to the same customer and source for a limited time. Records coverage for that source only.",
+      "summary": "Checks each source credential against the writable PostgreSQL primary. During rotation, both valid credentials resolve to the same customer and source for a limited time. Records accepted events and coverage for that source only, coverage over connections of its own.",
       "tags": [
         "ingestion",
         "enrollment",
@@ -409,7 +409,7 @@
       "type": "file",
       "name": "EventPublisher.java",
       "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/EventPublisher.java",
-      "summary": "Publishes accepted events and waits for Kafka acknowledgement before a successful response.",
+      "summary": "Publishes accepted events, waits for Kafka acknowledgement and returns their positions for the ledger.",
       "tags": [
         "ingestion",
         "kafka",
@@ -1660,7 +1660,7 @@
       "type": "file",
       "name": "read.mjs",
       "filePath": "docker/stress/read.mjs",
-      "summary": "Checks all directed customer pairs for event, alert, rule and cursor isolation. Verifies denied edits, audited operator access and every row of each SOC 2 export.",
+      "summary": "Checks all directed customer pairs for event, alert, rule and cursor isolation. Verifies denied edits, audited operator access, and the coverage line and every event of each SOC 2 export.",
       "tags": [
         "stress",
         "test",
@@ -1820,7 +1820,7 @@
       "type": "table",
       "name": "V19__coverage_and_recovery.sql",
       "filePath": "shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
-      "summary": "Adds source coverage spans, stored positions, set-aside receipts, interruptions and the retention horizon, each behind row policies.",
+      "summary": "Adds source coverage spans, the private ledger of accepted events, stored positions per topic ID, set-aside receipts, interruptions and the retention horizon, each behind row policies or functions.",
       "tags": [
         "schema",
         "coverage",
@@ -1833,7 +1833,7 @@
       "type": "file",
       "name": "Coverage.java",
       "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
-      "summary": "Decides whether a report period is complete, incomplete or unverified from the coverage ledger, in the same snapshot as its events.",
+      "summary": "Decides whether a report period is complete, incomplete or unverified from facts about this customer and the deployment, in the same snapshot as its events.",
       "tags": [
         "reports",
         "coverage"
@@ -1857,7 +1857,7 @@
       "type": "file",
       "name": "ReportCoverageTest.java",
       "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportCoverageTest.java",
-      "summary": "Checks gaps, set-aside records, retention and interruptions per customer, and that nobody sees the gaps of another customer.",
+      "summary": "Checks gaps, pending, lost, set-aside and conflicting events, retention and interruptions per customer, and that nobody sees those of another customer.",
       "tags": [
         "test",
         "coverage"
@@ -1869,7 +1869,7 @@
       "type": "file",
       "name": "ReportCoverage.tsx",
       "filePath": "frontend/src/pages/ReportCoverage.tsx",
-      "summary": "Shows the coverage status in words, with sources, gaps and reasons.",
+      "summary": "Shows the coverage status in words, with sources, gaps, reasons and what is pending, lost or left out.",
       "tags": [
         "reports",
         "coverage",
@@ -1882,7 +1882,7 @@
       "type": "file",
       "name": "ProcessingProgress.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
-      "summary": "Compares the consumer position with the offset stored next to the events. Goes back when the database is behind.",
+      "summary": "Compares the consumer position with the offset stored next to the events. Goes back when the database is behind and holds everything when the topic was replaced.",
       "tags": [
         "recovery",
         "kafka"
@@ -1894,7 +1894,7 @@
       "type": "file",
       "name": "ProcessingConfirmer.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
-      "summary": "Publishes the time through which everything accepted is stored or set aside.",
+      "summary": "Gives operators the time through which everything accepted is stored or set aside, and removes settled entries from the ledger.",
       "tags": [
         "recovery",
         "coverage"
@@ -1906,7 +1906,7 @@
       "type": "file",
       "name": "Replay.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/Replay.java",
-      "summary": "Puts the set-aside events of one customer back on the raw topic. It only counts them unless told to execute.",
+      "summary": "Puts the set-aside events of one customer back on the topic that enrichment or alerting reads. It only counts them unless told to execute.",
       "tags": [
         "recovery",
         "dead-letter"
@@ -1918,7 +1918,7 @@
       "type": "file",
       "name": "ProcessingRecoveryIntegrationTest.java",
       "filePath": "services/enrichment-service/src/test/java/com/auditflow/enrichment/ProcessingRecoveryIntegrationTest.java",
-      "summary": "Exercises a restored database, lost commits, expired records and the replay of one customer.",
+      "summary": "Exercises a restored database, lost commits, expired records, a replaced topic, damaged records and the replay of one customer.",
       "tags": [
         "test",
         "recovery"
@@ -1942,7 +1942,7 @@
       "type": "file",
       "name": "CoverageTest.java",
       "filePath": "agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java",
-      "summary": "Checks that a claim precedes the checkpoint and that each kind of break leaves a gap.",
+      "summary": "Checks that a claim precedes the checkpoint, that each kind of break leaves a gap and that a session outside the log ends coverage.",
       "tags": [
         "test",
         "coverage"
@@ -2003,7 +2003,7 @@
       "type": "file",
       "name": "drills.sh",
       "filePath": "docker/recovery/drills.sh",
-      "summary": "Breaks and recovers a worker, a checkpoint, a source log, both consumers and the database, and measures each recovery.",
+      "summary": "Breaks and recovers a worker, a checkpoint, a source log, both consumers and the database, damages two records, and measures each recovery.",
       "tags": [
         "recovery",
         "test"
@@ -2015,7 +2015,7 @@
       "type": "file",
       "name": "drill.mjs",
       "filePath": "docker/recovery/drill.mjs",
-      "summary": "Sends shared event IDs, keeps the ledger of acknowledgements and reads every report as each customer.",
+      "summary": "Sends shared event IDs, keeps the ledger of acknowledgements and reads every report as each customer. Compares the reports of customers that nothing happened to byte for byte.",
       "tags": [
         "recovery",
         "isolation",
@@ -2034,6 +2034,82 @@
         "runbook"
       ],
       "complexity": "complex"
+    },
+    {
+      "id": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
+      "type": "file",
+      "name": "AcceptedLedger.java",
+      "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
+      "summary": "Puts the positions of acknowledged events on record before the source hears of it, under the ID of the raw topic. Without that ID intake accepts nothing.",
+      "tags": [
+        "ingestion",
+        "coverage",
+        "kafka"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/AcceptedLedgerTest.java",
+      "type": "file",
+      "name": "AcceptedLedgerTest.java",
+      "filePath": "services/ingestion-service/src/test/java/com/auditflow/ingestion/AcceptedLedgerTest.java",
+      "summary": "Checks that nothing is called accepted without a ledger entry, and what happens when the topic or the database is gone.",
+      "tags": [
+        "ingestion",
+        "test",
+        "coverage"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java",
+      "type": "file",
+      "name": "RawTopic.java",
+      "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java",
+      "summary": "Asks the broker for the ID and the ends of the raw topic. A topic that was made again has another ID.",
+      "tags": [
+        "recovery",
+        "kafka"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java",
+      "type": "file",
+      "name": "AuditDeadLetters.java",
+      "filePath": "shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java",
+      "summary": "Sets a failed record aside with a dead letter and a receipt. Asks the ledger whose a damaged record is, and alarms the operator when it is nobody’s.",
+      "tags": [
+        "common",
+        "dead-letter",
+        "recovery"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
+      "type": "file",
+      "name": "AcceptedEventsTest.java",
+      "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
+      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events.",
+      "tags": [
+        "test",
+        "coverage",
+        "isolation"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/CsvLayout.java",
+      "type": "file",
+      "name": "CsvLayout.java",
+      "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/CsvLayout.java",
+      "summary": "Writes one line about the period and then one line per event. Protects spreadsheets from formulas.",
+      "tags": [
+        "reports",
+        "coverage"
+      ],
+      "complexity": "moderate"
     }
   ],
   "edges": [
@@ -4612,6 +4688,86 @@
       "description": "Each runbook follows a drill that was run.",
       "direction": "forward",
       "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/EventIntake.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
+      "type": "calls",
+      "description": "Record the acknowledged positions. If that fails the source gets 503.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/security/EnrollmentRegistry.java",
+      "type": "calls",
+      "description": "The registry takes customer and source from the credential.",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "writes_to",
+      "description": "Append accepted batches through a function. No runtime login can read the table.",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/AcceptedLedgerTest.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
+      "type": "tested_by",
+      "description": "Real Kafka and PostgreSQL, including a replaced topic.",
+      "direction": "forward",
+      "weight": 0.7
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
+      "target": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java",
+      "type": "calls",
+      "description": "Store nothing from a topic with another ID.",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
+      "target": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java",
+      "type": "calls",
+      "description": "Compare the stored offsets with the ends of the same topic.",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "writes_to",
+      "description": "Append a receipt that names the customer from the ledger.",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "tested_by",
+      "description": "Read pending and lost events as each customer.",
+      "direction": "forward",
+      "weight": 0.7
+    },
+    {
+      "source": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/EvidenceReports.java",
+      "target": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/CsvLayout.java",
+      "type": "calls",
+      "description": "Stream a report as CSV.",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/CsvLayout.java",
+      "target": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
+      "type": "depends_on",
+      "description": "State the coverage of the period in the first line.",
+      "direction": "forward",
+      "weight": 0.6
     }
   ],
   "layers": [
@@ -4633,7 +4789,8 @@
         "file:shared/common-lib/src/main/java/com/auditflow/common/ratelimit/RateLimitFilter.java",
         "file:shared/common-lib/src/main/java/com/auditflow/common/ratelimit/TokenBucketLimiter.java",
         "config:shared/common-lib/src/main/resources/compliance/controls.json",
-        "file:shared/common-lib/src/main/java/com/auditflow/common/json/EvidenceJson.java"
+        "file:shared/common-lib/src/main/java/com/auditflow/common/json/EvidenceJson.java",
+        "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java"
       ]
     },
     {
@@ -4671,7 +4828,9 @@
         "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/IngestionApiTest.java",
         "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/IngestionBacklogTest.java",
         "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/intake/KafkaBacklogTest.java",
-        "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/intake/EventIntakeTest.java"
+        "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/intake/EventIntakeTest.java",
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
+        "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/AcceptedLedgerTest.java"
       ]
     },
     {
@@ -4701,7 +4860,8 @@
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/Replay.java",
-        "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/ProcessingRecoveryIntegrationTest.java"
+        "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/ProcessingRecoveryIntegrationTest.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java"
       ]
     },
     {
@@ -4778,7 +4938,9 @@
         "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportControllerTest.java",
         "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
         "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/TextLayout.java",
-        "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportCoverageTest.java"
+        "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportCoverageTest.java",
+        "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
+        "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/CsvLayout.java"
       ]
     },
     {
@@ -4858,14 +5020,15 @@
     {
       "order": 2,
       "title": "Bind the event to one customer and source",
-      "description": "Ingestion checks the source credential on the writable primary. A customer or source mismatch rejects the whole batch. A nonempty raw log rejects that item. Intake redacts SQL literals and waits for Kafka before acknowledging accepted events.",
+      "description": "Ingestion checks the source credential on the writable primary. A customer or source mismatch rejects the whole batch. A nonempty raw log rejects that item. Intake redacts SQL literals and waits for Kafka and the ledger before acknowledging accepted events.",
       "nodeIds": [
         "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/security/IngestTokenFilter.java",
         "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/security/EnrollmentRegistry.java",
         "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/api/EventIngestionController.java",
         "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/EventIntake.java",
         "file:shared/common-lib/src/main/java/com/auditflow/common/sql/SqlRedactor.java",
-        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/EventPublisher.java"
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/EventPublisher.java",
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java"
       ]
     },
     {
@@ -5015,11 +5178,13 @@
     {
       "order": 12,
       "title": "Prove a period and recover it",
-      "description": "The collector claims what it delivered and enrichment stores how far it got. Coverage turns both into complete, incomplete or unverified. The drills break each part, recover it by the runbook and compare the result with what senders were told.",
+      "description": "The collector claims what it delivered, intake records what it accepted and enrichment stores how far it got. Coverage turns these into complete, incomplete or unverified for one customer. The drills break each part, recover it by the runbook and compare the result with what senders were told.",
       "nodeIds": [
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
         "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingProgress.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
         "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/Coverage.java",
         "file:frontend/src/pages/ReportCoverage.tsx",

@@ -12,9 +12,12 @@ WITH uploads AS (
       FROM audit_events
 ), discrepancies AS (
     SELECT customer_id customer, event_id id, evidence_key key, evidence_sha256 digest, source_id source,
-           canonical_key "canonicalKey", canonical_sha256 "canonicalDigest", conflict
-      FROM (SELECT c.*, true conflict FROM event_conflicts c
-            UNION ALL SELECT r.*, false FROM event_replays r) d
+           canonical_key "canonicalKey", canonical_sha256 "canonicalDigest", true conflict
+      FROM event_conflicts
+    UNION ALL
+    SELECT customer_id customer, event_id id, evidence_key key, evidence_sha256 digest, source_id source,
+           canonical_key "canonicalKey", canonical_sha256 "canonicalDigest", false conflict
+      FROM event_replays
 ), publications AS (
     SELECT p.customer_id customer, r.id, r.key, r.digest, p.id batch, p.attempts,
            p.acknowledged_at IS NULL pending, p.lease_token IS NOT NULL leased,
