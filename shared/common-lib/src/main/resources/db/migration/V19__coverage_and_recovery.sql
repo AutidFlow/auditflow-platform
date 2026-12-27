@@ -384,12 +384,16 @@ BEGIN
 END;
 $$;
 
--- For what was stored before this version, or before a restored backup was made
+-- For what intake accepted without this column, or what a restored backup has forgotten.
+-- What was set aside counts too: a replay stores it later and does not pass intake again.
 CREATE FUNCTION ${flyway:defaultSchema}.refresh_earliest_events()
 RETURNS void LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
     UPDATE ${flyway:defaultSchema}.ingestion_sources s SET earliest_event_at = e.earliest
       FROM (SELECT customer_id, source_id, min(occurred_at) AS earliest
-              FROM ${flyway:defaultSchema}.audit_events GROUP BY customer_id, source_id) e
+              FROM (SELECT customer_id, source_id, occurred_at FROM ${flyway:defaultSchema}.audit_events
+                    UNION ALL
+                    SELECT customer_id, source_id, occurred_at FROM ${flyway:defaultSchema}.set_aside_events) known
+             GROUP BY customer_id, source_id) e
      WHERE e.customer_id = s.customer_id AND e.source_id = s.source_id
        AND e.earliest < least(s.enrolled_at, s.earliest_event_at)
 $$;

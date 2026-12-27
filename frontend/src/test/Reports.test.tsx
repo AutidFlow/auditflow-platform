@@ -82,14 +82,14 @@ describe('reports', () => {
     expect(summary.searchParams.get('from')).toBe('2026-09-01T00:00:00.000Z');
   });
 
-  it('states in words what is known to be missing, with each gap, its UTC times and its reason', async () => {
+  it('states in words why activity may be missing, with each gap, its UTC times and its reason', async () => {
     renderApp('/reports', {
       'GET /api/v1/reports': () => jsonResponse(FRAMEWORKS),
       'GET /api/v1/reports/SOC2/summary': () => jsonResponse({ ...SOC2, events: 0, coverage: BROKEN }),
     });
     const coverage = await screen.findByRole('region', { name: 'Coverage' });
     expect(coverage).toHaveTextContent('Incomplete');
-    expect(coverage).toHaveTextContent('Activity is known to be missing from this period.');
+    expect(coverage).toHaveTextContent('For a reason listed below, activity may be missing from this period or be listed in another one.');
     expect(coverage).toHaveTextContent(/Confirmed through Sep 2, 2026, 06:30:00 AM UTC/);
     expect(coverage).toHaveTextContent('Accepted events not stored yet: up to 1,200');
     expect(coverage).toHaveTextContent('Accepted events lost before they were stored: up to 4');

@@ -72,7 +72,9 @@ repository does not configure them. Prove each one in the target environment.
    records `RECORDS_EXPIRED`, and if a retained record from before the upgrade
    cannot be read, [`OWNER_UNKNOWN`](#damaged-records). Earlier periods then stay
    incomplete for every customer.
-5. Wait until `processing_confirmed.through` follows the clock. Then start
+5. Wait until `processing_confirmed.through` follows the clock. Then run
+   `SELECT refresh_earliest_events();` as the owner. The older ingestion did not
+   note which sources sent events from before they were enrolled. Then start
    alerting and the gateway, and upgrade the collectors one at a time. The
    alerting identity must be allowed to describe the enriched topic, or it
    cannot set a failed event aside. The gateway does not start with an
@@ -338,7 +340,8 @@ and approval changes made since the previous one. For a source, keep the exact
     - No publication is pending.
 
     Then run `SELECT refresh_earliest_events();` as the owner. It finds out again
-    which sources sent events from before they were enrolled.
+    which sources sent events from before they were enrolled. It also looks at
+    what was set aside, so a later replay does not need it again.
 11. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
    to before the backup, minus its lag then. Check the offsets of the dry run,
    then use `--execute`. `Falling back to latest known offset` is expected for

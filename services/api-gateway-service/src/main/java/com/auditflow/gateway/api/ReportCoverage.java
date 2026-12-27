@@ -7,7 +7,7 @@ import java.util.List;
  * What can be proven about a report's own period. All of it is about this
  * customer, except for the interruptions and the retention.
  *
- * @param confirmedThrough nothing in the period is known to be missing or unproven before this time;
+ * @param confirmedThrough the period is proven up to this time, without a gap or a doubt;
  *                         null when that cannot be said of any part of it
  * @param expiredBefore    evidence from before this time may have been removed under retention; null when
  *                         that does not reach into the period

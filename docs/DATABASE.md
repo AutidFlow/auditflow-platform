@@ -199,7 +199,9 @@ recorded, they are unverified. The code tour lists
   [the owner empties it](RECOVERY.md#5-database-lost-restore-from-a-backup).
 - `ingestion_sources.earliest_event_at` is the time of the earliest event that
   a source delivered from before its enrollment. The source counts as active
-  from then on. V19 fills it from the stored events.
+  from then on. V19 fills it from the stored events. After a restore
+  `refresh_earliest_events()` does so again, also from the receipts of events
+  that were set aside and may be replayed later.
 - `processing_progress` and `processing_confirmed` say how far the raw topic
   is stored, and under which topic ID. `verified_at` is when the broker's log was
   last found to hold all of that. An accepted event counts as stored only if

@@ -24,7 +24,7 @@ import java.util.List;
  *
  * <p>Complete has to be proven: at least one source, and every source
  * active in the period covered from its start to its end, and everything
- * accepted from it stored. What is known to be missing makes the period
+ * accepted from it stored. A known gap, loss or doubt makes the period
  * incomplete. Anything else is unverified, and so is everything the ledger
  * says nothing about.
  */

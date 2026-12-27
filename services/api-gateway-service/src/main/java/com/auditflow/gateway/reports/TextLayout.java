@@ -77,7 +77,7 @@ final class TextLayout implements EvidenceReports.Layout {
         row(switch (coverage) {
             case COMPLETE -> "Every source active in this period covered all of it, and everything accepted is stored.";
             case UNVERIFIED -> "Nothing proves that this period was fully collected and stored. Activity may be missing.";
-            case INCOMPLETE -> "Activity is known to be missing from this period.";
+            case INCOMPLETE -> "For a reason listed below, activity may be missing from this period or be listed in another one.";
         });
         row("Confirmed through: " + (found.confirmedThrough() == null ? "no part of this period" : found.confirmedThrough()));
         row("Accepted events not stored yet: " + atMost(found.pendingCount()));

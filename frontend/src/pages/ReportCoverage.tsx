@@ -4,7 +4,7 @@ import { formatDateTime, humanize } from '../util/format';
 const MEANING: Record<CoverageStatus, string> = {
   COMPLETE: 'Every source active in this period covered all of it, and everything accepted is stored.',
   UNVERIFIED: 'Nothing proves that this period was fully collected and stored. Activity may be missing.',
-  INCOMPLETE: 'Activity is known to be missing from this period.',
+  INCOMPLETE: 'For a reason listed below, activity may be missing from this period or be listed in another one.',
 };
 const BADGE: Record<CoverageStatus, string> = { COMPLETE: 'badge-low', UNVERIFIED: 'badge-warn', INCOMPLETE: 'badge-critical' };
 

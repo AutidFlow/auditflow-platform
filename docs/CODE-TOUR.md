@@ -176,7 +176,8 @@ Every summary, text file and CSV carries one status for its period.
   the start to the end by every source active in the period. Everything
   that this customer was told is accepted must be stored, with nothing set
   aside, lost, left out or expired.
-- **Incomplete** means that something is known to be missing. It can be a
+- **Incomplete** means that there is a known reason why activity may be missing,
+  or be listed in another period. It does not prove a loss. The reason can be a
   gap that touches the period, a record of this customer that was set aside
   and never stored, an accepted event that was lost, one that is left out
   because another event has the same ID, a start before the retention horizon,

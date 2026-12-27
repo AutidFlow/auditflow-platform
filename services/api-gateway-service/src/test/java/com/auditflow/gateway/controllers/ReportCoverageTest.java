@@ -271,6 +271,29 @@ class ReportCoverageTest extends DatabaseTest {
         summary("other-co").andExpect(jsonPath("$.coverage.status").value("COMPLETE"));
     }
 
+    /** Its first delivery was forgotten with the database, and a replay does not pass intake again. */
+    @Test
+    void afterARestoreASourceAlsoAnswersForWhatIsReplayedLater() throws Exception {
+        for (String customer : List.of("acme", "other-co")) {
+            covered(customer);
+            source(customer + "-x", customer, "api", day(33), null);
+        }
+        setAside("enrichment", 1, "acme", "e-old", day(20), day(34));
+        setAside("enrichment", 2, "acme", "e-foreign", day(20), day(34));
+        jdbc.update("UPDATE set_aside_events SET source_id = CASE event_id WHEN 'e-old' THEN 'acme-x' ELSE 'other-co-x' END");
+        jdbc.execute("SELECT refresh_earliest_events()");
+        summary("acme").andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                .andExpect(jsonPath("$.coverage.sourceCount").value(2));
+
+        event("e-old", "acme", day(20));
+        event("e-foreign", "acme", day(20));
+        summary("acme").andExpect(jsonPath("$.coverage.setAside").value(0))
+                .andExpect(jsonPath("$.coverage.status").value("UNVERIFIED"))
+                .andExpect(jsonPath("$.coverage.sources[0].sourceId").value("acme-x"));
+        summary("other-co").andExpect(jsonPath("$.coverage.status").value("COMPLETE"))
+                .andExpect(jsonPath("$.coverage.sourceCount").value(1));
+    }
+
     /** A late event can wait for a stopped worker and belong to a period that looked complete long ago. */
     @Test
     void anAcceptedEventThatIsNotStoredHoldsItsOwnCustomersPeriodBack() throws Exception {
@@ -660,7 +683,7 @@ class ReportCoverageTest extends DatabaseTest {
         assertThat(report).contains("""
 
                 Coverage: INCOMPLETE
-                Activity is known to be missing from this period.
+                For a reason listed below, activity may be missing from this period or be listed in another one.
                 Confirmed through: no part of this period
                 Accepted events not stored yet: up to 2
                 Accepted events lost before they were stored: up to 1

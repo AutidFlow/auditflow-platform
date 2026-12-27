@@ -251,9 +251,12 @@ alerts with a filter that no index serves: text, type, risk, anomaly or delivery
 both together are fewer than `AUDIT_DATABASE_POOL` (10). Beyond that a request
 gets 429, and the console asks once more after two seconds. The answer is the same
 whether the customer's own limit was reached or the one for all. Only the metric
-`auditflow.gateway.refused` tells them apart, with the tag `limit`. A customer that
-has nothing under way can still conclude from a 429 that others keep the gateway busy
-at that moment, but not who, with what or how many. Never
+`auditflow.gateway.refused` tells them apart, with the tag `limit`. Because the
+limits are fixed, a customer can still draw conclusions from its own 429s. If it has
+nothing under way, others fill all the room at that moment. With the default limits
+they are at least two. If it does have something under way, it can also work out
+roughly how many requests the others have. And it knows whether those are look-ups, or
+downloads and dry runs. It cannot tell who the others are or what they ask for. Never
 infer complete delivery from a green liveness probe. Create alarms for
 `auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed`,
 `auditflow.enrichment.disputed`, `auditflow.enrichment.topic.replaced` and

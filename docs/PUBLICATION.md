@@ -209,7 +209,7 @@ carry. These are the steps that concern publication:
    know what was accepted after the backup, so it must not claim to. Everybody then
    hears of a record from before the next entry of intake that expired, or that
    has no entry and cannot be read. [Nobody is named](RECOVERY.md#damaged-records). Do the same
-   after a failover to a replica that lacked the last commits.
+   after a failover to a replica that lacked the last commits, and step 5 too.
 4. List the evidence objects written after the backup. Their upload receipts
    are gone. Verify each object as described above and record its receipt
    before starting enrichment. Without one, the worker cannot write the same
@@ -220,7 +220,9 @@ carry. These are the steps that concern publication:
 5. Start enrichment and watch `processing_confirmed.through` pass the time of
    the restore. Keep intake and the gateway closed until `accepted_batches` has no
    rows left except those marked `lost` or `disputed`. The restored ledger does not know what
-   was accepted after the backup.
+   was accepted after the backup. Then run `SELECT refresh_earliest_events();` as the
+   owner, before any report is read. Otherwise a source that sent events from before it
+   was enrolled is left out, and the report on that time can say complete without proof.
 6. Move alerting back before starting it, as described below.
 7. Check `processing_interruptions` for records that had expired, and
    `set_aside_events` for what is left. Record the missing receipts and replay
