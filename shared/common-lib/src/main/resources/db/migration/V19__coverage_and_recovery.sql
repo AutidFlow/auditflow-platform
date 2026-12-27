@@ -343,7 +343,7 @@ REVOKE ALL ON ${flyway:defaultSchema}.accepted_batches FROM PUBLIC;
 ALTER TABLE ${flyway:defaultSchema}.accepted_batches ENABLE ROW LEVEL SECURITY;
 
 -- The first position on record in each partition. From there on, what is not in
--- accepted_batches was accepted from nobody. Before it, and in a partition
+-- accepted_batches is stored, or was accepted from nobody. Before it, and in a partition
 -- without a row, it can be anybody's. A restored backup does not know what it
 -- has forgotten, so its owner deletes these rows before enrichment starts.
 -- No later claim lowers the position: one customer's credential would then take

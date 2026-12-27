@@ -52,7 +52,7 @@ without the last commits, under a running worker.
 | --- | --- |
 | No row | Nothing is proven, whatever the consumer group has committed. The worker treats the position as 0, and the rows below apply. |
 | Behind | It goes back to the stored offset. Events that are stored already count as replays. |
-| Behind the earliest retained record | It marks what the ledger has of those records as lost, logs an error and goes on with the earliest record. Only the reports of their customers become incomplete. If the ledger of that partition begins later than that, or was restored, it also records a `RECORDS_EXPIRED` interruption, and every report on a period up to the end of that UTC day is incomplete. |
+| Behind the earliest retained record | It marks what the ledger has of those records as lost, logs an error and goes on with the earliest record. Only the reports of their customers become incomplete. If the ledger of that partition begins after the stored offset, or was restored, it also records a `RECORDS_EXPIRED` interruption, and every report on a period that begins no later than the end of that UTC day is incomplete. |
 | Ahead, within the topic | It reads the records again. |
 | Of records that the topic no longer has, although they did not expire | The broker lost its log. The worker logs an error, holds every partition of the topic, stores and confirms nothing, and `auditflow.enrichment.log.lost` counts up. The database remembers it until the owner accepts the loss. See [below](#a-raw-topic-that-lost-its-log). |
 | Of a topic with another ID | It holds in the same way, and `auditflow.enrichment.topic.replaced` counts up. Another topic took this name. See [below](#a-recreated-raw-topic). |
@@ -64,7 +64,7 @@ anything in a partition has expired by then, this also records a
 `RECORDS_EXPIRED` interruption, because nothing shows that it was stored or whose it was.
 A record from before the ledger that nobody can read records `OWNER_UNKNOWN`, whatever
 [its key says](RECOVERY.md#damaged-records).
-Reports on periods up to the end of that UTC day stay incomplete.
+Reports on periods that begin no later than the end of that UTC day stay incomplete.
 
 An unavailable database holds the offset for as long as it lasts. No event
 is set aside for it, however many retries pass. Neither is one for a write
@@ -116,8 +116,8 @@ say which topic has those events. The source sends them again.
    accepted on the old topic and never stored as lost and starts the new one at 0.
    The customers of those events see it. It returns how many events were lost.
    If the ledger does not reach back to what was stored in every partition, it
-   also records `TOPIC_REPLACED`. Then no report on a period up to the end of that
-   UTC day is complete, for any customer. A partition that never got an accepted
+   also records `TOPIC_REPLACED`. Then no report on a period that begins no later
+   than the end of that UTC day is complete, for any customer. A partition that never got an accepted
    event has no ledger, so this can happen on a small deployment without a loss.
    Events accepted in the last second before the replacement count as lost even if
    they were stored, because nobody verified them.
@@ -167,8 +167,8 @@ Create an alarm for it. Intake goes on, and its events stay pending.
    second before the loss, which may be stored but were not verified. It returns
    how many events were lost. If storage never got as far as the ledger of such a
    partition, nobody knows whose the missing records were. Then it also records
-   `RECORDS_EXPIRED`, and no report on a period up to the end of that UTC day is
-   complete, for any customer. Otherwise the ledger now reaches back to where the
+   `RECORDS_EXPIRED`, and no report on a period that begins no later than the end of
+   that UTC day is complete, for any customer. Otherwise the ledger now reaches back to where the
    new log begins. Disputed claims on records of the old log are marked as lost,
    for everybody who made one. A repetition changes nothing.
 4. Ask the sources of the lost events to submit them again.
@@ -206,9 +206,9 @@ carry. These are the steps that concern publication:
    separately. A backup from before the first start on V19 has no positions.
    The worker then reads everything that is retained, as on that first start.
 3. As the owner run `DELETE FROM ledger_starts;`. The restored ledger does not
-   know what was accepted after the backup, so it must not claim to. Until intake
-   writes again, everybody hears of a record that expired or that nobody can
-   read, and [nobody is named](RECOVERY.md#damaged-records). Do the same
+   know what was accepted after the backup, so it must not claim to. Everybody then
+   hears of a record from before the next entry of intake that expired, or that
+   has no entry and cannot be read. [Nobody is named](RECOVERY.md#damaged-records). Do the same
    after a failover to a replica that lacked the last commits.
 4. List the evidence objects written after the backup. Their upload receipts
    are gone. Verify each object as described above and record its receipt

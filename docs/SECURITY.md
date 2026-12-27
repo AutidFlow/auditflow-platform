@@ -271,16 +271,17 @@ through which the deployment has stored everything is closed to customers.
 
 Normally nothing. Intake records whose event is at which position before it
 answers, so events that expire, were on a replaced topic or on a log that the
-broker lost are reported to the customers who sent them. Every other report stays the same byte for byte.
+broker lost are reported to the customers who sent them. No other report changes.
 
 The exception is a loss that the ledger cannot rule out for anybody. Then every
-customer is told that some accepted records are missing, and no report on an
-earlier period is complete. Otherwise one would say complete without proof. This
+customer is told that records may be missing, and no report on a period that begins
+no later than the end of that UTC day is complete. Otherwise one would say complete without proof. This
 happens in four cases:
 
 - Events from before this ledger, or that a restored ledger has forgotten, have
   expired or were on a replaced topic.
-- A record from before the ledger [cannot be read](RECOVERY.md#damaged-records).
+- A record from before this ledger, that a restored ledger has forgotten, or that
+  was read before the first entry of its partition, [is damaged](RECOVERY.md#damaged-records).
   Its key is as doubtful as the rest, so the customer that it names hears no more
   than the others.
 - A topic is [replaced](PUBLICATION.md#a-recreated-raw-topic) and one of its partitions never got an accepted event.

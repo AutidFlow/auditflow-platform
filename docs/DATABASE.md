@@ -56,7 +56,7 @@
 | --- | --- |
 | `auditflow_gateway` | Membership check, scoped tenant transactions, platform summaries and support receipts |
 | `auditflow_ingestion` | Resolve a presented source credential. For the source it proves, read and extend coverage and record what was accepted |
-| `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications, record processing progress, attribute damaged records to whoever they were accepted from, settle accepted events or mark them lost, record set-aside events and run retention batches |
+| `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications, record processing progress, attribute damaged records to whoever they were accepted from, note for everybody what nobody can assign, settle accepted events or mark them lost, record set-aside events and run retention batches |
 | `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references, publication receipts, coverage and set-aside records |
 | `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, record set-aside events, read limited event fields |
 | `auditflow_guest` | Isolated synthetic snapshot only, pinned customer, no platform functions or rule changes |
@@ -191,7 +191,7 @@ recorded, they are unverified. The code tour lists
   [somebody has decided](RECOVERY.md#damaged-records).
 - `ledger_starts` has the first position on record in each partition of a raw
   topic. From there on `accepted_batches` names everybody who lost something, and
-  a position without a row was accepted from nobody. Before that it can be anybody's.
+  a position without a row is stored or was accepted from nobody. Before that it can be anybody's.
   The first entry of a partition sets it, and no later one lowers it. Only
   `accept_lost_log` does, if the ledger was already kept when the log was lost.
   `passed` says that storage has got that far.
@@ -209,9 +209,9 @@ recorded, they are unverified. The code tour lists
   time is for operators. Customers cannot read it, because it moves with
   everybody's traffic. If the raw topic was replaced, [the owner has to accept
   the new one](PUBLICATION.md#a-recreated-raw-topic).
-- `processing_interruptions` and `retention_horizon` record accepted records
-  that expired, were on a topic that was replaced or could not be read, if the
-  ledger cannot say whose they were, and how far retention has reached. They describe the deployment and name no customer. An interruption
+- `processing_interruptions` and `retention_horizon` record what expired,
+  was on a topic that was replaced or could not be read, if the ledger cannot say
+  whose it was, and how far retention has reached. They describe the deployment and name no customer. An interruption
   ends with a UTC day, so that its time says nothing about anybody's traffic,
   and it has no start. A late delivery can carry events of any age, so no
   period that begins before that midnight, or right at it, is complete.
@@ -223,8 +223,8 @@ recorded, they are unverified. The code tour lists
   it, with no payload. A damaged record gets the customer that the ledger has
   for its position, if that entry was made before the receipt or up to a
   minute after it and no other customer claims the position. Without a row its
-  key decides, but only from where the ledger begins. Otherwise `customer_id` is
-  null. The receipt of a readable event
+  key decides, but only from where the ledger begins, and not if an entry there
+  was lost with its log. Otherwise `customer_id` is null. The receipt of a readable event
   has its `source_sha256`. It counts as resolved when that content is stored,
   retired or recorded as a conflict.
   Its position includes the ID of the topic and, for enrichment, the time at

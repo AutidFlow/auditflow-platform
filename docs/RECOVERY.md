@@ -69,7 +69,9 @@ repository does not configure them. Prove each one in the target environment.
    seven days by default. Expect a backlog, replays and a second dead letter
    for records that were set aside before. Alerts are not raised again for
    stored events. If part of the topic has expired, the first start
-   records `RECORDS_EXPIRED` and earlier periods stay incomplete.
+   records `RECORDS_EXPIRED`, and if a retained record from before the upgrade
+   cannot be read, [`OWNER_UNKNOWN`](#damaged-records). Earlier periods then stay
+   incomplete for every customer.
 5. Wait until `processing_confirmed.through` follows the clock. Then start
    alerting and the gateway, and upgrade the collectors one at a time. The
    alerting identity must be allowed to describe the enriched topic, or it
@@ -121,8 +123,8 @@ sent nothing sees no difference.
 **Loss.** None within the retention. After it, whoever lost events sees at most
 how many, and the period is incomplete. Nobody else sees a difference, because
 the ledger knows whose events those were. If it does not reach back that far,
-the events can be anybody's: `RECORDS_EXPIRED` then marks every period up to the
-end of that UTC day as incomplete
+the events can be anybody's: `RECORDS_EXPIRED` then marks every period that
+begins no later than the end of that UTC day as incomplete
 [for all customers](SECURITY.md#what-a-loss-tells-other-customers).
 That is so for events from before the ledger, and after a restore.
 
@@ -220,8 +222,8 @@ arrived counts, and other periods it can belong to are unverified.
 2. Run [the replay](DELIVERY.md#replaying-one-customer) for one customer without
    `--execute`. Compare `replayable` with the number of receipts. A damaged
    record cannot be replayed. It counts as `refused` if its customer was known
-   when it was set aside. The period in which it arrived stays incomplete, also if
-   the source sends the event again.
+   when it was set aside. Its period stays incomplete, also if the source sends the
+   event again.
 3. Run it again with `--execute`. It republishes only that customer's records.
 4. Wait until the events are stored. The receipts stay and count as resolved,
    if the stored event has the same content. If another event won that ID first,
@@ -386,7 +388,7 @@ and source, and only their report changes.
 - Before that position, or in a partition without one, the record can be
   anybody's, and its key can be damaged like the rest. So nobody is named, not
   even the customer in the key. `processing_interruptions` gets `OWNER_UNKNOWN`,
-  and no report on a period up to the end of that UTC day is complete,
+  and no report on a period that begins no later than the end of that UTC day is complete,
   [for any customer](SECURITY.md#what-a-loss-tells-other-customers). This concerns
   records from before V19, records that a restored database has forgotten, and a
   record that enrichment read before intake had written the very first entry of

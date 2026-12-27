@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-27T12:51:22.436Z",
-    "gitCommitHash": "9addd27f7262fa665a52617551d5cce8850cfb00"
+    "analyzedAt": "2026-12-27T17:01:05.000Z",
+    "gitCommitHash": "d85ac6c9c63360622c8b4088a4d301309e6ad6c2"
   },
   "nodes": [
     {
@@ -213,7 +213,7 @@
       "type": "file",
       "name": "MySqlGeneralLogCollector.java",
       "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
-      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming. Claims only periods that the log can prove, names every break, notices rows dated in another time zone and routines that set one and stops claiming when a session may have left the log.",
+      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming. Names every break, notices rows dated in another time zone and routines that set one and stops claiming when a session may have left the log.",
       "tags": [
         "collector",
         "mysql",
@@ -1178,7 +1178,7 @@
       "type": "file",
       "name": "HeavyWork.java",
       "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/data/HeavyWork.java",
-      "summary": "Limits simultaneous reports and dry runs, and separately summaries, statistics and searches that no index serves, so that no customer can empty the connection pool.",
+      "summary": "Limits simultaneous reports and dry runs, and separately summaries, statistics and searches that no index serves, so that no customer can empty the connection pool. Tells only the operator which limit refused a request.",
       "tags": [
         "gateway",
         "limits",
@@ -1931,7 +1931,7 @@
       "type": "file",
       "name": "ProcessingRecoveryIntegrationTest.java",
       "filePath": "services/enrichment-service/src/test/java/com/auditflow/enrichment/ProcessingRecoveryIntegrationTest.java",
-      "summary": "Exercises a restored database, lost commits, expired records, a replaced topic, damaged records and the replay of one customer.",
+      "summary": "Exercises a restored database, lost commits, expired records, a replaced topic, a lost log, damaged records before and after the ledger begins and the replay of one customer.",
       "tags": [
         "test",
         "recovery"
@@ -2134,6 +2134,31 @@
         "common",
         "kafka",
         "coverage"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CollectedPage.java",
+      "type": "file",
+      "name": "CollectedPage.java",
+      "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/CollectedPage.java",
+      "summary": "Holds one page of the log and says which periods it proves once it is delivered, with a claim for every break and refusal.",
+      "tags": [
+        "collector",
+        "coverage"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/GeneralLogSql.java",
+      "type": "file",
+      "name": "GeneralLogSql.java",
+      "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/GeneralLogSql.java",
+      "summary": "The statements that read the general log, its settings and its silences.",
+      "tags": [
+        "collector",
+        "mysql",
+        "sql"
       ],
       "complexity": "simple"
     }
@@ -2856,14 +2881,6 @@
       "target": "file:shared/common-lib/src/main/java/com/auditflow/common/model/AuditEvent.java",
       "type": "imports",
       "description": "Imports com.auditflow.common.model.AuditEvent.",
-      "direction": "forward",
-      "weight": 0.58
-    },
-    {
-      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
-      "target": "file:shared/common-lib/src/main/java/com/auditflow/common/model/Identifiers.java",
-      "type": "imports",
-      "description": "Imports com.auditflow.common.model.Identifiers.",
       "direction": "forward",
       "weight": 0.58
     },
@@ -4612,14 +4629,6 @@
       "weight": 0.9
     },
     {
-      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
-      "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
-      "type": "calls",
-      "description": "Describe the period of each page and any break before it.",
-      "direction": "forward",
-      "weight": 0.9
-    },
-    {
       "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/publish/IngestionPublisher.java",
       "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
       "type": "calls",
@@ -4647,7 +4656,7 @@
       "source": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
       "target": "table:shared/common-lib/src/main/resources/db/migration/V18__evidence_uploads.sql",
       "type": "migrates",
-      "description": "Add coverage and recovery records without changing existing rows.",
+      "description": "Add coverage and recovery records. Make no claim about earlier periods.",
       "direction": "forward",
       "weight": 0.9
     },
@@ -4767,7 +4776,7 @@
       "source": "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java",
       "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
       "type": "writes_to",
-      "description": "Append a receipt that names the customer from the ledger.",
+      "description": "Append a receipt that names the customer from the ledger, or nobody where the ledger does not reach.",
       "direction": "forward",
       "weight": 0.8
     },
@@ -4826,6 +4835,30 @@
       "description": "Compare each finding with what MySQL did.",
       "direction": "forward",
       "weight": 0.9
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
+      "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CollectedPage.java",
+      "type": "calls",
+      "description": "Finish each page with the breaks found in it and what it settles.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
+      "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/GeneralLogSql.java",
+      "type": "depends_on",
+      "description": "Read the log and look for sessions that left it.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CollectedPage.java",
+      "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
+      "type": "calls",
+      "description": "Describe the period of the page and any break before it.",
+      "direction": "forward",
+      "weight": 0.9
     }
   ],
   "layers": [
@@ -4866,7 +4899,9 @@
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/publish/Quarantine.java",
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
         "file:agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java",
-        "file:agent/collector-agent/src/test/java/com/auditflow/agent/collector/StatementClassifierDifferentialTest.java"
+        "file:agent/collector-agent/src/test/java/com/auditflow/agent/collector/StatementClassifierDifferentialTest.java",
+        "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CollectedPage.java",
+        "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/GeneralLogSql.java"
       ]
     },
     {
@@ -5240,6 +5275,7 @@
       "title": "Prove a period and recover it",
       "description": "The collector claims what it delivered, intake records what it accepted and enrichment stores how far it got. Coverage turns these into complete, incomplete or unverified for one customer. The drills break each part, recover it by the runbook and compare the result with what senders were told.",
       "nodeIds": [
+        "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CollectedPage.java",
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
         "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
         "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
