@@ -13,19 +13,19 @@ CREATE TABLE ${flyway:defaultSchema}.source_coverage (
     covered_to timestamptz NOT NULL,
     opened_because text NOT NULL CHECK (opened_because IN ('FIRST_ENROLLMENT', 'CHECKPOINT_LOST', 'LOG_REPLACED',
                                                            'RECORDING_OFF', 'EVENTS_REFUSED', 'LEDGER_BEHIND')),
-    -- Our clock, after the broker acknowledged everything the span claims
+    -- Starts of the last two claims that made this gap. A page holds at most
+    -- two with one reason, so this tells a repeated page from a new loss.
+    last_starts timestamptz[] NOT NULL DEFAULT '{}',
+    -- Our clock at the last claim
     confirmed_at timestamptz NOT NULL,
-    -- A live source moves confirmed_at ahead of processing every few seconds.
-    -- Keep how far the span was processed, and one earlier claim to check next.
-    processed_to timestamptz,
-    checking_to timestamptz,
-    checking_at timestamptz,
     PRIMARY KEY (customer_id, source_id, span),
     CHECK (span = 1 OR opened_because <> 'FIRST_ENROLLMENT'),
     CHECK (claimed_from <= covered_from),
-    CHECK (covered_to >= covered_from),
-    CHECK ((checking_to IS NULL) = (checking_at IS NULL))
+    CHECK (covered_to >= covered_from)
 );
+-- A claim looks for its own repetition while it holds the source
+CREATE INDEX source_coverage_claims
+    ON ${flyway:defaultSchema}.source_coverage (customer_id, source_id, opened_because, claimed_from);
 REVOKE ALL ON ${flyway:defaultSchema}.source_coverage FROM PUBLIC;
 
 -- Null means a proven source with no history. Anything else unproven fails,
@@ -52,8 +52,6 @@ DECLARE
     tenant text;
     source text;
     latest ${flyway:defaultSchema}.source_coverage%ROWTYPE;
-    processed timestamptz;
-    confirmed timestamptz;
 BEGIN
     -- The source's clock may run a little ahead of ours
     IF proven_from IS NULL OR proven_to IS NULL OR NOT isfinite(proven_from) OR proven_to < proven_from
@@ -73,14 +71,11 @@ BEGIN
     END IF;
     SELECT * INTO latest FROM ${flyway:defaultSchema}.source_coverage c
         WHERE c.customer_id = tenant AND c.source_id = source ORDER BY c.span DESC LIMIT 1;
-    -- Our clock can step back, after a failover for one. A new claim must still
-    -- come after everything already confirmed, or it would count as processed.
-    SELECT p.through INTO processed FROM ${flyway:defaultSchema}.processing_confirmed p;
-    confirmed := greatest(clock_timestamp(), latest.confirmed_at, processed + interval '1 microsecond');
     IF latest.span IS NULL THEN
         -- Without a reason it continues something, which a restored backup lacks
         INSERT INTO ${flyway:defaultSchema}.source_coverage
-            VALUES (tenant, source, 1, proven_from, proven_from, proven_to, coalesce(reason, 'LEDGER_BEHIND'), confirmed);
+            VALUES (tenant, source, 1, proven_from, proven_from, proven_to, coalesce(reason, 'LEDGER_BEHIND'),
+                    ARRAY[proven_from], clock_timestamp());
         RETURN proven_to;
     END IF;
 
@@ -93,28 +88,27 @@ BEGIN
 
     -- A claim repeated after a lost answer or an unsaved checkpoint has the same
     -- reason and start. A page can hold several breaks, so look at every span.
-    IF reason IS NULL OR EXISTS (SELECT FROM ${flyway:defaultSchema}.source_coverage c
+    IF reason IS NULL OR latest.opened_because = reason AND proven_from = ANY (latest.last_starts)
+       OR EXISTS (SELECT FROM ${flyway:defaultSchema}.source_coverage c
             WHERE c.customer_id = tenant AND c.source_id = source
               AND c.opened_because = reason AND c.claimed_from = proven_from) THEN
-        IF processed >= latest.confirmed_at THEN
-            latest.processed_to := latest.covered_to;
-            latest.checking_at := NULL;
-        ELSIF processed >= latest.checking_at THEN
-            latest.processed_to := latest.checking_to;
-            latest.checking_at := NULL;
-        END IF;
-        IF latest.checking_at IS NULL THEN
-            latest.checking_to := latest.covered_to;
-            latest.checking_at := latest.confirmed_at;
-        END IF;
         UPDATE ${flyway:defaultSchema}.source_coverage c
-           SET covered_to = greatest(c.covered_to, proven_to), confirmed_at = confirmed,
-               processed_to = latest.processed_to, checking_to = latest.checking_to, checking_at = latest.checking_at
+           SET covered_to = greatest(c.covered_to, proven_to), confirmed_at = clock_timestamp()
+         WHERE c.customer_id = tenant AND c.source_id = source AND c.span = latest.span;
+    ELSIF latest.opened_because = reason AND least(proven_from, latest.covered_to) <= latest.covered_from THEN
+        -- The new gap touches the previous one. Both are one gap, or a source
+        -- that keeps failing would add a span with every claim.
+        UPDATE ${flyway:defaultSchema}.source_coverage c
+           SET claimed_from = least(c.claimed_from, proven_from),
+               covered_from = greatest(c.covered_to, proven_from),
+               covered_to = greatest(c.covered_to, proven_to),
+               last_starts = ARRAY[c.last_starts[cardinality(c.last_starts)], proven_from],
+               confirmed_at = clock_timestamp()
          WHERE c.customer_id = tenant AND c.source_id = source AND c.span = latest.span;
     ELSE
         INSERT INTO ${flyway:defaultSchema}.source_coverage
             VALUES (tenant, source, latest.span + 1, proven_from, greatest(proven_from, latest.covered_to),
-                    greatest(proven_to, latest.covered_to), reason, confirmed);
+                    greatest(proven_to, latest.covered_to), reason, ARRAY[proven_from], clock_timestamp());
     END IF;
     RETURN greatest(latest.covered_to, proven_to);
 END $$;
@@ -124,13 +118,16 @@ GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.source_coverage_state(bytea),
     ${flyway:defaultSchema}.record_source_coverage(bytea, timestamptz, timestamptz, text) TO auditflow_ingestion;
 
 -- One receipt per record that a consumer gave up on, written before its offset
--- passes. No payload and no error text. Leave the customer empty unless the
--- record proves it. An empty string would match a session that has none.
+-- passes. No payload and no error text. The customer is empty if the record
+-- was accepted from nobody, as far as anyone can tell. That is for operators and
+-- in no report. An empty string would match a session that has none.
+-- A topic that was replaced has the same positions again, so its ID counts too.
 -- Each consumer has positions of its own. Otherwise one could occupy a position
 -- and the other's receipt would vanish as a repetition.
 CREATE TABLE ${flyway:defaultSchema}.set_aside_events (
     consumer text NOT NULL CHECK (consumer IN ('enrichment', 'alerting')),
     topic varchar(249) NOT NULL,
+    topic_id varchar(22) NOT NULL DEFAULT '' CHECK (topic_id <> '' OR consumer <> 'enrichment'),
     partition integer NOT NULL CHECK (partition >= 0),
     record_offset bigint NOT NULL CHECK (record_offset >= 0),
     customer_id varchar(64) CHECK (customer_id ~ '^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,63}$'),
@@ -139,12 +136,12 @@ CREATE TABLE ${flyway:defaultSchema}.set_aside_events (
     occurred_at timestamptz,
     broker_at timestamptz NOT NULL,
     recorded_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-    PRIMARY KEY (consumer, topic, partition, record_offset)
+    PRIMARY KEY (consumer, topic, topic_id, partition, record_offset)
 );
 CREATE INDEX set_aside_events_customer ON ${flyway:defaultSchema}.set_aside_events (customer_id)
     WHERE customer_id IS NOT NULL;
 REVOKE ALL ON ${flyway:defaultSchema}.set_aside_events FROM PUBLIC;
-GRANT INSERT (consumer, topic, partition, record_offset, customer_id, event_id, source_id, occurred_at, broker_at)
+GRANT INSERT (consumer, topic, topic_id, partition, record_offset, customer_id, event_id, source_id, occurred_at, broker_at)
     ON ${flyway:defaultSchema}.set_aside_events TO auditflow_enrichment, auditflow_alerting;
 CREATE POLICY enrichment_capture ON ${flyway:defaultSchema}.set_aside_events FOR INSERT
     TO auditflow_enrichment WITH CHECK (consumer = 'enrichment');
@@ -152,16 +149,18 @@ CREATE POLICY alerting_capture ON ${flyway:defaultSchema}.set_aside_events FOR I
     TO auditflow_alerting WITH CHECK (consumer = 'alerting');
 
 -- How far this database holds the raw topic. After a restore it is behind the
--- broker's committed position, and the worker goes back to it.
+-- broker's committed position, and the worker goes back to it. An offset means
+-- something only in the topic with this ID. Null takes the next one it is told.
 CREATE TABLE ${flyway:defaultSchema}.processing_progress (
     topic varchar(249) NOT NULL,
+    topic_id varchar(22) CHECK (topic_id ~ '^[A-Za-z0-9_-]{22}$'),
     partition integer NOT NULL CHECK (partition >= 0),
     next_offset bigint NOT NULL CHECK (next_offset >= 0),
     PRIMARY KEY (topic, partition)
 );
 
--- Everything accepted before this time is stored or set aside. One row for
--- the whole deployment, because customers share the topic.
+-- Everything accepted before this time is stored or set aside. For operators:
+-- it moves with everybody's traffic, so no customer may see it.
 CREATE TABLE ${flyway:defaultSchema}.processing_confirmed (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     through timestamptz NOT NULL
@@ -170,23 +169,40 @@ CREATE TABLE ${flyway:defaultSchema}.processing_confirmed (
 -- Accepted events that may be missing from storage, for the whole deployment.
 -- They can be dated any time up to to_at. There is no start, because a source
 -- that was offline delivers old events and the broker's times cannot date them.
+-- Every customer reads them. The end of a UTC day keeps the number of losses
+-- and the arrival times of other customers' events private.
 CREATE TABLE ${flyway:defaultSchema}.processing_interruptions (
     to_at timestamptz NOT NULL,
-    reason text NOT NULL CHECK (reason IN ('RECORDS_EXPIRED', 'UNATTRIBUTED_RECORD')),
+    reason text NOT NULL CHECK (reason IN ('RECORDS_EXPIRED', 'TOPIC_REPLACED')),
     PRIMARY KEY (to_at, reason)
 );
 REVOKE ALL ON ${flyway:defaultSchema}.processing_progress, ${flyway:defaultSchema}.processing_confirmed,
     ${flyway:defaultSchema}.processing_interruptions FROM PUBLIC;
 
 -- Call within the transaction that stores the events, or after it. A worker
--- that lost the partition may still report, but cannot move it back.
+-- that lost the partition may still report, but cannot move it back. No position
+-- of a topic is taken while another one of its name is not settled.
 CREATE FUNCTION ${flyway:defaultSchema}.record_processing_progress(
-    from_topic text, from_partition integer, completed bigint
-) RETURNS bigint LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
-    INSERT INTO ${flyway:defaultSchema}.processing_progress AS p VALUES (from_topic, from_partition, completed)
-    ON CONFLICT (topic, partition) DO UPDATE SET next_offset = greatest(p.next_offset, EXCLUDED.next_offset)
-    RETURNING next_offset
-$$;
+    from_topic text, from_topic_id text, from_partition integer, completed bigint
+) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    latest bigint;
+BEGIN
+    IF (from_topic_id ~ '^[A-Za-z0-9_-]{22}$' AND from_topic_id <> repeat('A', 22)) IS NOT TRUE THEN
+        RAISE EXCEPTION 'invalid topic ID' USING ERRCODE = '22023';
+    END IF;
+    INSERT INTO ${flyway:defaultSchema}.processing_progress AS p (topic, topic_id, partition, next_offset)
+        VALUES (from_topic, from_topic_id, from_partition, completed)
+    ON CONFLICT (topic, partition) DO UPDATE
+        SET topic_id = EXCLUDED.topic_id, next_offset = greatest(p.next_offset, EXCLUDED.next_offset)
+        WHERE coalesce(p.topic_id, EXCLUDED.topic_id) = EXCLUDED.topic_id
+    RETURNING p.next_offset INTO latest;
+    IF latest IS NULL OR EXISTS (SELECT FROM ${flyway:defaultSchema}.processing_progress p
+                                 WHERE p.topic = from_topic AND p.topic_id <> from_topic_id) THEN
+        RAISE EXCEPTION 'topic was replaced' USING ERRCODE = '55000';
+    END IF;
+    RETURN latest;
+END $$;
 
 CREATE FUNCTION ${flyway:defaultSchema}.confirm_processing(confirmed timestamptz)
 RETURNS timestamptz LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
@@ -202,40 +218,256 @@ BEGIN
     RETURN latest;
 END $$;
 
+-- What each customer was told is accepted, by position in the raw topic, until
+-- storage has it. A report on a period waits for these events. Positions count
+-- everybody's traffic, so nobody is granted this table.
+CREATE TABLE ${flyway:defaultSchema}.accepted_batches (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    topic varchar(249) NOT NULL,
+    topic_id varchar(22) NOT NULL CHECK (topic_id ~ '^[A-Za-z0-9_-]{22}$'),
+    partition integer NOT NULL CHECK (partition >= 0),
+    offsets bigint[] NOT NULL CHECK (cardinality(offsets) BETWEEN 1 AND 500), -- ascending
+    last_offset bigint NOT NULL GENERATED ALWAYS AS (offsets[cardinality(offsets)]) STORED,
+    customer_id varchar(64) NOT NULL,
+    source_id varchar(64) NOT NULL,
+    earliest timestamptz NOT NULL,
+    latest timestamptz NOT NULL,
+    accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    lost boolean NOT NULL DEFAULT false,
+    CHECK (latest >= earliest)
+);
+CREATE INDEX accepted_batches_position
+    ON ${flyway:defaultSchema}.accepted_batches (topic, topic_id, partition, last_offset) WHERE NOT lost;
+CREATE INDEX accepted_batches_period ON ${flyway:defaultSchema}.accepted_batches (customer_id, latest);
+REVOKE ALL ON ${flyway:defaultSchema}.accepted_batches FROM PUBLIC;
+ALTER TABLE ${flyway:defaultSchema}.accepted_batches ENABLE ROW LEVEL SECURITY;
+
+-- A source can deliver what happened before it was enrolled. Empty: nothing did.
+ALTER TABLE ${flyway:defaultSchema}.ingestion_sources ADD COLUMN earliest_event_at timestamptz;
+
+CREATE OR REPLACE FUNCTION ${flyway:defaultSchema}.guard_enrollment() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF TG_OP = 'UPDATE' THEN
+        IF TG_TABLE_NAME = 'ingestion_sources' THEN
+            IF OLD.retired_at IS NULL AND NEW.retired_at IS NOT NULL AND
+                    to_jsonb(OLD) - 'retired_at' = to_jsonb(NEW) - 'retired_at' THEN
+                RETURN NEW;
+            ELSIF NEW.earliest_event_at < least(OLD.enrolled_at, OLD.earliest_event_at) AND
+                    to_jsonb(OLD) - 'earliest_event_at' = to_jsonb(NEW) - 'earliest_event_at' THEN
+                RETURN NEW;
+            END IF;
+        ELSIF OLD.revoked_at IS NULL AND NEW.expires_at <= OLD.expires_at AND
+                to_jsonb(OLD) - 'revoked_at' - 'expires_at' = to_jsonb(NEW) - 'revoked_at' - 'expires_at' THEN
+            RETURN NEW;
+        END IF;
+    END IF;
+    RAISE EXCEPTION 'Enrollment is immutable. Retire it and reconcile before replacing it.';
+END;
+$$;
+
+-- For what was stored before this version, or before a restored backup was made
+CREATE FUNCTION ${flyway:defaultSchema}.refresh_earliest_events()
+RETURNS void LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
+    UPDATE ${flyway:defaultSchema}.ingestion_sources s SET earliest_event_at = e.earliest
+      FROM (SELECT customer_id, source_id, min(occurred_at) AS earliest
+              FROM ${flyway:defaultSchema}.audit_events GROUP BY customer_id, source_id) e
+     WHERE e.customer_id = s.customer_id AND e.source_id = s.source_id
+       AND e.earliest < least(s.enrolled_at, s.earliest_event_at)
+$$;
+SELECT ${flyway:defaultSchema}.refresh_earliest_events();
+
+-- Call once per partition after Kafka acknowledged the events and before the
+-- source hears that they are accepted. The credential says whose they are.
+CREATE FUNCTION ${flyway:defaultSchema}.record_accepted_batch(
+    presented bytea, to_topic text, to_topic_id text, to_partition integer, at_offsets bigint[],
+    earliest_event timestamptz, latest_event timestamptz
+) RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    tenant text;
+    source text;
+BEGIN
+    -- Without an ID a broker says AAAAAAAAAAAAAAAAAAAAAA
+    IF (cardinality(at_offsets) BETWEEN 1 AND 500 AND 0 <= ALL (at_offsets)
+        AND to_topic <> '' AND to_partition >= 0
+        AND to_topic_id ~ '^[A-Za-z0-9_-]{22}$' AND to_topic_id <> repeat('A', 22)
+        AND isfinite(earliest_event) AND isfinite(latest_event) AND earliest_event <= latest_event) IS NOT TRUE THEN
+        RAISE EXCEPTION 'invalid accepted batch' USING ERRCODE = '22023';
+    END IF;
+    SELECT r.customer_id, r.source_id INTO tenant, source FROM ${flyway:defaultSchema}.resolve_ingestion_source(presented) r;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'source cannot submit events' USING ERRCODE = '42501';
+    END IF;
+    INSERT INTO ${flyway:defaultSchema}.accepted_batches
+        (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest)
+        VALUES (to_topic, to_topic_id, to_partition, ARRAY(SELECT DISTINCT o FROM unnest(at_offsets) o ORDER BY o),
+                tenant, source, earliest_event, latest_event);
+    UPDATE ${flyway:defaultSchema}.ingestion_sources s SET earliest_event_at = earliest_event
+        WHERE s.source_id = source AND earliest_event < least(s.enrolled_at, s.earliest_event_at);
+END $$;
+
+-- Whose an unreadable record is. The time is known only if its whole batch has one.
+CREATE FUNCTION ${flyway:defaultSchema}.accepted_event(
+    from_topic text, from_topic_id text, from_partition integer, at_offset bigint
+) RETURNS TABLE (customer_id varchar, source_id varchar, occurred_at timestamptz)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    SELECT b.customer_id, b.source_id, CASE WHEN b.earliest = b.latest THEN b.earliest END
+    FROM ${flyway:defaultSchema}.accepted_batches b
+    WHERE b.topic = from_topic AND b.topic_id = from_topic_id AND b.partition = from_partition AND NOT b.lost
+      AND b.last_offset >= at_offset AND at_offset = ANY (b.offsets)
+    ORDER BY b.last_offset LIMIT 1
+$$;
+
+-- Remove what storage has passed. First give a receipt that no readable event
+-- proves to the customer it was accepted from: the entry may be newer than the
+-- receipt, and a damaged key can name somebody else.
+CREATE FUNCTION ${flyway:defaultSchema}.settle_accepted_batches(batch_size integer)
+RETURNS integer LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    settled integer;
+BEGIN
+    IF (batch_size > 0) IS NOT TRUE THEN
+        RAISE EXCEPTION 'invalid batch size' USING ERRCODE = '22023';
+    END IF;
+    WITH done AS (
+        SELECT b.* FROM ${flyway:defaultSchema}.processing_progress p JOIN ${flyway:defaultSchema}.accepted_batches b
+            ON b.topic = p.topic AND b.topic_id = p.topic_id AND b.partition = p.partition AND b.last_offset < p.next_offset
+        WHERE NOT b.lost LIMIT batch_size FOR UPDATE OF b SKIP LOCKED
+    ), attributed AS (
+        UPDATE ${flyway:defaultSchema}.set_aside_events s
+           SET customer_id = d.customer_id, source_id = d.source_id,
+               occurred_at = CASE WHEN d.earliest = d.latest THEN d.earliest END
+          FROM done d
+         WHERE s.consumer = 'enrichment' AND s.topic = d.topic AND s.topic_id = d.topic_id AND s.partition = d.partition
+           AND s.record_offset = ANY (d.offsets) AND s.event_id IS NULL AND s.customer_id IS DISTINCT FROM d.customer_id
+    )
+    DELETE FROM ${flyway:defaultSchema}.accepted_batches b USING done d WHERE b.id = d.id;
+    GET DIAGNOSTICS settled = ROW_COUNT;
+    RETURN settled;
+END $$;
+
+-- For the current customer only. The end of a period is not part of it.
+CREATE FUNCTION ${flyway:defaultSchema}.outstanding_events(window_from timestamptz, window_to timestamptz)
+RETURNS TABLE (pending bigint, lost bigint, earliest timestamptz)
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    tenant text := current_setting('auditflow.customer_id', true);
+BEGIN
+    -- The login, because the setting is the caller's to choose
+    IF coalesce(tenant, '') = '' OR (pg_has_role(session_user, 'auditflow_guest', 'MEMBER')
+                                     AND tenant <> 'helios-payments') THEN
+        RAISE EXCEPTION 'no customer' USING ERRCODE = '42501';
+    ELSIF window_from IS NULL OR window_to IS NULL THEN
+        RAISE EXCEPTION 'no period' USING ERRCODE = '22023';
+    END IF;
+    RETURN QUERY
+        SELECT count(*) FILTER (WHERE NOT b.lost), count(*) FILTER (WHERE b.lost), min(b.earliest)
+        FROM ${flyway:defaultSchema}.accepted_batches b
+        LEFT JOIN ${flyway:defaultSchema}.processing_progress p
+            ON p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition
+        CROSS JOIN LATERAL unnest(b.offsets) AS o(at)
+        WHERE b.customer_id = tenant AND b.latest >= window_from AND b.earliest < window_to
+          AND (b.lost OR o.at >= coalesce(p.next_offset, 0)
+               -- Set aside, but its receipt does not say so to this customer yet
+               OR EXISTS (SELECT FROM ${flyway:defaultSchema}.set_aside_events s
+                          WHERE s.consumer = 'enrichment' AND s.topic = b.topic AND s.topic_id = b.topic_id
+                            AND s.partition = b.partition AND s.record_offset = o.at
+                            AND s.event_id IS NULL AND s.customer_id IS DISTINCT FROM tenant));
+END $$;
+
 -- The end can come from the broker's clock, which may run a little ahead. Intake
 -- lets a source date an event up to five minutes ahead of its arrival.
-CREATE FUNCTION ${flyway:defaultSchema}.record_processing_interruption(lost_to timestamptz, lost_because text)
-RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+CREATE FUNCTION ${flyway:defaultSchema}.note_interruption(lost_to timestamptz, lost_because text)
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    IF lost_to IS NULL OR NOT isfinite(lost_to) OR lost_to > clock_timestamp() + interval '5 minutes'
-       OR lost_because IS DISTINCT FROM 'RECORDS_EXPIRED' THEN
+    IF lost_to IS NULL OR NOT isfinite(lost_to) OR lost_to > clock_timestamp() + interval '5 minutes' THEN
         RAISE EXCEPTION 'invalid interruption' USING ERRCODE = '22023';
     END IF;
     INSERT INTO ${flyway:defaultSchema}.processing_interruptions
-        VALUES (lost_to + interval '5 minutes', lost_because) ON CONFLICT DO NOTHING;
+        VALUES (date_trunc('day', lost_to + interval '5 minutes', 'UTC') + interval '24 hours', lost_because)
+        ON CONFLICT DO NOTHING;
 END $$;
 
--- An unattributable record may be anybody's event, so no customer's earlier
--- period is proven. Say so to all of them alike. One entry per UTC day keeps
--- the number of records and their times private. What alerting sets aside is
--- stored already.
-CREATE FUNCTION ${flyway:defaultSchema}.note_unattributed_record()
-RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+-- The broker no longer has what lies between the stored position and first_left.
+-- lost_to is the latest time at which one of those records can have reached it.
+CREATE FUNCTION ${flyway:defaultSchema}.record_expired_records(
+    from_topic text, from_topic_id text, from_partition integer, first_left bigint, lost_to timestamptz
+) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    held bigint;
 BEGIN
-    INSERT INTO ${flyway:defaultSchema}.processing_interruptions
-        VALUES (date_trunc('day', clock_timestamp() + interval '5 minutes', 'UTC') + interval '24 hours',
-                'UNATTRIBUTED_RECORD') ON CONFLICT DO NOTHING;
-    RETURN NULL;
+    IF first_left IS NULL THEN
+        RAISE EXCEPTION 'invalid position' USING ERRCODE = '22023';
+    END IF;
+    -- Zero moves nothing, but checks the topic and locks the position
+    held := ${flyway:defaultSchema}.record_processing_progress(from_topic, from_topic_id, from_partition, 0);
+    IF first_left <= held THEN
+        RETURN held;
+    END IF;
+    PERFORM ${flyway:defaultSchema}.note_interruption(lost_to, 'RECORDS_EXPIRED');
+    -- Only a part of a batch may be gone. Split it.
+    WITH hit AS (
+        DELETE FROM ${flyway:defaultSchema}.accepted_batches b
+        WHERE b.topic = from_topic AND b.topic_id = from_topic_id AND b.partition = from_partition AND NOT b.lost
+          AND b.last_offset >= held AND EXISTS (SELECT FROM unnest(b.offsets) o WHERE o >= held AND o < first_left)
+        RETURNING b.*
+    )
+    INSERT INTO ${flyway:defaultSchema}.accepted_batches
+        (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at, lost)
+    SELECT h.topic, h.topic_id, h.partition, array_agg(o ORDER BY o), h.customer_id, h.source_id,
+           h.earliest, h.latest, h.accepted_at, o >= held AND o < first_left
+    FROM hit h CROSS JOIN LATERAL unnest(h.offsets) o
+    GROUP BY h.id, h.topic, h.topic_id, h.partition, h.customer_id, h.source_id, h.earliest, h.latest, h.accepted_at,
+             o >= held AND o < first_left;
+    RETURN ${flyway:defaultSchema}.record_processing_progress(from_topic, from_topic_id, from_partition, first_left);
 END $$;
-CREATE TRIGGER unattributed AFTER INSERT ON ${flyway:defaultSchema}.set_aside_events
-    FOR EACH ROW WHEN (NEW.customer_id IS NULL AND NEW.consumer = 'enrichment')
-    EXECUTE FUNCTION ${flyway:defaultSchema}.note_unattributed_record();
-REVOKE ALL ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, integer, bigint),
+
+-- For the owner, once the topic of this name is known to be another one. What
+-- was not stored from the old one is lost. Returns how many accepted events that
+-- is. Repeat it if intake noticed the new topic later: it starts nothing again.
+CREATE FUNCTION ${flyway:defaultSchema}.accept_replaced_topic(replaced text, new_topic_id text, replaced_at timestamptz)
+RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    gone bigint;
+BEGIN
+    IF (new_topic_id ~ '^[A-Za-z0-9_-]{22}$' AND new_topic_id <> repeat('A', 22)) IS NOT TRUE THEN
+        RAISE EXCEPTION 'invalid topic ID' USING ERRCODE = '22023';
+    END IF;
+    PERFORM ${flyway:defaultSchema}.note_interruption(replaced_at, 'TOPIC_REPLACED');
+    -- No worker moves on and no entry appears until this is done
+    LOCK TABLE ${flyway:defaultSchema}.processing_progress, ${flyway:defaultSchema}.accepted_batches IN SHARE ROW EXCLUSIVE MODE;
+    PERFORM ${flyway:defaultSchema}.settle_accepted_batches(2147483647);
+    WITH missing AS (
+        UPDATE ${flyway:defaultSchema}.accepted_batches b
+           SET lost = true,
+               offsets = ARRAY(SELECT o FROM unnest(b.offsets) o WHERE o >= coalesce(
+                   (SELECT p.next_offset FROM ${flyway:defaultSchema}.processing_progress p
+                    WHERE p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition), 0) ORDER BY o)
+         WHERE b.topic = replaced AND b.topic_id <> new_topic_id AND NOT b.lost
+        RETURNING cardinality(b.offsets) AS n
+    )
+    SELECT coalesce(sum(n), 0) INTO gone FROM missing;
+    UPDATE ${flyway:defaultSchema}.processing_progress p SET topic_id = new_topic_id, next_offset = 0
+     WHERE p.topic = replaced AND p.topic_id IS DISTINCT FROM new_topic_id;
+    RETURN gone;
+END $$;
+
+REVOKE ALL ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, text, integer, bigint),
+    ${flyway:defaultSchema}.confirm_processing(timestamptz), ${flyway:defaultSchema}.refresh_earliest_events(),
+    ${flyway:defaultSchema}.record_accepted_batch(bytea, text, text, integer, bigint[], timestamptz, timestamptz),
+    ${flyway:defaultSchema}.accepted_event(text, text, integer, bigint), ${flyway:defaultSchema}.settle_accepted_batches(integer),
+    ${flyway:defaultSchema}.outstanding_events(timestamptz, timestamptz),
+    ${flyway:defaultSchema}.note_interruption(timestamptz, text),
+    ${flyway:defaultSchema}.record_expired_records(text, text, integer, bigint, timestamptz),
+    ${flyway:defaultSchema}.accept_replaced_topic(text, text, timestamptz) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.record_accepted_batch(
+    bytea, text, text, integer, bigint[], timestamptz, timestamptz) TO auditflow_ingestion;
+GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, text, integer, bigint),
     ${flyway:defaultSchema}.confirm_processing(timestamptz),
-    ${flyway:defaultSchema}.record_processing_interruption(timestamptz, text), ${flyway:defaultSchema}.note_unattributed_record() FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, integer, bigint),
-    ${flyway:defaultSchema}.confirm_processing(timestamptz),
-    ${flyway:defaultSchema}.record_processing_interruption(timestamptz, text) TO auditflow_enrichment;
+    ${flyway:defaultSchema}.accepted_event(text, text, integer, bigint), ${flyway:defaultSchema}.settle_accepted_batches(integer),
+    ${flyway:defaultSchema}.record_expired_records(text, text, integer, bigint, timestamptz) TO auditflow_enrichment;
+GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.outstanding_events(timestamptz, timestamptz)
+    TO auditflow_tenant, auditflow_guest, auditflow_reconciliation;
 GRANT SELECT ON ${flyway:defaultSchema}.processing_progress TO auditflow_enrichment;
 
 -- Events before this time may be gone. The purge writes it even when it finds
@@ -275,11 +507,18 @@ BEGIN
     RETURN removed;
 END $$;
 
+-- The version of an event that lost its ID to another one is in no report. Say
+-- when it happened. A row from before this version has no time: it can belong to
+-- any period that began before it was recorded.
+ALTER TABLE ${flyway:defaultSchema}.event_conflicts ADD COLUMN occurred_at timestamptz;
+GRANT INSERT (occurred_at) ON ${flyway:defaultSchema}.event_conflicts TO auditflow_enrichment;
+ALTER POLICY capture ON ${flyway:defaultSchema}.event_conflicts WITH CHECK (occurred_at IS NOT NULL);
+
 -- What a report may say about its own customer. Say which columns: how a source
 -- was approved, its server and its evidence references stay with their owners.
 -- Policies do not apply to the owner, which the credential and coverage checks
 -- run as. A provisioner that does not own the registry needs its own policy.
-GRANT SELECT (source_id, customer_id, kind, enrolled_at, retired_at) ON ${flyway:defaultSchema}.ingestion_sources
+GRANT SELECT (source_id, customer_id, kind, enrolled_at, retired_at, earliest_event_at) ON ${flyway:defaultSchema}.ingestion_sources
     TO auditflow_tenant, auditflow_guest, auditflow_reconciliation;
 GRANT SELECT ON ${flyway:defaultSchema}.source_coverage
     TO auditflow_tenant, auditflow_guest, auditflow_reconciliation;
@@ -289,11 +528,14 @@ GRANT SELECT (customer_id, event_id, source_id, occurred_at, broker_at, recorded
 GRANT SELECT ON ${flyway:defaultSchema}.set_aside_events TO auditflow_reconciliation;
 -- An event that is set aside and later stored, then purged, counts as resolved
 GRANT SELECT (customer_id, event_id) ON ${flyway:defaultSchema}.retired_events TO auditflow_tenant, auditflow_guest;
+GRANT SELECT (customer_id, event_id, source_id, occurred_at, evidence_sha256, recorded_at)
+    ON ${flyway:defaultSchema}.event_conflicts TO auditflow_tenant, auditflow_guest;
 DO $$
 DECLARE
     relation text;
 BEGIN
-    FOREACH relation IN ARRAY ARRAY['ingestion_sources', 'source_coverage', 'set_aside_events', 'retired_events']
+    FOREACH relation IN ARRAY ARRAY['ingestion_sources', 'source_coverage', 'set_aside_events', 'retired_events',
+                                    'event_conflicts']
     LOOP
         EXECUTE format('ALTER TABLE ${flyway:defaultSchema}.%I ENABLE ROW LEVEL SECURITY', relation);
         EXECUTE format(
@@ -303,8 +545,8 @@ BEGIN
             'CREATE POLICY guest_boundary ON ${flyway:defaultSchema}.%I FOR SELECT TO auditflow_guest
              USING (customer_id = ''helios-payments''
                     AND customer_id = current_setting(''auditflow.customer_id'', true))', relation);
-        -- V16 already lets a verifier read retired references
-        IF relation <> 'retired_events' THEN
+        -- V16 already lets a verifier read the last two
+        IF relation NOT IN ('retired_events', 'event_conflicts') THEN
             EXECUTE format(
                 'CREATE POLICY reconcile ON ${flyway:defaultSchema}.%I FOR SELECT TO auditflow_reconciliation
                  USING (customer_id = current_setting(''auditflow.customer_id'', true))', relation);
@@ -313,15 +555,13 @@ BEGIN
 END $$;
 
 -- Deployment-wide facts name no customer. A session without one still reads nothing.
-GRANT SELECT ON ${flyway:defaultSchema}.processing_confirmed, ${flyway:defaultSchema}.processing_interruptions,
-    ${flyway:defaultSchema}.retention_horizon TO auditflow_tenant, auditflow_guest, auditflow_reconciliation;
-GRANT SELECT ON ${flyway:defaultSchema}.processing_confirmed TO auditflow_enrichment;
-CREATE POLICY pipeline ON ${flyway:defaultSchema}.processing_confirmed FOR SELECT TO auditflow_enrichment USING (true);
+GRANT SELECT ON ${flyway:defaultSchema}.processing_interruptions, ${flyway:defaultSchema}.retention_horizon
+    TO auditflow_tenant, auditflow_guest, auditflow_reconciliation;
 DO $$
 DECLARE
     relation text;
 BEGIN
-    FOREACH relation IN ARRAY ARRAY['processing_confirmed', 'processing_interruptions', 'retention_horizon']
+    FOREACH relation IN ARRAY ARRAY['processing_interruptions', 'retention_horizon']
     LOOP
         EXECUTE format('ALTER TABLE ${flyway:defaultSchema}.%I ENABLE ROW LEVEL SECURITY', relation);
         EXECUTE format(
@@ -332,6 +572,10 @@ BEGIN
              USING (current_setting(''auditflow.customer_id'', true) = ''helios-payments'')', relation);
     END LOOP;
 END $$;
+GRANT SELECT ON ${flyway:defaultSchema}.processing_confirmed TO auditflow_enrichment, auditflow_reconciliation;
+ALTER TABLE ${flyway:defaultSchema}.processing_confirmed ENABLE ROW LEVEL SECURITY;
+CREATE POLICY pipeline ON ${flyway:defaultSchema}.processing_confirmed FOR SELECT
+    TO auditflow_enrichment, auditflow_reconciliation USING (true);
 
 CREATE FUNCTION ${flyway:defaultSchema}.auditflow_require_schema_19(active_schema name)
 RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$

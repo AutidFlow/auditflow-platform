@@ -85,7 +85,8 @@ public abstract class DatabaseTest {
             jdbc.update("DELETE FROM " + table);
         }
         // enrollments refuse to be deleted
-        jdbc.execute("TRUNCATE ingestion_sources, ingestion_credentials, source_coverage, retired_events, set_aside_events, "
+        jdbc.execute("TRUNCATE ingestion_sources, ingestion_credentials, source_coverage, accepted_batches, retired_events, "
+                + "event_conflicts, set_aside_events, "
                 + "processing_progress, processing_confirmed, processing_interruptions, retention_horizon");
     }
 

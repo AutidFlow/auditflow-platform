@@ -143,17 +143,28 @@ class SchemaTest extends DatabaseTest {
                 VALUES ('b', 'customer_id=first/day=2026-09-01/' || repeat('a', 64) || '.jsonl', repeat('a', 64))
                 """);
         old.update("INSERT INTO retired_events (customer_id, event_id) VALUES ('second', 'gone')");
+        old.update("""
+                INSERT INTO event_conflicts (customer_id, event_id, evidence_key, evidence_sha256)
+                VALUES ('first', 'same', 'customer_id=first/other.jsonl', repeat('b', 64))
+                """);
+        old.update("""
+                INSERT INTO audit_events (event_id, customer_id, source_id, occurred_at, event_type)
+                VALUES ('early', 'first', 'shop', '2026-08-01T00:00:00Z', 'API_CALL')
+                """);
         List<String> existing = List.of("ingestion_sources", "ingestion_credentials", "audit_events",
-                "audit_event_counts", "evidence_uploads", "retired_events");
+                "audit_event_counts", "evidence_uploads", "retired_events", "event_conflicts");
         var before = existing.stream().map(table -> contents(old, table)).toList();
 
         flyway(old).load().migrate();
 
         assertThat(existing.stream().map(table -> contents(old, table)).toList()).isEqualTo(before);
-        for (String table : List.of("source_coverage", "set_aside_events", "processing_progress", "processing_confirmed",
+        for (String table : List.of("source_coverage", "accepted_batches", "set_aside_events", "processing_progress", "processing_confirmed",
                 "processing_interruptions", "retention_horizon")) {
             assertThat(contents(old, table)).as(table).isEmpty();
         }
+        assertThat(old.queryForObject("SELECT earliest_event_at = '2026-08-01T00:00:00Z' FROM ingestion_sources", Boolean.class))
+                .as("what a source stored before it was enrolled").isTrue();
+        assertThat(old.queryForList("SELECT FROM event_conflicts WHERE occurred_at IS NULL")).as("its time is not known").hasSize(1);
         old.execute("SELECT auditflow_require_schema_19(current_schema)");
         old.execute("DELETE FROM flyway_schema_history WHERE version='19'");
         assertThatThrownBy(() -> old.execute("SELECT auditflow_require_schema_19(current_schema)"))
@@ -161,7 +172,8 @@ class SchemaTest extends DatabaseTest {
     }
 
     private static List<String> contents(JdbcTemplate database, String table) {
-        return database.queryForList("SELECT to_jsonb(t)::text FROM " + table + " t ORDER BY 1", String.class);
+        return database.queryForList("SELECT (" + (table.equals("ingestion_sources") ? "to_jsonb(t) - 'earliest_event_at'"
+                : table.equals("event_conflicts") ? "to_jsonb(t) - 'occurred_at'" : "to_jsonb(t)") + ")::text FROM " + table + " t ORDER BY 1", String.class);
     }
 
     @Test

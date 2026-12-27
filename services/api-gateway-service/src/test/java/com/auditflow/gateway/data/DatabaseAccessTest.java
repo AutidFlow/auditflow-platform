@@ -55,7 +55,7 @@ class DatabaseAccessTest extends DatabaseTest {
                   AND has_any_column_privilege(?, c.oid, 'SELECT')""", String.class, role))
                 .containsExactlyInAnyOrder("customers", "audit_events", "audit_event_counts", "alert_rules", "alert_history",
                         "access_log", "ingestion_sources", "source_coverage", "set_aside_events", "retired_events",
-                        "processing_confirmed", "processing_interruptions", "retention_horizon");
+                        "event_conflicts", "processing_interruptions", "retention_horizon");
     }
 
     /** These run as the owner of every table. */

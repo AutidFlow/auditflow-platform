@@ -49,14 +49,16 @@ class TenantJdbcTest extends DatabaseTest {
                     "claimed_from", NOW, "covered_from", NOW, "covered_to", NOW,
                     "opened_because", "FIRST_ENROLLMENT", "confirmed_at", NOW);
             insert("retired_events", "customer_id", customer, "event_id", "evt-0");
-            insert("set_aside_events", "consumer", "enrichment", "topic", "audit-events", "partition", 0,
+            insert("event_conflicts", "customer_id", customer, "event_id", "evt-1", "occurred_at", NOW,
+                    "evidence_key", "customer_id=" + customer + "/e", "evidence_sha256", "a".repeat(64));
+            insert("set_aside_events", "consumer", "enrichment", "topic", "audit-events", "topic_id", "a".repeat(22), "partition", 0,
                     "record_offset", customer.length(), "customer_id", customer, "broker_at", NOW);
         }
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"customers", "audit_events", "audit_event_counts", "alert_rules", "alert_history", "access_log",
-            "ingestion_sources", "source_coverage", "retired_events", "set_aside_events"})
+            "ingestion_sources", "source_coverage", "retired_events", "set_aside_events", "event_conflicts"})
     void aQueryThatForgetsTheCustomerStillReturnsOnlyTheirs(String table) {
         String everyone = "SELECT DISTINCT customer_id FROM " + table;
 
@@ -90,6 +92,7 @@ class TenantJdbcTest extends DatabaseTest {
             "SELECT mysql_instance FROM ingestion_sources", "UPDATE ingestion_sources SET retired_at = now()",
             "SELECT * FROM ingestion_credentials", "SELECT evidence_key FROM retired_events",
             "SELECT record_offset FROM set_aside_events", "SELECT consumer FROM set_aside_events", "DELETE FROM set_aside_events",
+            "SELECT evidence_key FROM event_conflicts", "SELECT through FROM processing_confirmed", "SELECT id FROM accepted_batches",
             "SELECT * FROM users", "SELECT * FROM flyway_schema_history"})
     void aCustomersScopeOnlyWritesWhereTheApiDoes(String sql) {
         assertThatThrownBy(() -> tenant.write("acme", scope -> {

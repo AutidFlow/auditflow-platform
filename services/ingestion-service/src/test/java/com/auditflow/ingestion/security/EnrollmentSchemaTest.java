@@ -116,18 +116,53 @@ class EnrollmentSchemaTest {
         assertThat(gaps("backdated")).containsExactly("20-60 EVENTS_REFUSED", "70-80 LEDGER_BEHIND");
     }
 
-    /** Several refusals can share a page, and a page can be repeated. Each loss counts once. */
+    /** Several refusals can share a page, and a page can be repeated. Gaps that touch are one gap. */
     @Test
-    void breaksWithOneReasonAreToldApartByWhereTheyStart() throws SQLException {
+    void touchingBreaksWithOneReasonAreOne() throws SQLException {
         byte[] credential = mysqlSource("refuses-often", "acme");
         record(credential, T, T.plusSeconds(60), "FIRST_ENROLLMENT");
         for (int attempt = 0; attempt < 2; attempt++) {
             record(credential, T.plusSeconds(20), T.plusSeconds(20), "EVENTS_REFUSED");
             record(credential, T.plusSeconds(40), T.plusSeconds(75), "EVENTS_REFUSED");
         }
-        assertThat(spans("refuses-often")).containsExactly("acme 0-60 FIRST_ENROLLMENT",
-                "acme 60-60 EVENTS_REFUSED", "acme 60-75 EVENTS_REFUSED");
-        assertThat(gaps("refuses-often")).containsExactly("20-60 EVENTS_REFUSED", "40-60 EVENTS_REFUSED");
+        assertThat(spans("refuses-often")).containsExactly("acme 0-60 FIRST_ENROLLMENT", "acme 60-75 EVENTS_REFUSED");
+        assertThat(gaps("refuses-often")).containsExactly("20-60 EVENTS_REFUSED");
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            record(credential, T.plusSeconds(50), T.plusSeconds(50), "EVENTS_REFUSED");
+            record(credential, T.plusSeconds(70), T.plusSeconds(90), "EVENTS_REFUSED");
+        }
+        assertThat(gaps("refuses-often")).as("a third one between these two can be in what was covered")
+                .containsExactly("20-75 EVENTS_REFUSED");
+        assertThat(spans("refuses-often")).containsExactly("acme 0-60 FIRST_ENROLLMENT", "acme 75-90 EVENTS_REFUSED");
+
+        record(credential, T.plusSeconds(95), T.plusSeconds(99), "EVENTS_REFUSED");
+        assertThat(gaps("refuses-often")).as("something was proven in between")
+                .containsExactly("20-75 EVENTS_REFUSED", "90-95 EVENTS_REFUSED");
+    }
+
+    /** The log is found off, stays off for a while and comes back. Coverage goes on only then. */
+    @Test
+    void aBreakThatIsStillOpenGrowsInPlace() throws SQLException {
+        byte[] credential = mysqlSource("silent", "acme");
+        record(credential, T, T.plusSeconds(10), "FIRST_ENROLLMENT");
+        record(credential, T.plusSeconds(10), T.plusSeconds(10), "RECORDING_OFF");
+        assertThat(gaps("silent")).as("known at once").containsExactly("10-10 RECORDING_OFF");
+        record(credential, T.plusSeconds(30), T.plusSeconds(40), "RECORDING_OFF");
+        record(credential, T.plusSeconds(40), T.plusSeconds(50), null);
+        assertThat(gaps("silent")).containsExactly("10-30 RECORDING_OFF");
+        assertThat(spans("silent")).containsExactly("acme 0-10 FIRST_ENROLLMENT", "acme 30-50 RECORDING_OFF");
+    }
+
+    @Test
+    void manyClaimsOfOneBreakDoNotFillTheTable() throws SQLException {
+        byte[] credential = mysqlSource("floods", "acme");
+        record(credential, T, T.plusSeconds(1), "FIRST_ENROLLMENT");
+        for (int i = 2; i < 60; i++) {
+            record(credential, T.plusSeconds(i), T.plusSeconds(i), "EVENTS_REFUSED");
+        }
+        assertThat(spans("floods")).containsExactly("acme 0-1 FIRST_ENROLLMENT", "acme 59-59 EVENTS_REFUSED");
+        assertThat(gaps("floods")).containsExactly("1-59 EVENTS_REFUSED");
     }
 
     @Test
@@ -284,63 +319,6 @@ class EnrollmentSchemaTest {
 
     private interface Change {
         void on(Connection connection) throws SQLException;
-    }
-
-    /**
-     * A live source confirms more every few seconds, so its newest claim is
-     * nearly always ahead of processing. What was processed before stays known.
-     */
-    @Test
-    void theProcessedPartOfAGrowingSpanIsRemembered() throws SQLException {
-        byte[] credential = mysqlSource("busy", "acme");
-        String processed = "SELECT processed_to FROM source_coverage WHERE source_id = 'busy'";
-        record(credential, T, T.plusSeconds(10), "FIRST_ENROLLMENT");
-        assertThat(ask(processed)).isNull();
-        ask("SELECT confirm_processing(clock_timestamp())");
-        record(credential, T, T.plusSeconds(20), null);
-        assertThat(ask(processed)).isEqualTo(T.plusSeconds(10));
-
-        Instant twenty = ask("SELECT confirmed_at FROM source_coverage WHERE source_id = 'busy'");
-        record(credential, T, T.plusSeconds(30), null);
-        record(credential, T, T.plusSeconds(40), null);
-        assertThat(ask(processed)).as("processing has not moved").isEqualTo(T.plusSeconds(10));
-        ask("SELECT confirm_processing('" + twenty + "')");
-        record(credential, T, T.plusSeconds(50), null);
-        assertThat(ask(processed)).as("it moved, but never catches the newest claim").isEqualTo(T.plusSeconds(20));
-    }
-
-    /** After a failover our clock can be behind the time already confirmed. */
-    @Test
-    void aClockThatStepsBackMarksNothingAsProcessed() throws SQLException {
-        byte[] credential = mysqlSource("stepped", "acme");
-        String processed = "SELECT processed_to FROM source_coverage WHERE source_id = 'stepped' ORDER BY span DESC LIMIT 1";
-        String confirmedAt = "SELECT min(confirmed_at) FROM source_coverage WHERE source_id = 'stepped'";
-        owner("DELETE FROM processing_confirmed");
-        owner("INSERT INTO processing_confirmed (through) VALUES (now() + interval '1 hour')");
-        try {
-            Instant through = ask("SELECT through FROM processing_confirmed");
-            record(credential, T, T.plusSeconds(10), "FIRST_ENROLLMENT");
-            assertThat(ask(confirmedAt)).isAfter(through);
-            record(credential, T, T.plusSeconds(20), null);
-            record(credential, T, T.plusSeconds(30), null);
-            assertThat(ask(processed)).isNull();
-            record(credential, T.plusSeconds(40), T.plusSeconds(50), "LOG_REPLACED");
-            assertThat(ask(confirmedAt)).isAfter(through);
-            record(credential, T.plusSeconds(40), T.plusSeconds(60), "LOG_REPLACED");
-            assertThat(ask(processed)).isNull();
-
-            owner("UPDATE processing_confirmed SET through = now() + interval '2 hours'");
-            record(credential, T.plusSeconds(60), T.plusSeconds(70), null);
-            assertThat(ask(processed)).as("processing did catch up").isEqualTo(T.plusSeconds(60));
-        } finally {
-            owner("DELETE FROM processing_confirmed");
-        }
-    }
-
-    private static @Nullable Instant ask(String sql) throws SQLException {
-        try (var owner = owner(); var query = owner.prepareStatement(sql)) {
-            return only(query);
-        }
     }
 
     /** One line per span: the customer, its seconds after T and why it was opened. */

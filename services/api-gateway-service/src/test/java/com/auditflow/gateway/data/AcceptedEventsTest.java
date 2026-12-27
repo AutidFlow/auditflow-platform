@@ -1,0 +1,451 @@
+package com.auditflow.gateway.data;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.JdbcOperations;
+import org.springframework.jdbc.core.JdbcTemplate;
+
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** The private ledger of accepted events, through the logins that write, settle and read it. */
+class AcceptedEventsTest extends RuntimeLoginTest {
+
+    private static final String DEMO = "helios-payments";
+    private static final String TOPIC = "AbCdEfGhIjKlMnOpQrStU1";
+    private static final String NEW_TOPIC = "ZbCdEfGhIjKlMnOpQrStU2";
+    private static final Instant T = Instant.parse("2026-08-10T00:00:00Z");
+
+    @Autowired
+    private TenantJdbc tenant;
+
+    @Test
+    void anAcceptedEventIsPendingUntilStorageHasPassedIt() {
+        accept(source("first"), TOPIC, "{5,3,4}");
+        assertThat(outstanding("first")).as("no progress is offset 0").isEqualTo("3/0 0");
+        progress(TOPIC, 4);
+        assertThat(outstanding("first")).isEqualTo("2/0 0");
+        progress(TOPIC, 6);
+        assertThat(outstanding("first")).as("nobody has swept").isEqualTo("0/0 -");
+        assertThat(ledger()).hasSize(1);
+        assertThat(sweep()).isOne();
+        assertThat(ledger()).isEmpty();
+        assertThat(outstanding("first")).isEqualTo("0/0 -");
+    }
+
+    @Test
+    void aWindowHasTheBatchesThatOverlapIt() {
+        accept(login("ingestion"), source("first"), TOPIC, "{1}", T.minusSeconds(60), T.plusSeconds(60));
+        assertThat(outstanding("first", T.plusSeconds(60), T.plusSeconds(90))).as("its last event is in the window").isEqualTo("1/0 -60");
+        assertThat(outstanding("first", T.plusSeconds(61), T.plusSeconds(90))).isEqualTo("0/0 -");
+        assertThat(outstanding("first", T.minusSeconds(90), T.minusSeconds(60))).as("the end is not in it").isEqualTo("0/0 -");
+        assertThat(outstanding("first", T.minusSeconds(90), T.minusSeconds(59))).isEqualTo("1/0 -60");
+    }
+
+    /** One of them is shown to visitors. Its login cannot ask for anybody else. */
+    @ParameterizedTest
+    @ValueSource(strings = {"guest", "reconciliation"})
+    void aSessionReadsItsOwnCustomerAndNothingWithoutOne(String workload) {
+        accept(source(DEMO), TOPIC, "{1}");
+        accept(source("foreign"), TOPIC, "{2,3}");
+        var db = onOneConnection(login(workload));
+        String sql = "SELECT pending FROM outstanding_events('-infinity', 'infinity')";
+
+        refused("no customer was ever set", () -> db.queryForList(sql));
+        for (int reuse = 0; reuse < 2; reuse++) {
+            scoped(db, DEMO, () -> assertThat(db.queryForList(sql, Long.class)).containsExactly(1L));
+            refused("the last customer is gone", () -> db.queryForList(sql));
+            assertThatThrownBy(() -> scoped(db, DEMO, () -> db.execute("SELECT 1/0"))).hasMessageContaining("division by zero");
+            refused("also after an error", () -> db.queryForList(sql));
+        }
+        if (workload.equals("guest")) {
+            refused("whatever it sets", () -> scoped(db, "foreign", () -> db.queryForList(sql)));
+        } else {
+            scoped(db, "foreign", () -> assertThat(db.queryForList(sql, Long.class)).containsExactly(2L));
+        }
+        scoped(db, DEMO, () -> assertThat(db.queryForMap("SELECT * FROM outstanding_events('-infinity', 'infinity')"))
+                .as("no position and nobody's name").containsOnlyKeys("pending", "lost", "earliest"));
+    }
+
+    @Test
+    void theLedgerItselfIsReadByNobody() {
+        accept(source("first"), TOPIC, "{1}");
+        for (String workload : List.of("gateway", "guest", "ingestion", "enrichment", "alerting", "reconciliation")) {
+            var db = login(workload);
+            for (String sql : List.of("SELECT id FROM accepted_batches", "SELECT lost FROM accepted_batches",
+                    "DELETE FROM accepted_batches", "UPDATE accepted_batches SET lost = false",
+                    "INSERT INTO accepted_batches (topic) VALUES ('t')",
+                    "SELECT accept_replaced_topic('audit-events', '" + NEW_TOPIC + "', now())", "SELECT refresh_earliest_events()",
+                    "SELECT note_interruption(now(), 'RECORDS_EXPIRED')")) {
+                denied(db, sql);
+            }
+            if (!workload.equals("ingestion")) {
+                denied(db, "SELECT record_accepted_batch('', 't', 't', 0, '{1}', now(), now())");
+            }
+            if (!workload.equals("enrichment")) {
+                denied(db, "SELECT settle_accepted_batches(1)");
+                denied(db, "SELECT * FROM accepted_event('t', 't', 0, 1)");
+                denied(db, "SELECT record_expired_records('t', 't', 0, 1, now())");
+                denied(db, "SELECT topic_id FROM processing_progress");
+            }
+            if (List.of("gateway", "ingestion", "enrichment", "alerting").contains(workload)) {
+                denied(db, "SELECT * FROM outstanding_events('-infinity', 'infinity')");
+            }
+        }
+        assertState("22023", () -> tenant.read("first", scope -> scope.queryForList("SELECT * FROM outstanding_events(NULL, now())")));
+        assertThatThrownBy(() -> tenant.read("first", scope -> scope.queryForList("SELECT id FROM accepted_batches")))
+                .rootCause().hasMessageContaining("permission denied");
+    }
+
+    @Test
+    void theCredentialDecidesWhoseEventsTheseAre() {
+        byte[] first = source("first");
+        accept(first, TOPIC, "{1}");
+        assertThat(jdbc.queryForMap("SELECT customer_id, source_id, lost FROM accepted_batches"))
+                .containsEntry("customer_id", "first").containsEntry("source_id", "shop-first").containsEntry("lost", false);
+
+        jdbc.update("UPDATE ingestion_credentials SET revoked_at = now()");
+        for (byte[] unproven : new byte[][]{first, new byte[32], null}) {
+            assertState("42501", () -> accept(unproven, TOPIC, "{2}"));
+        }
+        assertThat(ledger()).hasSize(1);
+    }
+
+    @Test
+    void anIncompleteEntryIsRefused() {
+        byte[] first = source("first");
+        String tooMany = jdbc.queryForObject("SELECT array_agg(i)::text FROM generate_series(1, 501) i", String.class);
+        for (String offsets : new String[]{null, "{}", "{NULL}", "{1,NULL}", "{-1}", tooMany}) {
+            assertState("22023", () -> accept(first, TOPIC, offsets));
+        }
+        for (String id : new String[]{null, "", "short", "A".repeat(22)}) {
+            assertState("22023", () -> accept(first, id, "{1}"));
+        }
+        var intake = login("ingestion");
+        assertState("22023", () -> accept(intake, first, TOPIC, "{1}", T.plusSeconds(1), T));
+        assertState("22023", () -> accept(intake, first, TOPIC, "{1}", null, T));
+        assertThat(ledger()).isEmpty();
+    }
+
+    /** The worker can be faster than the ledger. Then the event is stored before anybody wrote that it was accepted. */
+    @Test
+    void anEntryWrittenAfterTheWorkerPassedItIsNotPending() {
+        progress(TOPIC, 10);
+        var intake = onOneConnection(login("ingestion"));
+        byte[] first = source("first");
+        intake.execute("BEGIN");
+        accept(intake, first, TOPIC, "{9}", T, T);
+        assertThat(sweep()).as("not committed yet").isZero();
+        intake.execute("COMMIT");
+        assertThat(outstanding("first")).isEqualTo("0/0 -");
+        assertThat(sweep()).isOne();
+    }
+
+    @Test
+    void aWorkerThatRollsBackLeavesItsEventsPending() {
+        accept(source("first"), TOPIC, "{1}");
+        var worker = onOneConnection(login("enrichment"));
+        worker.execute("BEGIN");
+        progress(worker, TOPIC, 2);
+        assertThat(sweep()).isZero();
+        assertThat(outstanding("first")).isEqualTo("1/0 0");
+        worker.execute("ROLLBACK");
+        assertThat(outstanding("first")).isEqualTo("1/0 0");
+        assertThat(sweep()).isZero();
+        assertThat(ledger()).hasSize(1);
+    }
+
+    @Test
+    void sweepsAreBoundedAndDoNotWaitForEachOther() {
+        byte[] first = source("first");
+        for (int offset = 0; offset < 3; offset++) {
+            accept(first, TOPIC, "{" + offset + "}");
+        }
+        progress(TOPIC, 3);
+        var other = onOneConnection(login("enrichment"));
+        other.execute("BEGIN");
+        assertThat(sweep(other, 2)).isEqualTo(2);
+        assertThat(sweep(login("enrichment"), 2)).isOne();
+        other.execute("ROLLBACK");
+        assertThat(ledger()).as("what the first one gave back").hasSize(2);
+        assertState("22023", () -> sweep(login("enrichment"), 0));
+        assertThat(sweep()).isEqualTo(2);
+    }
+
+    /** The key was damaged too, or the receipt came before the ledger entry. Neither may leave the period looking whole. */
+    @ParameterizedTest
+    @ValueSource(strings = {"nobody", "foreign"})
+    void aReceiptIsGivenToWhoeverTheEventWasAcceptedFrom(String key) {
+        String named = key.equals("nobody") ? null : key;
+        setAside(TOPIC, 7, named, null);
+        setAside(TOPIC, 8, "foreign", "proven");
+        progress(TOPIC, 9);
+        accept(source("first"), TOPIC, "{6,7}");
+        assertThat(outstanding("first")).as("missing from storage, and not yet counted as set aside").isEqualTo("1/0 0");
+        assertThat(sweep()).isOne();
+
+        assertThat(outstanding("first")).isEqualTo("0/0 -");
+        assertThat(jdbc.queryForMap("SELECT customer_id, source_id, occurred_at FROM set_aside_events WHERE record_offset = 7"))
+                .containsEntry("customer_id", "first").containsEntry("source_id", "shop-first")
+                .containsEntry("occurred_at", null);
+        assertThat(jdbc.queryForObject("SELECT customer_id FROM set_aside_events WHERE record_offset = 8", String.class))
+                .isEqualTo("foreign");
+    }
+
+    @Test
+    void theWorkerFindsWhoAnUnreadableRecordWasAcceptedFrom() {
+        accept(source("first"), TOPIC, "{1,3}");
+        accept(login("ingestion"), source("second"), TOPIC, "{2}", T, T);
+        String sql = "SELECT customer_id || ' ' || source_id || ' ' || coalesce((occurred_at = ?::timestamptz)::text, 'undated')"
+                + " FROM accepted_event('audit-events', ?, ?, ?)";
+        var worker = login("enrichment");
+        assertThat(worker.queryForList(sql, String.class, T.toString(), TOPIC, 0, 3)).containsExactly("first shop-first undated");
+        assertThat(worker.queryForList(sql, String.class, T.toString(), TOPIC, 0, 2)).as("the only one of its batch")
+                .containsExactly("second shop-second true");
+        assertThat(worker.queryForList(sql, String.class, T.toString(), TOPIC, 0, 4)).isEmpty();
+        assertThat(worker.queryForList(sql, String.class, T.toString(), TOPIC, 1, 2)).isEmpty();
+        assertThat(worker.queryForList(sql, String.class, T.toString(), NEW_TOPIC, 0, 2)).isEmpty();
+
+        setAside(TOPIC, 2, null, null);
+        progress(TOPIC, 4);
+        sweep();
+        assertThat(jdbc.queryForObject("SELECT occurred_at FROM set_aside_events", Timestamp.class).toInstant()).isEqualTo(T);
+    }
+
+    @Test
+    void expiredRecordsAreLostToWhoeverTheyWereAcceptedFrom() {
+        accept(source("first"), TOPIC, "{1,4,6}");
+        accept(source("second"), TOPIC, "{5}");
+        accept(source("third"), TOPIC, "{7}");
+        progress(TOPIC, 2);
+        assertThat(expired(6, "2026-09-01T03:14:15.926Z")).isEqualTo(6);
+        assertThat(expired(6, "2026-09-05T00:00:00Z")).as("another worker found the same").isEqualTo(6);
+        assertThat(expired(3, "2026-09-05T00:00:00Z")).as("the position never goes back").isEqualTo(6);
+
+        assertThat(outstanding("first")).as("offset 1 was stored, 6 can still be read").isEqualTo("1/1 0");
+        assertThat(outstanding("second")).isEqualTo("0/1 0");
+        assertThat(outstanding("third")).isEqualTo("1/0 0");
+        progress(TOPIC, 8);
+        assertThat(sweep()).isEqualTo(2);
+        assertThat(outstanding("first")).as("a loss stays").isEqualTo("0/1 0");
+        assertThat(interruptions()).containsExactly("RECORDS_EXPIRED 2026-09-02T00:00:00Z");
+    }
+
+    /** Else everybody learns when the oldest event that is left was accepted, and from how many partitions. */
+    @Test
+    void lossesOnOneDayAreOneCoarseInterruption() {
+        for (int partition = 0; partition < 2; partition++) {
+            login("enrichment").queryForObject("SELECT record_expired_records('audit-events', ?, ?, 5, ?::timestamptz)",
+                    Long.class, TOPIC, partition, partition == 0 ? "2026-09-01T03:14:15.926Z" : "2026-09-01T19:00:00Z");
+        }
+        for (String workload : List.of("guest", "reconciliation")) {
+            var db = login(workload);
+            scoped(db, DEMO, () -> assertThat(db.queryForList("SELECT to_at FROM processing_interruptions", Timestamp.class))
+                    .extracting(Timestamp::toInstant).containsExactly(Instant.parse("2026-09-02T00:00:00Z")));
+        }
+        assertThat(expired(9, "2026-09-01T23:57:00Z")).isEqualTo(9);
+        assertThat(interruptions()).as("a source clock may run five minutes ahead")
+                .containsExactly("RECORDS_EXPIRED 2026-09-02T00:00:00Z", "RECORDS_EXPIRED 2026-09-03T00:00:00Z");
+    }
+
+    @Test
+    void anImpossibleExpiryRecordsNothing() {
+        progress(TOPIC, 2);
+        for (String at : new String[]{null, "-infinity", Instant.now().plusSeconds(3600).toString()}) {
+            assertState("22023", () -> expired(6, at));
+        }
+        assertState("22023", () -> login("enrichment").queryForObject(
+                "SELECT record_expired_records('audit-events', ?, 0, NULL, now())", Long.class, TOPIC));
+        assertState("55000", () -> login("enrichment").queryForObject(
+                "SELECT record_expired_records('audit-events', ?, 0, 6, now())", Long.class, NEW_TOPIC));
+        assertThat(interruptions()).isEmpty();
+        assertThat(jdbc.queryForObject("SELECT next_offset FROM processing_progress", Long.class)).isEqualTo(2);
+    }
+
+    @Test
+    void aReplacedTopicIsHeldUntilItsOwnerAcceptsTheLoss() {
+        accept(source("first"), TOPIC, "{1,4,5}");
+        accept(source("stored"), TOPIC, "{2}");
+        setAside(TOPIC, 2, null, null);
+        progress(TOPIC, 5);
+        byte[] second = source("second");
+        accept(second, NEW_TOPIC, "{0}");
+
+        assertThat(outstanding("second")).as("position 0 of another topic").isEqualTo("1/0 0");
+        assertState("55000", () -> progress(NEW_TOPIC, 1));
+        assertState("55000", () -> login("enrichment").queryForObject(
+                "SELECT record_processing_progress('audit-events', ?, 1, 1)", Long.class, NEW_TOPIC));
+        assertThat(jdbc.queryForList("SELECT next_offset FROM processing_progress", Long.class)).containsExactly(5L);
+
+        String accept = "SELECT accept_replaced_topic('audit-events', ?, '2026-09-01T12:00:00Z')";
+        assertThat(jdbc.queryForObject(accept, Long.class, NEW_TOPIC)).as("one event").isOne();
+        assertThat(outstanding("first")).isEqualTo("0/1 0");
+        assertThat(outstanding("stored")).isEqualTo("0/0 -");
+        assertThat(jdbc.queryForObject("SELECT customer_id FROM set_aside_events", String.class)).isEqualTo("stored");
+        assertThat(interruptions()).containsExactly("TOPIC_REPLACED 2026-09-02T00:00:00Z");
+        assertThat(jdbc.queryForObject("SELECT topic_id || next_offset FROM processing_progress", String.class))
+                .isEqualTo(NEW_TOPIC + 0);
+
+        assertThat(progress(NEW_TOPIC, 1)).isOne();
+        assertThat(outstanding("second")).isEqualTo("0/0 -");
+        assertState("55000", () -> progress(TOPIC, 9));
+
+        accept(second, TOPIC, "{8}");
+        assertThat(jdbc.queryForObject(accept, Long.class, NEW_TOPIC)).as("intake noticed the new topic a little later").isOne();
+        assertThat(outstanding("second")).isEqualTo("0/1 0");
+        assertThat(jdbc.queryForObject("SELECT next_offset FROM processing_progress", Long.class))
+                .as("repeating it starts nothing again").isOne();
+        for (String id : new String[]{null, "short"}) {
+            assertState("22023", () -> jdbc.queryForObject(accept, Long.class, id));
+        }
+    }
+
+    @Test
+    void anEntryThatIsBeingWrittenWhileATopicIsReplacedIsLostToo() {
+        progress(TOPIC, 0);
+        var intake = onOneConnection(login("ingestion"));
+        byte[] first = source("first");
+        intake.execute("BEGIN");
+        accept(intake, first, TOPIC, "{0}", T, T);
+        var replaced = CompletableFuture.supplyAsync(() -> jdbc.queryForObject(
+                "SELECT accept_replaced_topic('audit-events', ?, now())", Long.class, NEW_TOPIC));
+        while (!replaced.isDone() && Boolean.FALSE.equals(jdbc.queryForObject(
+                "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted)", Boolean.class))) {
+            Thread.onSpinWait();
+        }
+        assertThat(replaced).isNotDone();
+        intake.execute("COMMIT");
+        assertThat(replaced).succeedsWithin(Duration.ofSeconds(10)).isEqualTo(1L);
+        assertThat(outstanding("first")).isEqualTo("0/1 0");
+    }
+
+    /** Two topics of one name have the same positions. A receipt of the second is not a repetition. */
+    @Test
+    void receiptsOfAReplacedTopicDoNotHideThoseOfTheNewOne() {
+        assertThat(setAside(TOPIC, 1, "first", "same")).isOne();
+        assertThat(setAside(TOPIC, 1, "first", "same")).isZero();
+        assertThat(setAside(NEW_TOPIC, 1, "second", "same")).isOne();
+        assertThatThrownBy(() -> setAside("", 2, "first", "same")).isInstanceOf(DataAccessException.class);
+    }
+
+    /** A source can deliver what happened before it was enrolled. That period has a source after all. */
+    @Test
+    void aSourceRemembersItsEarliestEventBeforeEnrollment() {
+        byte[] first = source("first");
+        String earliest = "SELECT earliest_event_at FROM ingestion_sources";
+        Instant later = Instant.now().plusSeconds(60);
+        accept(login("ingestion"), first, TOPIC, "{1}", later, later);
+        assertThat(jdbc.queryForObject(earliest, Timestamp.class)).as("nothing before enrollment").isNull();
+        for (Instant at : List.of(T, T.minusSeconds(60), T.plusSeconds(60))) {
+            accept(login("ingestion"), first, TOPIC, "{2}", at, later);
+        }
+        assertThat(jdbc.queryForObject(earliest, Timestamp.class).toInstant()).isEqualTo(T.minusSeconds(60));
+        assertThat(tenant.<Timestamp>read("first", scope -> scope.queryForObject(earliest, Timestamp.class)).toInstant())
+                .isEqualTo(T.minusSeconds(60));
+        assertThat(tenant.<List<?>>read("second", scope -> scope.queryForList(earliest))).isEmpty();
+        for (String sql : List.of("UPDATE ingestion_sources SET earliest_event_at = now()",
+                "UPDATE ingestion_sources SET earliest_event_at = NULL",
+                "UPDATE ingestion_sources SET earliest_event_at = '2020-01-01', customer_id = 'second'")) {
+            assertThatThrownBy(() -> jdbc.update(sql)).hasMessageContaining("Enrollment is immutable");
+        }
+        jdbc.update("UPDATE ingestion_sources SET retired_at = now()");
+    }
+
+    /** A backup does not know it, but the events that were read again do. */
+    @Test
+    void theOwnerCanWorkOutEarliestEventsFromStorage() {
+        source("first");
+        source("second");
+        event("same", "first", T, "source_id", "shop-first");
+        event("same", "second", Instant.now().plusSeconds(60), "source_id", "shop-second");
+        event("foreign", "second", T.minusSeconds(60), "source_id", "shop-first");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            jdbc.execute("SELECT refresh_earliest_events()");
+        }
+        assertThat(jdbc.queryForList("SELECT source_id FROM ingestion_sources WHERE earliest_event_at = ?::timestamptz",
+                String.class, T.toString())).containsExactly("shop-first");
+        assertThat(jdbc.queryForList("SELECT source_id FROM ingestion_sources WHERE earliest_event_at IS NULL",
+                String.class)).containsExactly("shop-second");
+    }
+
+    private byte[] source(String customer) {
+        insert("ingestion_sources", "source_id", "shop-" + customer, "customer_id", customer, "kind", "api", "approval_ref", "A");
+        return jdbc.queryForObject("SELECT sha256(convert_to(token, 'UTF8')) FROM issue_ingestion_credential(?)", byte[].class,
+                "shop-" + customer);
+    }
+
+    private void accept(byte[] credential, String topicId, String offsets) {
+        accept(login("ingestion"), credential, topicId, offsets, T, T.plusSeconds(10));
+    }
+
+    private static void accept(JdbcTemplate intake, byte[] credential, String topicId, String offsets, Instant earliest, Instant latest) {
+        intake.queryForObject("SELECT record_accepted_batch(?, 'audit-events', ?, 0, ?::bigint[], ?::timestamptz, ?::timestamptz)",
+                (row, i) -> true, credential, topicId, offsets, earliest == null ? null : earliest.toString(), latest.toString());
+    }
+
+    private long progress(String topicId, long next) {
+        return progress(login("enrichment"), topicId, next);
+    }
+
+    private static long progress(JdbcTemplate worker, String topicId, long next) {
+        return worker.queryForObject("SELECT record_processing_progress('audit-events', ?, 0, ?)", Long.class, topicId, next);
+    }
+
+    private long expired(long firstLeft, String at) {
+        return login("enrichment").queryForObject("SELECT record_expired_records('audit-events', ?, 0, ?, ?::timestamptz)",
+                Long.class, TOPIC, firstLeft, at);
+    }
+
+    private int sweep() {
+        return sweep(login("enrichment"), 100);
+    }
+
+    private static int sweep(JdbcTemplate worker, int size) {
+        return worker.queryForObject("SELECT settle_accepted_batches(?)", Integer.class, size);
+    }
+
+    private int setAside(String topicId, long offset, String customer, String event) {
+        return login("enrichment").update("""
+                INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, customer_id, event_id, broker_at)
+                VALUES ('enrichment', 'audit-events', ?, 0, ?, ?, ?, now()) ON CONFLICT DO NOTHING""", topicId, offset, customer, event);
+    }
+
+    private String outstanding(String customer) {
+        return outstanding(customer, T.minusSeconds(3600), T.plusSeconds(3600));
+    }
+
+    /** Pending, lost, and the seconds from T to the earliest of them. */
+    private String outstanding(String customer, Instant from, Instant to) {
+        return tenant.read(customer, (JdbcOperations scope) -> scope.queryForObject("""
+                SELECT pending || '/' || lost || ' ' || coalesce(extract(epoch FROM earliest - ?::timestamptz)::int::text, '-')
+                FROM outstanding_events(?::timestamptz, ?::timestamptz)""", String.class, T.toString(), from.toString(), to.toString()));
+    }
+
+    private List<Long> ledger() {
+        return jdbc.queryForList("SELECT id FROM accepted_batches", Long.class);
+    }
+
+    private List<String> interruptions() {
+        return jdbc.query("SELECT reason, to_at FROM processing_interruptions ORDER BY to_at",
+                (row, i) -> row.getString(1) + " " + row.getTimestamp(2).toInstant());
+    }
+
+    private static void refused(String why, Runnable read) {
+        assertThatThrownBy(read::run).as(why).rootCause().hasMessageContaining("no customer");
+    }
+
+    private static void assertState(String state, Runnable call) {
+        assertThatThrownBy(call::run).isInstanceOf(DataAccessException.class).rootCause()
+                .isInstanceOfSatisfying(SQLException.class, failure -> assertThat(failure.getSQLState()).isEqualTo(state));
+    }
+}

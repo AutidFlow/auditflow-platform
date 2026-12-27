@@ -129,12 +129,11 @@ class GuestAuthenticationTest extends DatabaseTest {
             insert("source_coverage", "customer_id", customer, "source_id", customer + "-db", "span", 1,
                     "claimed_from", now.minusSeconds(900), "covered_from", now.minusSeconds(900), "covered_to", now,
                     "opened_because", customer.equals(CUSTOMER) ? "FIRST_ENROLLMENT" : "RECORDING_OFF", "confirmed_at", now);
-            insert("set_aside_events", "consumer", "enrichment", "topic", "audit-events", "partition", 0,
+            insert("set_aside_events", "consumer", "enrichment", "topic", "audit-events", "topic_id", "a".repeat(22), "partition", 0,
                     "record_offset", customer.length(), "customer_id", customer, "event_id", "e-1",
                     "occurred_at", now.minusSeconds(120), "broker_at", now.minusSeconds(120));
         }
         event("e-1", CUSTOMER, now.minusSeconds(120), "controls", "SOC2:CC6.1");
-        insert("processing_confirmed", "through", now);
         insert("retention_horizon", "purged_before", now.minusSeconds(900));
 
         for (String view : List.of("analyst", "auditor")) {
