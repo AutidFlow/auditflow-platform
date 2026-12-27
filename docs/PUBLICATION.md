@@ -54,7 +54,7 @@ without the last commits, under a running worker.
 | Behind | It goes back to the stored offset. Events that are stored already count as replays. |
 | Behind the earliest retained record | It marks what the ledger has of those records as lost, logs an error and goes on with the earliest record. Only the reports of their customers become incomplete. If the ledger of that partition begins later than that, or was restored, it also records a `RECORDS_EXPIRED` interruption, and every report on a period up to the end of that UTC day is incomplete. |
 | Ahead, within the topic | It reads the records again. |
-| Of records that the topic no longer has, although they did not expire | The broker lost its log. The worker logs an error, holds every partition of that consumer, stores and confirms nothing, and `auditflow.enrichment.log.lost` counts up. The database remembers it until the owner accepts the loss. See [below](#a-raw-topic-that-lost-its-log). |
+| Of records that the topic no longer has, although they did not expire | The broker lost its log. The worker logs an error, holds every partition of the topic, stores and confirms nothing, and `auditflow.enrichment.log.lost` counts up. The database remembers it until the owner accepts the loss. See [below](#a-raw-topic-that-lost-its-log). |
 | Of a topic with another ID | It holds in the same way, and `auditflow.enrichment.topic.replaced` counts up. Another topic took this name. See [below](#a-recreated-raw-topic). |
 
 The first start on V19 finds no rows. It reads the retained raw topic once more,
@@ -62,7 +62,7 @@ up to seven days by default. Stored events count as replays, and records that
 were set aside before get a second dead letter and their first receipt. If
 anything in a partition has expired by then, this also records a
 `RECORDS_EXPIRED` interruption, because nothing shows that it was stored or whose it was.
-Reports on periods up to that time stay incomplete.
+Reports on periods up to the end of that UTC day stay incomplete.
 
 An unavailable database holds the offset for as long as it lasts. No event
 is set aside for it, however many retries pass. Neither is one for a write

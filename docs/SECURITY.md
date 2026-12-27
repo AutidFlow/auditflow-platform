@@ -348,8 +348,8 @@ can make the measured lag exceed the target.
 A body has 20 seconds to arrive (`audit.ingestion.body-timeout`), and ten
 between two pieces of it. An event request that takes longer gets 503. The
 rest of a refused body is still read, so that its sender sees the answer, but
-that never takes the last tenth of the threads. Beyond it, and after the same
-20 seconds, the connection is closed. Nothing limits how many connections one
+that never takes the last tenth of the threads. Beyond it, after 8 MB more, or
+after the same 20 seconds, the connection is closed. Nothing limits how many connections one
 address opens. Do that at the load balancer.
 
 If no sample is available, or the last one is over ten seconds old, intake

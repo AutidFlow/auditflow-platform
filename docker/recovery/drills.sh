@@ -139,12 +139,16 @@ drill_stop() {
 # A period that is complete for load-02. Drill 5 sends an event from it.
 quiet_from='' quiet_at='' quiet_to=''
 drill_checkpoint() {
-  local from at to started missing
+  local from closed at to started missing
   echo 'Drill 2. One customer loses the checkpoint of its collector.'
   from=$(moment)
   loader drill.mjs remember
   compose stop collector-agent
   activity checkpoint_1
+  # The gap will reach into this period. For the other two it is closed and settled before the loss.
+  closed=$(moment)
+  loader drill.mjs wait "$from" "$closed" load-01=UNVERIFIED load-02=COMPLETE load-03=UNVERIFIED
+  loader drill.mjs keep checkpoint "$from" "$closed" load-02 load-03
   at=$(moment)
   compose run --rm --no-deps -T --entrypoint rm collector-agent /data/enrolled.checkpoint
   started=$SECONDS
@@ -153,6 +157,7 @@ drill_checkpoint() {
   to=$(moment)
   covered_past "$to"
   quiet_from=$from quiet_at=$at quiet_to=$to
+  loader drill.mjs wait "$from" "$closed" load-01=INCOMPLETE:CHECKPOINT_LOST load-02=COMPLETE load-03=UNVERIFIED
   open_sources checkpoint load-01 load-03
   loader drill.mjs send checkpoint shared-checkpoint "$at" load-01 load-03
   loader drill.mjs wait "$from" "$to" load-01=INCOMPLETE:CHECKPOINT_LOST load-02=COMPLETE load-03=UNVERIFIED
@@ -162,16 +167,21 @@ drill_checkpoint() {
   loader drill.mjs measured checkpoint $((SECONDS-started)) "$missing of 2 logged statements lost"
   loader drill.mjs replayed load-01
   loader drill.mjs pairs checkpoint "$from" "$to" load-01=INCOMPLETE:CHECKPOINT_LOST load-02=COMPLETE load-03=UNVERIFIED
+  loader drill.mjs same checkpoint "$from" "$closed" load-02 load-03
   close_sources
 }
 
 drill_log() {
-  local from at to started
+  local from closed at to started
   echo 'Drill 3. The log of one database is replaced.'
   from=$(moment)
   compose stop collector-load-02
   activity log_1
   lost+=' load-02:log_1_b'
+  # As in drill 2
+  closed=$(moment)
+  loader drill.mjs wait "$from" "$closed" load-01=COMPLETE load-02=UNVERIFIED load-03=UNVERIFIED
+  loader drill.mjs keep log "$from" "$closed" load-01 load-03
   mysql_owner mysql-load-02 <<'SQL'
 CREATE TABLE next_general_log LIKE general_log;
 RENAME TABLE general_log TO old_general_log, next_general_log TO general_log;
@@ -182,12 +192,14 @@ SQL
   collector_start collector-load-02 mysql-load-02
   to=$(moment)
   covered_past "$to"
+  loader drill.mjs wait "$from" "$closed" load-01=COMPLETE load-02=INCOMPLETE:LOG_REPLACED load-03=UNVERIFIED
   open_sources log load-02 load-03
   loader drill.mjs send log shared-log "$at" load-02 load-03
   loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE:LOG_REPLACED load-03=UNVERIFIED
   settle 'Replaced log'
   loader drill.mjs measured log $((SECONDS-started)) '1 of 2 logged statements lost with the old log'
   loader drill.mjs pairs log "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE:LOG_REPLACED load-03=UNVERIFIED
+  loader drill.mjs same log "$from" "$closed" load-01 load-03
   close_sources
 }
 
@@ -205,6 +217,8 @@ drill_set_aside() {
   to=$(moment)
   covered_past "$to"
   open_sources aside load-01 load-02 load-03
+  loader drill.mjs wait "$from" "$to" load-02=COMPLETE
+  loader drill.mjs keep unalerted "$from" "$to" load-02
   # The outbox takes no alert that Postgres refuses. Only the owner of this
   # disposable database can add another reason to refuse one.
   db -q <<'SQL'
@@ -221,6 +235,9 @@ SQL
   db -q -c 'DROP TRIGGER drill_refusal ON alert_history; DROP FUNCTION drill_refusal()'
   alerting=1 unalerted=1
   settle 'Event without its alert'
+  loader drill.mjs same unalerted "$from" "$to" load-02
+  loader drill.mjs wait "$from" "$to" load-01=UNVERIFIED load-03=UNVERIFIED
+  loader drill.mjs keep aside "$from" "$to" load-01 load-03
   compose stop s3
   loader drill.mjs send aside shared-aside "$at" load-02
   wait_for_state 'enrichment receipt' "count(*)=1 FROM set_aside_events
@@ -229,6 +246,7 @@ SQL
   settle 'Set-aside events'
   loader drill.mjs wait "$from" "$to" load-01=UNVERIFIED load-02=INCOMPLETE:setAside=1 load-03=UNVERIFIED
   loader drill.mjs pairs set-aside "$from" "$to" load-01=UNVERIFIED load-02=INCOMPLETE:setAside=1 load-03=UNVERIFIED
+  loader drill.mjs same aside "$from" "$to" load-01 load-03
   loader drill.mjs remember
   started=$SECONDS
   compose up -d --no-build --no-deps --pull never --wait --wait-timeout 60 s3
@@ -240,6 +258,8 @@ SQL
   loader drill.mjs wait "$from" "$to" load-01=UNVERIFIED load-02=UNVERIFIED load-03=UNVERIFIED
   settle 'Replayed customer'
   loader drill.mjs unchanged load-01 load-03
+  loader drill.mjs same aside "$from" "$to" load-01 load-03
+  loader drill.mjs keep replayed "$from" "$to" load-02
   loader drill.mjs remember
   [[ $(replay_customer --customer=load-02 --consumer=alerting) == 'Dry run: replayable=0 refused=0. Add --execute to republish.' ]]
   [[ $(replay_customer --customer=load-01 --consumer=alerting) == 'Dry run: replayable=1 refused=0. Add --execute to republish.' ]]
@@ -249,6 +269,9 @@ SQL
   loader drill.mjs unchanged load-02 load-03
   loader drill.mjs measured set-aside $((SECONDS-started)) '1 event stored and 1 alert raised after a replay'
   loader drill.mjs pairs replayed "$from" "$to" load-01=UNVERIFIED load-02=UNVERIFIED load-03=UNVERIFIED
+  # An alert is in no report, so this holds for its own customer too
+  loader drill.mjs same aside "$from" "$to" load-01 load-03
+  loader drill.mjs same replayed "$from" "$to" load-02
   close_sources
 }
 
