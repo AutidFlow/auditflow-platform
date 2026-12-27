@@ -97,6 +97,7 @@ At the first enrollment, without a checkpoint and after an upgrade the collector
 - A session that left the log before the oldest row that is still there. MySQL 9 records a change of the setting in `performance_schema.variables_info`, so there this shows until the next restart. Restart an older server right before enrolling it.
 - A routine, trigger or event that existed before the oldest row, or that builds the statement from parts or reads it from a table, so that its text does not name `sql_log_off`. Search `information_schema.routines`, `triggers` and `events` before enrollment, and restrict `CREATE ROUTINE`, `TRIGGER` and `EVENT` afterwards.
 - With `log_raw`, a routine, trigger or event behind another statement, if the words that define it come after the 16 MB that the log keeps or after what the collector can read with certainty. Such a statement ends coverage, but only until the next restart. Search again before that restart.
+- A name with an accent, such as `sql_lög_off`, in a statement that is longer than the collector reads and not valid UTF-8, if it comes after the part that the collector reads and that part is harmless. A large picture looks the same.
 
 [The runbooks](RECOVERY.md) say what to do about each of these gaps. None of them closes one.
 
@@ -110,11 +111,11 @@ What an application stores, searches for or reads ends nothing, whatever its use
 That holds only if it is certain how MySQL reads the statement and if no procedure can get the text from it. These end coverage if they name the setting, even in a string:
 
 - `CALL`, as in `CALL add_note('...')`. A procedure can run the text that it is given, as `sys.execute_prepared_stmt` does, and MySQL logs only the call. Store what users type with an `INSERT` instead.
-- one that puts anything in a user variable, with `SET @note = '...'`, `SELECT ... INTO @note` or `@note := ...`. A procedure can read the variable later.
+- one that has a user variable in it, as in `SET @note = '...'`, `SELECT ... INTO @note` or `@note := ...`. A procedure can run what the variable holds.
 - one with a comment that only some servers run, `/*! ... */` or `/*M! ... */`, outside of strings
 - one that is a `SET`, `CREATE` or `ALTER`, or has an `@` or a semicolon that something follows, also in a string, if the end of a string or name depends on the session: a backslash before a quote, or a character that is not ASCII before a backtick or before a backslash and a quote. If an application writes a quote as `\'`, a user who types a quote, a semicolon or `@`, and the name of the setting can therefore end coverage. Let the driver send parameters or double the quotes.
 
-MySQL ignores accents in the name, so `sql_lög_off` counts as well. In a statement that is longer than the collector reads and not valid UTF-8, nobody can search for such a spelling. It ends coverage unless the part that the collector reads consists of harmless statements, such as an `INSERT` with a picture. With `log_raw`, a statement hidden behind such a beginning is not seen.
+MySQL ignores accents in the name, so `sql_lög_off` counts as well. In a statement that is longer than the collector reads and not valid UTF-8, nobody can search for such a spelling. It ends coverage unless the part that the collector reads consists of harmless statements, such as an `INSERT` with a picture.
 
 ## Check event attribution
 

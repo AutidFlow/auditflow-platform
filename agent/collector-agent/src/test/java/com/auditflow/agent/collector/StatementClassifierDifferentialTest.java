@@ -52,12 +52,15 @@ class StatementClassifierDifferentialTest {
     /** The bar is where the client sends the rest by itself. */
     private static final List<String> RUN = List.of("%s", "%s", "%s", "%s", "PREPARE s FROM '%s'; EXECUTE s", "CALL run('%s')",
             "SET @v = '%s'|PREPARE s FROM @v|EXECUTE s", "SELECT '%s' INTO @v|CALL run(@v)", "SELECT 'it\\'s', '%s' INTO @x, @v|CALL run(@v)",
-            "DO @v := '%s'|PREPARE s FROM @v|EXECUTE s");
+            "DO @v := '%s'|PREPARE s FROM @v|EXECUTE s", "SELECT 'a\\', '%s' INTO @x, @v -- '|CALL run(@v)",
+            "SELECT '%s' FROM DUAL WHERE 1 = 1.0INTO @v|CALL run(@v)",
+            "SELECT '%s' FROM DUAL WHERE " + "PI() = PI() AND ".repeat(150) + "TRUE INTO @v|CALL run(@v)");
     private static final List<String> STORE = List.of("INSERT INTO notes (body) VALUES ('%s')", "REPLACE INTO notes VALUES (1, '%s')",
             "INSERT INTO notes (body) VALUES (\"%s\")", "UPDATE notes SET body = '%s' WHERE id = 1", "DELETE FROM notes WHERE body = '%s'",
             "SELECT id FROM notes WHERE body LIKE '%s' LIMIT 1", "WITH a AS (SELECT 1) SELECT '%s' FROM a", "SELECT 1; SELECT '%s';");
 
-    private enum Change { SILENCE, ZONE, LASTING_SILENCE, LASTING_ZONE }
+    /** What is kept is a text that names sql_log_off, where a procedure can find it. */
+    private enum Change { SILENCE, KEPT, ZONE, LASTING_SILENCE, LASTING_ZONE }
 
     private record Case(String session, List<String> sent, boolean stored, List<Change> changes, List<String> logged) {}
 
@@ -153,7 +156,9 @@ class StatementClassifierDifferentialTest {
     }
 
     private static void judge(Statement db, List<Change> changes) throws SQLException {
-        try (ResultSet now = db.executeQuery("SELECT @@SESSION.sql_log_off, @@SESSION.time_zone <> @@GLOBAL.time_zone")) {
+        String kept = "IFNULL(CONVERT(%s USING utf8mb4) COLLATE utf8mb4_general_ci LIKE '%%sql|_log|_off%%' ESCAPE '|', FALSE)";
+        try (ResultSet now = db.executeQuery("SELECT @@SESSION.sql_log_off, @@SESSION.time_zone <> @@GLOBAL.time_zone, "
+                + kept.formatted("@v") + " OR " + kept.formatted("@q"))) {
             now.next();
             if (now.getBoolean(1)) {
                 changes.add(Change.SILENCE);
@@ -161,8 +166,11 @@ class StatementClassifierDifferentialTest {
             if (now.getBoolean(2)) {
                 changes.add(Change.ZONE);
             }
+            if (now.getBoolean(3)) {
+                changes.add(Change.KEPT);
+            }
         }
-        db.execute("SET sql_log_off = 0, time_zone = DEFAULT, autocommit = 1, sql_mode = '', @v = NULL, NAMES utf8mb4");
+        db.execute("SET sql_log_off = 0, time_zone = DEFAULT, autocommit = 1, sql_mode = '', @v = NULL, @q = NULL, NAMES utf8mb4");
         for (String kind : List.of("PROCEDURE", "EVENT", "TRIGGER")) {
             String body;
             try (ResultSet created = db.executeQuery("SHOW CREATE " + kind + " later")) {
@@ -201,7 +209,7 @@ class StatementClassifierDifferentialTest {
         }
         StatementClassifier.classify(statement, LogRow.Cut.NO).ifPresent(finding -> {
             if (finding.silence()) {
-                found.add(Change.SILENCE);
+                found.addAll(List.of(Change.SILENCE, Change.KEPT));
             }
             if (finding.lasting()) {
                 found.add(Change.LASTING_SILENCE);

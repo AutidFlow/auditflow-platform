@@ -120,6 +120,7 @@ class MySqlGeneralLogCollectorTest {
                 "CALL sys.execute_prepared_stmt('SET sql_log_off=1')", "SET @v = 'SET sql_log_off=1'", "SELECT 'SET sql_log_off=1' INTO @v",
                 "SELECT 1, 'SET sql_log_off=1' INTO @a, @v FROM t", "SELECT id, @v := 'SET sql_log_off=1' FROM t",
                 "INSERT INTO t SELECT @v:='SET sql_log_off=1'", "SELECT 'it\\'s', 'SET sql_log_off=1' INTO @a, @v",
+                "SELECT 1.0INTO @v FROM t WHERE a = 'sql_log_off'", "SELECT " + "a.b, ".repeat(900) + "@v := 'SET sql_log_off=1'",
                 "SET @a = 1" + ", @a = 1".repeat(400) + ", sql_log_off = 1", "SELECT " + "1, ".repeat(900) + "1; SET sql_log_off=1")) {
             var finding = StatementClassifier.classify(statement, Cut.NO).orElseThrow();
             assertThat(finding.silence()).as(statement).isTrue();
@@ -138,7 +139,7 @@ class MySqlGeneralLogCollectorTest {
     /** Otherwise anybody who fills in a form could end the coverage of a customer. */
     @Test
     void whatAnApplicationStoresAboutSqlLogOffIsHarmless() {
-        String typed = "a 'CREATE PROCEDURE p() SET sql_log_off=1; -- /*!99999 x */ \u00e9";
+        String typed = "ana@example.com, 'CREATE PROCEDURE p() SET sql_log_off=1; -- /*!99999 x */ \u00e9";
         String quoted = "'" + typed.replace("'", "''") + "'";
         for (String statement : List.of("INSERT INTO notes (body) VALUES (" + quoted + ")", "UPDATE t SET note = " + quoted + ";",
                 "INSERT INTO notes VALUES " + ("(1, " + quoted + "), ").repeat(500) + "(1, '')",
@@ -155,6 +156,23 @@ class MySqlGeneralLogCollectorTest {
         }
         assertThat(StatementClassifier.classify("SHOW VARIABLES LIKE 'sql_log_off'", Cut.NO)).isEmpty();
         assertThat(StatementClassifier.classify("SELECT @@sql_log_off", Cut.NO)).isEmpty();
+    }
+
+    /** The start of a long statement in another character set. MySQL cannot search the rest for a name with accents. */
+    @Test
+    void theStartOfAStatementThatNobodyCanReadIsHarmlessUnlessItShowsAnAttempt() {
+        String typed = "ana@example.com, 'it''s \ufffd'; SET".replace("'", "''");
+        String picture = "\ufffdPNG\\'; @a := \ufffd\\\\\\'; SET \ufffd_\ufffd, @\\0";
+        for (String start : List.of("INSERT INTO notes VALUES " + ("(1, '" + typed + "'), ").repeat(500) + "(1, '\ufffd",
+                "INSERT INTO pictures VALUES (_binary'" + picture.repeat(500), "UPDATE pictures SET data = '" + picture)) {
+            assertThat(StatementClassifier.startsHarmless(start)).as(start).isTrue();
+        }
+        for (String start : List.of("SET @padding = '\ufffd", "INSERT INTO notes VALUES ('a'); ", "/*M! SELECT */ 1, '\ufffd",
+                "SELECT 'a\\'; SET sql_l\ufffdg_off = 1 -- '", "SELECT 'a\\', 'sql_l\ufffdg_off' INTO @x, @v -- '",
+                "SELECT 'a\\'; SET t\ufffdme_zone = 1 -- '", "SELECT 1 AS `\ufffd``; SET sql_l\ufffdg_off = 1 -- `",
+                "SELECT " + "a.b, ".repeat(900) + "'\ufffd' INTO @v; SELECT '")) {
+            assertThat(StatementClassifier.startsHarmless(start)).as(start).isFalse();
+        }
     }
 
     /** Everything after the quote is a string to {@link com.auditflow.common.sql.SqlRedactor}, and code to MySQL. */

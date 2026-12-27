@@ -1536,7 +1536,7 @@ class CoverageTest {
             "true  | false | SET @padding = '%s', sql_l\u00f6g_off = 1",
             "true  | false | SET @padding = '%s', t\u00eeme_zone = '-03:00'",
             "true  | true  | CREATE PROCEDURE shop.leave() SET @padding = '%s', sql_l\u00f6g_off = 1",
-            "false | false | INSERT INTO shop.pictures VALUES (_binary'\u00ff\\'; CREATE EVENT; SET \u00f6 %s')"})
+            "false | false | INSERT INTO shop.pictures VALUES (_binary'\u00ff\\'; CREATE EVENT; SET @a \u00f6 %s')"})
     void aLongStatementThatNobodyCanReadIsHarmlessOnlyIfItsStartIs(boolean hidden, boolean lasting, String statement) throws Exception {
         acme.poll();
         try (var db = DriverManager.getConnection(acme.root.getUrl() + "?characterEncoding=ISO-8859-1", "agent", "read-only");

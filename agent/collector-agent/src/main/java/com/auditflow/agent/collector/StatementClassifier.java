@@ -116,8 +116,8 @@ final class StatementClassifier {
             "ANALYZE BEGIN CHECK CHECKSUM COMMIT DELETE DESC DESCRIBE DO DROP EXPLAIN FLUSH GRANT HANDLER HELP INSERT KILL "
             + "LOAD LOCK OPTIMIZE RELEASE RENAME REPAIR REPLACE REVOKE ROLLBACK SAVEPOINT SELECT SHOW START TABLE TRUNCATE "
             + "UNLOCK UPDATE USE VALUES WITH").split(" "));
-    /** A procedure can run what is in a variable. SET is not harmless anyway. */
-    private static final Pattern KEEPS_IN_VARIABLE = Pattern.compile(":=|\\bINTO ?@", Pattern.CASE_INSENSITIVE);
+    /** It can keep a text that a procedure runs later. */
+    private static final Pattern USER_VARIABLE = Pattern.compile("(?<!@)@(?!@)");
     /**
      * What ends in another place for the server than for {@link SqlRedactor}. In some character sets a space is not
      * ASCII, and a quote or backslash can be the second half of the character before it.
@@ -164,7 +164,7 @@ final class StatementClassifier {
         var redaction = SqlRedactor.MYSQL.inspect(statement);
         String query = redaction.query();
         boolean executable = redaction.executableComment();
-        boolean bounded = !redaction.ambiguousQuote() && !executable && !OTHER_BOUNDARY.matcher(statement).find();
+        boolean bounded = isBounded(redaction, statement);
         // Whether a backslash can end a string is up to the session. The
         // redactor cannot know, and a "?" it leaves may then stand for code.
         boolean certain = bounded && statement.indexOf('\\') < 0;
@@ -203,6 +203,11 @@ final class StatementClassifier {
                 query.isEmpty() ? null : query, silence, lasting, defines));
     }
 
+    /** Whether it is certain where the strings and comments of a statement end. */
+    private static boolean isBounded(SqlRedactor.Redaction redaction, String statement) {
+        return !redaction.ambiguousQuote() && !redaction.executableComment() && !OTHER_BOUNDARY.matcher(statement).find();
+    }
+
     /** Whether a whole statement can set a time zone. Drivers ask for it, and the time zone tables have longer names. */
     static boolean canSetTimeZone(String statement) {
         return TIME_ZONE.matcher(statement).find() && SET.matcher(statement).find();
@@ -233,17 +238,21 @@ final class StatementClassifier {
     }
 
     /**
-     * Whether what is visible of a long statement shows no sign of leaving the log. MySQL cannot search one in another
-     * character set for a name with accents, and most of those are a picture that somebody stores.
+     * Whether what is visible of a long statement shows no sign of leaving the log or of setting a time zone. MySQL
+     * cannot search one in another character set for a name with accents. Most of those store a picture, which can have
+     * any character in it, so where a string ends matters only if a name is visible.
      */
     static boolean startsHarmless(String visible) {
-        return !SqlRedactor.MYSQL.inspect(visible).executableComment()
-                && !SqlRedactor.MYSQL.anyStatement(visible, redacted -> canSilence(redacted, false));
+        var redaction = SqlRedactor.MYSQL.inspect(visible);
+        boolean names = SILENCE.matcher(visible).find() || TIME_ZONE.matcher(visible).find();
+        return !redaction.executableComment()
+                && !SqlRedactor.MYSQL.anyStatement(visible, redacted -> canSilence(redacted, false))
+                && (!names || provenHarmless(visible, isBounded(redaction, visible), false));
     }
 
     private static boolean canSilence(String redacted, boolean bounded) {
         String code = redacted.replaceAll("`[^`]*`", "`");
-        return CANNOT_SILENCE.contains(verb(code, false)) ? KEEPS_IN_VARIABLE.matcher(code).find()
+        return CANNOT_SILENCE.contains(verb(code, false)) ? USER_VARIABLE.matcher(code).find()
                 : !bounded || !CANNOT_ACT_LATER.matcher(code).find();
     }
 
