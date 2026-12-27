@@ -53,6 +53,8 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -434,6 +436,14 @@ class CoverageTest {
             db.execute("SELECT 1 AS " + alias);
         }
 
+        /** @return when it really was */
+        Instant runIn(String zone, String alias) {
+            db.execute("SET time_zone = '" + zone + "'");
+            run(alias);
+            db.execute("SET time_zone = '+00:00'");
+            return now();
+        }
+
         /** By the clock that dates the rows of the log. */
         Instant now() {
             BigDecimal seconds = db.queryForObject("SELECT UNIX_TIMESTAMP(NOW(6))", BigDecimal.class);
@@ -754,20 +764,153 @@ class CoverageTest {
     @Test
     void aRefusedEventWithAMisleadingTimeNeitherHidesNorStopsAnything() throws Exception {
         acme.poll();
-        acme.db.execute("SET time_zone = '-05:00'");
-        acme.run("refuse_me");
-        acme.db.execute("SET time_zone = '+00:00'");
-        Instant actual = acme.now();
+        Instant actual = acme.runIn("-05:00", "refuse_me");
         assertThat(acme.poll()).isTrue();
-        assertGap(acme.spans(), 1, "EVENTS_REFUSED", actual.minus(Duration.ofHours(4)), acme.spans().get(0).to);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "TIMES_UNCERTAIN", "EVENTS_REFUSED");
+        assertGap(acme.spans(), 1, "TIMES_UNCERTAIN", actual, actual);
+        assertGap(acme.spans(), 2, "EVENTS_REFUSED", actual.minus(Duration.ofHours(4)), actual);
 
-        acme.db.execute("SET time_zone = '+05:00'");
-        acme.run("refuse_me");
-        acme.db.execute("SET time_zone = '+00:00'");
-        actual = acme.now();
+        actual = acme.runIn("+05:00", "refuse_me");
         assertThat(acme.poll()).as("no waiting until that time comes").isTrue();
+        assertGap(acme.spans(), 1, "TIMES_UNCERTAIN", actual, actual);
         assertGap(acme.spans(), 2, "EVENTS_REFUSED", actual, actual);
+        for (int i = 0; i < 3; i++) {
+            acme.runIn("-05:00", "refuse_me");
+            acme.poll();
+        }
+        assertThat(acme.spans()).as("nothing was proven in between, so it is still one gap").hasSize(3);
+
+        acme.run("on_time");
+        acme.poll();
+        assertThat(acme.spans().get(2).to).isAfterOrEqualTo(acme.received("on_time").get(0).at);
         assertThat(acme.spans()).hasSize(3);
+    }
+
+    /** The event is in a report on another period. The one in which it happened must not look whole without it. */
+    @ParameterizedTest
+    @ValueSource(strings = {"-13:59", "-00:01", "+00:01", "+14:00"})
+    void aRowWithTheTimeOfAnotherZoneIsAGapWhereItWasWritten(String zone) throws Exception {
+        acme.poll();
+        beta.poll();
+        Instant proven = acme.spans().get(0).to;
+        acme.run("on_time");
+        Instant written = acme.runIn(zone, "elsewhere_marker");
+        loseAnswer = true;
+        assertThat(acme.poll()).isFalse();
+        loseAnswer = false;
+        assertThat(acme.poll()).isTrue();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "TIMES_UNCERTAIN");
+        assertGap(acme.spans(), 1, "TIMES_UNCERTAIN", proven, written);
+        assertThat(Duration.between(acme.received("elsewhere_marker").get(0).at, written).abs())
+                .as("the time of the event stays as it is").isGreaterThan(Duration.ofSeconds(55));
+        assertThat(acme.received("elsewhere_marker")).extracting(Delivered::id).containsOnly(acme.received("elsewhere_marker").get(0).id);
+
+        written = acme.runIn(zone, "elsewhere_again");
+        acme.poll();
+        assertThat(acme.spans()).hasSize(2);
+        assertGap(acme.spans(), 1, "TIMES_UNCERTAIN", proven, written);
+        acme.run("after_marker");
+        acme.poll();
+        beta.poll();
+        assertThat(acme.spans()).hasSize(2);
+        assertThat(acme.spans().get(1).to).isAfterOrEqualTo(acme.received("after_marker").get(0).at);
+        assertThat(beta.reasons()).containsExactly("FIRST_ENROLLMENT");
+    }
+
+    /** Then nothing on the page shows it, because all the rows after it come later. */
+    @Test
+    void aMisdatedRowIsComparedWithTheRowsFromBeforeARestart() {
+        acme.poll();
+        Instant written = acme.runIn("-00:01", "elsewhere_marker");
+        acme.restart();
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "TIMES_UNCERTAIN");
+        assertGap(acme.spans(), 1, "TIMES_UNCERTAIN", written, written);
+    }
+
+    @Test
+    void aMisdatedRowInABacklogIsInsideTheGap() {
+        acme.restart(Duration.ZERO, 5);
+        acme.poll();
+        Instant proven = acme.spans().get(0).to;
+        for (int i = 0; i < 20; i++) {
+            acme.run("backlog_marker");
+        }
+        Instant written = acme.runIn("-05:00", "elsewhere_marker");
+        for (int i = 0; i < 20; i++) {
+            acme.run("backlog_marker");
+        }
+        acme.poll();
+        acme.poll();
+        assertThat(acme.received("backlog_marker")).hasSize(40);
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "TIMES_UNCERTAIN");
+        assertGap(acme.spans(), 1, "TIMES_UNCERTAIN", proven, written);
+    }
+
+    /** What these rows say is wrong by hours for a reader in UTC, and right for one with the zone of the server. */
+    @Test
+    void aServerAndSessionsInOneZoneOfTheirOwnAreInOrder() {
+        acme.db.execute("SET GLOBAL time_zone = '+05:00'");
+        try {
+            acme.disconnect();
+            acme.connect();
+            acme.db.execute("SET time_zone = DEFAULT");
+            acme.restart();
+            acme.poll();
+            for (int i = 0; i < 3; i++) {
+                acme.run("local_marker");
+                acme.poll();
+            }
+            assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
+            assertThat(acme.spans().get(0).to).isAfterOrEqualTo(acme.received("local_marker").get(2).at);
+        } finally {
+            acme.db.execute("SET GLOBAL time_zone = DEFAULT");
+        }
+    }
+
+    /** Sessions take the time of a row before they wait for each other to write it. */
+    @Test
+    void theRowsOfBusySessionsAreNearlyInOrder() throws Exception {
+        acme.poll();
+        Instant end = Instant.now().plusSeconds(12);
+        var sessions = Executors.newFixedThreadPool(12);
+        try {
+            List<Future<?>> work = new ArrayList<>();
+            for (int i = 0; i < 12; i++) {
+                String statement = i < 3 ? "SELECT LENGTH('" + "x".repeat(4 << 20) + "')" : "SELECT 1 AS busy_marker";
+                int pause = i < 3 ? 1000 : 5;
+                work.add(sessions.submit(() -> {
+                    var session = connection(ACME_SERVER, "root", "test");
+                    try {
+                        while (Instant.now().isBefore(end)) {
+                            new JdbcTemplate(session).execute(statement);
+                            Thread.sleep(pause);
+                        }
+                    } finally {
+                        session.destroy();
+                    }
+                    return null;
+                }));
+            }
+            while (Instant.now().isBefore(end)) {
+                acme.poll();
+            }
+            for (Future<?> each : work) {
+                each.get();
+            }
+        } finally {
+            sessions.shutdownNow();
+        }
+        double[] behind = {0, 0};
+        acme.db.query("SELECT UNIX_TIMESTAMP(event_time) FROM mysql.general_log", row -> {
+            behind[0] = Math.max(behind[0], row.getDouble(1));
+            behind[1] = Math.max(behind[1], behind[0] - row.getDouble(1));
+        });
+        assertThat(behind[1]).as("seconds, of the 30 that are allowed").isLessThan(5);
+        for (int i = 0; i < 40 && acme.poll(); i++) {
+            Thread.yield();
+        }
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
     }
 
     @Test
@@ -811,9 +954,7 @@ class CoverageTest {
         acme.poll();
         ledger.update("UPDATE source_coverage SET covered_from = covered_from - interval '1 hour', "
                 + "claimed_from = claimed_from - interval '1 hour', covered_to = covered_to - interval '1 hour'");
-        acme.db.execute("SET time_zone = '-05:00'");
         acme.run("refuse_me");
-        acme.db.execute("SET time_zone = '+00:00'");
         acme.poll();
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LEDGER_BEHIND", "EVENTS_REFUSED");
     }
@@ -1028,7 +1169,7 @@ class CoverageTest {
             acme.restart();
             acme.poll();
             acme.poll();
-            assertThat(acme.reasons()).endsWith("CHECKPOINT_LOST", "RECORDING_OFF");
+            assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF", "CHECKPOINT_LOST");
             assertThat(acme.spans()).last().satisfies(span -> assertThat(span.to).isEqualTo(span.from));
         } finally {
             acme.restartServer();
@@ -1074,17 +1215,16 @@ class CoverageTest {
         assertThat(acme.spans().get(0).to).isEqualTo(proven);
         assertThat(acme.spans().stream().skip(1)).as("nothing is covered").allSatisfy(span ->
                 assertThat(span.to).isEqualTo(span.from));
-        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF", "LOG_REPLACED",
-                "RECORDING_OFF", "EVENTS_REFUSED");
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF", "LOG_REPLACED", "EVENTS_REFUSED");
 
         acme.restartServer();
         Instant up = acme.now();
         acme.poll();
         acme.run("after_restart");
         acme.poll();
-        assertThat(acme.reasons()).hasSize(6);
-        assertGap(acme.spans(), 5, "RECORDING_OFF", hidden, up);
-        assertThat(acme.spans().get(5).to).isAfterOrEqualTo(acme.received("after_restart").get(0).at);
+        assertThat(acme.reasons()).hasSize(4);
+        assertGap(acme.spans(), 1, "RECORDING_OFF", hidden, up);
+        assertThat(acme.spans().get(3).to).isAfterOrEqualTo(acme.received("after_restart").get(0).at);
     }
 
     /** What a routine does is not in the log, and a restart does not remove it. */
@@ -1161,6 +1301,9 @@ class CoverageTest {
     @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
             "15 | false | SET @padding = '%s', SESSION SQL_Log_Off = 1",
             "15 | true  | create /* TABLE %s */ Procedure shop.leave() SET Sql_Log_Off = 1",
+            "16 | true  | CREATE /* TABLE %s */ PROCEDURE shop.leave() SET sql_log_off = 1",
+            "16 | true  | /* %s */ CREATE PROCEDURE shop.leave() SET sql_log_off = 1",
+            "16 | false | CREATE TABLE shop.wide (a INT COMMENT '%s')",
             "16 | false | INSERT INTO shop.notes (created_at, event_id) VALUES ('%s')",
             "16 | true  | CREATE EVENT shop.leave ON SCHEDULE EVERY 1 DAY COMMENT '%s' DO SET sql_log_off = 1"})
     void aLongStatementThatCanHideAnAttemptEndsCoverage(int megabytes, boolean lasting, String statement) throws Exception {
@@ -1261,6 +1404,33 @@ class CoverageTest {
         acme.restart();
         acme.poll();
         assertThat(acme.received("far_marker")).hasSize(1);
+    }
+
+    /**
+     * The first loss moved the confirmed time to the restart, with most of the backlog still to deliver. A replay from
+     * there cannot find the rest, but a look-back can, although the registry knows the source.
+     */
+    @Test
+    void aLookbackReachesFurtherBackThanTheReplayAfterALoss() throws Exception {
+        acme.poll();
+        Files.delete(acme.checkpoint);
+        acme.logWith("NOW(6) - INTERVAL 3 DAY", "SELECT 1 AS older_marker");
+        acme.restart();
+        acme.poll();
+        assertThat(acme.received("older_marker")).isEmpty();
+
+        Files.delete(acme.checkpoint);
+        acme.restart(Duration.ofDays(4), 500);
+        acme.poll();
+        acme.poll();
+        assertThat(acme.received("older_marker")).hasSize(1);
+        assertThat(acme.reasons()).as("the time of the losses stays a gap").containsExactly("FIRST_ENROLLMENT", "CHECKPOINT_LOST");
+
+        Files.delete(acme.checkpoint);
+        acme.logWith("NOW(6) - INTERVAL 27 HOUR", "SELECT 1 AS far_marker");
+        acme.restart(Duration.ofHours(1), 500);
+        acme.poll();
+        assertThat(acme.received("far_marker")).as("a short one does not shorten the replay").hasSize(1);
     }
 
     @Test

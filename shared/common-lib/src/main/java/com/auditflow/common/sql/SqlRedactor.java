@@ -1,6 +1,7 @@
 package com.auditflow.common.sql;
 
 import java.util.Arrays;
+import java.util.function.Predicate;
 
 /**
  * Keeps the shape of a SQL statement and removes the data in it.
@@ -65,17 +66,38 @@ public enum SqlRedactor {
         if (sql == null) {
             return new Redaction(null, false);
         }
+        Reading reading = read(sql);
+        return new Redaction(render(sql, reading.kinds, 0, sql.length()), reading.ambiguousQuote);
+    }
+
+    private Reading read(String sql) {
         Reading reading = new Reading(sql, this == ANY);
-        boolean ambiguousQuote = reading.ambiguousQuote;
         if (this == ANY && (sql.indexOf('$') >= 0 || sql.contains("/*") || sql.indexOf('`') >= 0)) {
             // PostgreSQL dollar strings and nested comments may swallow a
             // MySQL opener. MySQL backticks can hide a PostgreSQL opener.
             // Read the entire log under both grammars, even if truncated.
             Reading mysql = new Reading(sql, false);
             retainCommonCode(reading.kinds, mysql.kinds);
-            ambiguousQuote |= mysql.ambiguousQuote;
+            reading.ambiguousQuote |= mysql.ambiguousQuote;
         }
-        return new Redaction(render(sql, reading.kinds), ambiguousQuote);
+        return reading;
+    }
+
+    /**
+     * Whether one of the statements passes the test, each without its data and cut at {@link #MAX_LENGTH} by itself.
+     * So a long first one hides no other. Text after the last semicolon counts as a statement, even when there is none.
+     */
+    public boolean anyStatement(String sql, Predicate<String> test) {
+        byte[] kinds = read(sql).kinds;
+        for (int start = 0, i = 0; i <= kinds.length; i++) {
+            if (i == kinds.length || kinds[i] == CODE && sql.charAt(i) == ';') {
+                if (test.test(render(sql, kinds, start, i))) {
+                    return true;
+                }
+                start = i + 1;
+            }
+        }
+        return false;
     }
 
     private static void retainCommonCode(byte[] agreed, byte[] other) {
@@ -86,10 +108,10 @@ public enum SqlRedactor {
         }
     }
 
-    private static String render(String sql, byte[] kinds) {
-        StringBuilder out = new StringBuilder(Math.min(sql.length(), MAX_LENGTH + 1));
+    private static String render(String sql, byte[] kinds, int from, int to) {
+        StringBuilder out = new StringBuilder(Math.min(to - from, MAX_LENGTH + 1));
         byte previous = SPACE;
-        for (int i = 0; i < kinds.length; i++) {
+        for (int i = from; i < to; i++) {
             byte kind = kinds[i];
             if (kind != SPACE && !(kind == DATA && previous == DATA)) {
                 if (previous == SPACE && !out.isEmpty()) {

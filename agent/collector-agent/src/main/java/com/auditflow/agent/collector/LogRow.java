@@ -23,9 +23,11 @@ record LogRow(String id, Instant time, String userHost, long threadId, boolean o
         NO,
         /** It does not name {@code sql_log_off}. */
         HARMLESS,
-        /** It does, or not even the log has all of it. */
+        /** It does. */
         SILENCING,
-        /** That, and it can define a routine, trigger or event. */
+        /** Not even the log has all of it. */
+        UNKNOWN,
+        /** One of these two, and it can define a routine, trigger or event. */
         LASTING
     }
 

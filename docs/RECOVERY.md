@@ -110,6 +110,22 @@ span with `CHECKPOINT_LOST`.
    collector's account name.
 5. Compare the retained log with the stored events of that source.
 
+**Lost twice.** The first page after the start already confirms that the
+checkpoint was lost up to then. If it is lost again while the backlog is still
+being delivered, the next start replays only from 28 hours before **that** time.
+Older rows stay in the log and are not delivered. The gap of the first loss
+stays visible, so no report hides it. To deliver the rest:
+
+1. Stop the collector. Keep its volume and the quarantine file on it, and see to
+   it that the volume persists this time. Move the checkpoint out of the way.
+2. Set `AGENT_STARTUP_LOOKBACK` so that it reaches back to 28 hours before the
+   start of the first `CHECKPOINT_LOST` gap, for example `P5D`. It has no effect
+   while there is a checkpoint, and it never shortens the replay.
+3. Start the collector and wait until its coverage follows the clock. What was
+   delivered before counts as a replay. Intake refuses events older than its
+   `max-age`.
+4. Remove the setting again. The gap stays and now reaches to this restart.
+
 **Loss.** Nothing that is still in the log. Events that were already stored
 count as replays. A login can appear once more, as an attempt or as a success,
 because [that depends on where a page ends](SOURCES.md#coverage). The period from the last confirmed time to the restart stays
@@ -129,6 +145,11 @@ until recording is back. One that stays open although the log is on has
 the log, or somebody tried to. The `AUDIT_CONFIG_CHANGE` event of that source
 says which account it was. If none does, a statement was too long for the log
 or for the collector, and its event has its own verb.
+
+`TIMES_UNCERTAIN` is no loss. Some rows are dated with another time than when
+they were written, so their events are listed in another period.
+[Give the server and its sessions one time zone](SOURCES.md#rows-with-another-time).
+The steps below do not apply to it.
 
 1. Preserve the old log table if it still exists. The collector never reads it.
 2. Check `general_log`, `log_output` and who can change them.

@@ -41,9 +41,9 @@ agent:
   # at now", because on a first run the existing general log is history
   # nobody asked for and replaying it would flood ingestion. Set something
   # like PT1H on a first deploy if you do want the recent past. Coverage still
-  # starts at enrollment. Ignored once a checkpoint exists, and when the registry
-  # shows that one was lost: that replays from 24 hours before the last
-  # confirmed time.
+  # starts at enrollment. Ignored once a checkpoint exists. When the registry shows
+  # that one was lost, the log is replayed from 28 hours before the last confirmed
+  # time, or from here if that is earlier.
   startup-lookback: ${AGENT_STARTUP_LOOKBACK:PT0S}
   ingestion:
     url: ${AGENT_INGESTION_URL:http://localhost:8081}

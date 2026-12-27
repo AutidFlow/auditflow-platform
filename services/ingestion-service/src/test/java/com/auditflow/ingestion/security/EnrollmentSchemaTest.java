@@ -165,6 +165,26 @@ class EnrollmentSchemaTest {
         assertThat(gaps("floods")).containsExactly("1-59 EVENTS_REFUSED");
     }
 
+    /** One page can break for two reasons, and so can the next. Nothing is proven until one breaks for none. */
+    @Test
+    void breaksThatTakeTurnsDoNotFillTheTableEither() throws SQLException {
+        byte[] credential = mysqlSource("takes-turns", "acme");
+        record(credential, T, T.plusSeconds(10), "FIRST_ENROLLMENT");
+        for (int i = 20; i <= 50; i += 10) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                record(credential, T.plusSeconds(i), T.plusSeconds(i), "TIMES_UNCERTAIN");
+                record(credential, T.plusSeconds(i - 15), T.plusSeconds(i), "EVENTS_REFUSED");
+            }
+        }
+        assertThat(gaps("takes-turns")).containsExactly("10-50 TIMES_UNCERTAIN", "5-50 EVENTS_REFUSED");
+        record(credential, T.plusSeconds(50), T.plusSeconds(60), null);
+        record(credential, T.plusSeconds(70), T.plusSeconds(70), "TIMES_UNCERTAIN");
+        assertThat(gaps("takes-turns")).as("something was proven in between")
+                .containsExactly("10-50 TIMES_UNCERTAIN", "5-50 EVENTS_REFUSED", "60-70 TIMES_UNCERTAIN");
+        assertThat(spans("takes-turns")).containsExactly("acme 0-10 FIRST_ENROLLMENT", "acme 50-50 TIMES_UNCERTAIN",
+                "acme 50-60 EVENTS_REFUSED", "acme 70-70 TIMES_UNCERTAIN");
+    }
+
     @Test
     void onlyTheFirstSpanCanBeAFirstEnrollment() throws SQLException {
         byte[] credential = mysqlSource("mislabelled", "acme");

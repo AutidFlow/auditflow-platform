@@ -303,7 +303,7 @@ drill_restore() {
   # A database whose collector never started. No period it was active in is proven.
   db -q -c "INSERT INTO ingestion_sources(source_id, customer_id, kind, mysql_instance, dedicated, approval_ref)
     VALUES ('late-load-02', 'load-02', 'mysql', gen_random_uuid(), true, 'recovery-drill')"
-  # Dated by its session to 13 hours ago, which intake refuses for good
+  # Dated by its session to 13 hours ago, which intake refuses for good. Both that time and the true one are gaps
   collector_sql demo-mysql <<< "SET time_zone='-13:00'; UPDATE orders AS refused_a SET status='synthetic' WHERE id=0;"
   issued+=' load-01:refused_a'
   lost+=' load-01:refused_a'
@@ -315,7 +315,7 @@ drill_restore() {
   loader drill.mjs remember
   loader drill.mjs wait "$old_from" "$old_to" load-01=INCOMPLETE:EVENTS_REFUSED load-02=UNVERIFIED load-03=UNVERIFIED
   to=$(moment)
-  loader drill.mjs pairs before-loss "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED:conflicts=2 \
+  loader drill.mjs pairs before-loss "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED,TIMES_UNCERTAIN:conflicts=2 \
     load-02=INCOMPLETE:conflicts=2 load-03=INCOMPLETE:conflicts=2
   loader drill.mjs wait "$quiet_from" "$quiet_to" load-02=UNVERIFIED
   # The list of changes that the runbook asks for

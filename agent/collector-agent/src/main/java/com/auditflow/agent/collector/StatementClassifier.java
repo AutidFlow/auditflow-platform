@@ -93,6 +93,11 @@ final class StatementClassifier {
     private static final Pattern SILENCE = Pattern.compile("sql_log_off", Pattern.CASE_INSENSITIVE);
     private static final Pattern DEFINES = Pattern.compile("(?:CREATE|ALTER)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern ROUTINE = Pattern.compile("(?:PROCEDURE|FUNCTION|TRIGGER|EVENT)\\b", Pattern.CASE_INSENSITIVE);
+    /** {@code user} can be the name of a definer, so a kind counts only where the grammar has it. */
+    private static final String DEFINER = "DEFINER ?= ?(?:`|\\?|[\\w$]+)(?: ?@ ?(?:`|\\?|[\\w$.]+))?(?: ?\\( ?\\))?(?: |(?<=[`?)]))";
+    private static final Pattern CANNOT_ACT_LATER = Pattern.compile("^[ (]*(?:CREATE|ALTER) (?:OR REPLACE |TEMPORARY |IGNORE "
+            + "|UNIQUE |FULLTEXT |SPATIAL |UNDO |ALGORITHM ?= ?\\w+ |SQL SECURITY \\w+ |JSON |RELATIONAL |DUALITY |MATERIALIZED |" + DEFINER + ")*+(?:TABLE|INDEX|VIEW|LIBRARY"
+            + "|USER|ROLE|DATABASE|SCHEMA|SERVER|TABLESPACE|LOGFILE|INSTANCE|RESOURCE|REFERENCE)\\b", Pattern.CASE_INSENSITIVE);
     private static final Pattern LOGGING_WORD = Pattern.compile("\\b" + LOGGING, Pattern.CASE_INSENSITIVE);
     /** Not {@code app.general_log}, a table of the customer's own, nor {@code @log_output}, a variable of the session's. */
     private static final Pattern LOGGING_NAME =
@@ -111,6 +116,8 @@ final class StatementClassifier {
     private static final Set<String> CANNOT_EXPORT = Set.of("INSERT", "REPLACE", "UPDATE", "DELETE", "LOAD");
 
     private static final Pattern FIRST_WORD = Pattern.compile("^[ (]*(\\w+)");
+    /** The text ended before the verb did, or in a comment before it. */
+    private static final Pattern NO_VERB = Pattern.compile("^[ (]*(?:\\w*$|[^ (\\w])");
     private static final Pattern WORD_OR_BRACKET = Pattern.compile("\\w+|[()]");
     private static final Set<String> AFTER_WITH = Set.of("SELECT", "INSERT", "UPDATE", "DELETE");
 
@@ -149,7 +156,10 @@ final class StatementClassifier {
         }
         boolean auditing = worst.kind == Kind.AUDITING;
         boolean lasting = cut == LogRow.Cut.LASTING;
-        boolean silence = lasting || cut == LogRow.Cut.SILENCING;
+        boolean silence = !whole && cut != LogRow.Cut.HARMLESS;
+        if (cut == LogRow.Cut.UNKNOWN) {
+            lasting = SqlRedactor.MYSQL.anyStatement(statement, StatementClassifier::canActLater);
+        }
         if (whole && SILENCE.matcher(statement).find()) {
             // A routine can keep the statement in a string and run it from there, and that is not logged
             lasting = (unseen || verbs.contains("CREATE") || verbs.contains("ALTER")) && definesRoutine(statement);
@@ -157,6 +167,16 @@ final class StatementClassifier {
         }
         return Optional.of(new Finding(worst.kind.type, auditing ? AUDIT_CONFIG_CHANGE : worst.verb,
                 query.isEmpty() ? null : query, silence, lasting));
+    }
+
+    /** Whether a statement that nobody has the end of can turn out to define a routine, trigger or event. */
+    private static boolean canActLater(String redacted) {
+        String code = redacted.replaceAll("`[^`]*`", "`");
+        String verb = verb(code, false);
+        if (verb.equals("CREATE") || verb.equals("ALTER")) {
+            return !CANNOT_ACT_LATER.matcher(code).find();
+        }
+        return verb.equals(OTHER) && NO_VERB.matcher(code).find();
     }
 
     private static boolean definesRoutine(String statement) {
