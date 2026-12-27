@@ -18,7 +18,8 @@ reads the reports of all three customers. What happens to one customer must
 leave the reports of the others the same byte for byte. An event for an old
 period arrives while enrichment is stopped, and again before the restore. After
 the restore one accepted record and one that nobody sent are damaged, and then
-the queue drops an accepted event of one customer. It prints
+the queue drops an accepted event of one customer. Last, a session dates its
+activity in another time zone. It prints
 recovery seconds and measured loss per drill and fails on any difference it
 cannot explain.
 

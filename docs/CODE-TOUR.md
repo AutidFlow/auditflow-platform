@@ -275,8 +275,9 @@ tests. Check skipped-test counts. Testcontainers classes can skip when Docker
 is unavailable.
 
 [The recovery drills](RECOVERY.md) stop a worker, lose a checkpoint, replace a
-source log, set events aside and restore the database. They compare what
-senders were told with what is stored after each one.
+source log, set events aside, restore the database, let one customer's events
+expire and date a session in another time zone. They compare what senders were
+told with what is stored after each one.
 
 For a larger test, [run the isolated workload](../docker/stress/README.md).
 Follow one shared ID such as `evt-0` through each customer. Compare the

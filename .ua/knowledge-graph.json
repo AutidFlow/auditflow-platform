@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-27T02:53:43.000Z",
-    "gitCommitHash": "eb32640342eb8ae644a0d1070c01a299c4a38ca3"
+    "analyzedAt": "2026-12-27T06:11:56.000Z",
+    "gitCommitHash": "290b9a87ec1ccda574f9061e924e7d72f1ff7bd3"
   },
   "nodes": [
     {
@@ -57,7 +57,7 @@
       "type": "file",
       "name": "SqlRedactor.java",
       "filePath": "shared/common-lib/src/main/java/com/auditflow/common/sql/SqlRedactor.java",
-      "summary": "Masks SQL literals before source statements enter the event stream.",
+      "summary": "Masks SQL literals before source statements enter the event stream. Can also test each statement of a row by itself, without its data.",
       "tags": [
         "common",
         "privacy",
@@ -213,7 +213,7 @@
       "type": "file",
       "name": "MySqlGeneralLogCollector.java",
       "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
-      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming. Claims only periods that the log can prove, names every break and stops claiming when a session may have left the log.",
+      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming. Claims only periods that the log can prove, names every break, notices rows dated in another time zone and stops claiming when a session may have left the log.",
       "tags": [
         "collector",
         "mysql",
@@ -1712,7 +1712,7 @@
       "type": "file",
       "name": "EvidenceJson.java",
       "filePath": "shared/common-lib/src/main/java/com/auditflow/common/json/EvidenceJson.java",
-      "summary": "Minimizes every version and orders tag keys before serializing a line and computing its SHA-256.",
+      "summary": "Minimizes every version and orders tag keys before serializing a line and computing its SHA-256. Also computes the digest of what the source said, which tells a repetition from a conflict.",
       "tags": [
         "common",
         "evidence",
@@ -1820,7 +1820,7 @@
       "type": "table",
       "name": "V19__coverage_and_recovery.sql",
       "filePath": "shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
-      "summary": "Adds source coverage spans, the private ledger of accepted events, stored positions per topic ID, set-aside receipts, interruptions and the retention horizon, each behind row policies or functions.",
+      "summary": "Adds source coverage spans, the private ledger of accepted events and where it begins, stored positions per topic ID, set-aside receipts, interruptions and the retention horizon, each behind row policies or functions.",
       "tags": [
         "schema",
         "coverage",
@@ -1857,7 +1857,7 @@
       "type": "file",
       "name": "ReportCoverageTest.java",
       "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportCoverageTest.java",
-      "summary": "Checks gaps, pending, lost, set-aside and conflicting events, retention and interruptions per customer, and that nobody sees those of another customer.",
+      "summary": "Checks gaps, pending, lost, set-aside and conflicting events, retention and interruptions per customer, and that nobody sees those of another customer. Only the same content resolves a set-aside event.",
       "tags": [
         "test",
         "coverage"
@@ -1894,7 +1894,7 @@
       "type": "file",
       "name": "ProcessingConfirmer.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
-      "summary": "Gives operators the time through which everything accepted is stored or set aside, and removes settled entries from the ledger.",
+      "summary": "Gives operators the time through which everything accepted is stored or set aside, and removes settled entries from the ledger. Alarms the operator when two customers claim one record.",
       "tags": [
         "recovery",
         "coverage"
@@ -1942,7 +1942,7 @@
       "type": "file",
       "name": "CoverageTest.java",
       "filePath": "agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java",
-      "summary": "Checks that a claim precedes the checkpoint, that each kind of break leaves a gap and that a session outside the log ends coverage.",
+      "summary": "Checks that a claim precedes the checkpoint, that each kind of break and each misdated row leaves a gap and that a session outside the log ends coverage.",
       "tags": [
         "test",
         "coverage"
@@ -2003,7 +2003,7 @@
       "type": "file",
       "name": "drills.sh",
       "filePath": "docker/recovery/drills.sh",
-      "summary": "Breaks and recovers a worker, a checkpoint, a source log, both consumers and the database, damages two records, and measures each recovery.",
+      "summary": "Breaks and recovers a worker, a checkpoint, a source log, both consumers and the database, lets one customer's events expire, dates a session in another time zone, damages two records and measures each recovery.",
       "tags": [
         "recovery",
         "test"
@@ -2066,7 +2066,7 @@
       "type": "file",
       "name": "RawTopic.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java",
-      "summary": "Asks the broker for the ID and the ends of the raw topic. A topic that was made again has another ID.",
+      "summary": "Knows the ID and the ends of the raw topic. Without an answer enrichment waits.",
       "tags": [
         "recovery",
         "kafka"
@@ -2091,7 +2091,7 @@
       "type": "file",
       "name": "AcceptedEventsTest.java",
       "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
-      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events.",
+      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events, and that a claim on another customer's record moves nothing.",
       "tags": [
         "test",
         "coverage",
@@ -2110,6 +2110,19 @@
         "coverage"
       ],
       "complexity": "moderate"
+    },
+    {
+      "id": "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/TopicAdmin.java",
+      "type": "file",
+      "name": "TopicAdmin.java",
+      "filePath": "shared/common-lib/src/main/java/com/auditflow/common/kafka/TopicAdmin.java",
+      "summary": "Asks the broker about topics for intake and enrichment. A topic that was made again has another ID. A client whose question failed is replaced.",
+      "tags": [
+        "common",
+        "kafka",
+        "coverage"
+      ],
+      "complexity": "simple"
     }
   ],
   "edges": [
@@ -4768,6 +4781,30 @@
       "description": "State the coverage of the period in the first line.",
       "direction": "forward",
       "weight": 0.6
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java",
+      "target": "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/TopicAdmin.java",
+      "type": "calls",
+      "description": "Ask for the ID and the ends of the raw topic.",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
+      "target": "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/TopicAdmin.java",
+      "type": "calls",
+      "description": "Ask for the ID before and after an acknowledgement.",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/TopicAdmin.java",
+      "target": "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/KafkaConnection.java",
+      "type": "depends_on",
+      "description": "Use its settings for the admin client.",
+      "direction": "forward",
+      "weight": 0.6
     }
   ],
   "layers": [
@@ -4790,7 +4827,8 @@
         "file:shared/common-lib/src/main/java/com/auditflow/common/ratelimit/TokenBucketLimiter.java",
         "config:shared/common-lib/src/main/resources/compliance/controls.json",
         "file:shared/common-lib/src/main/java/com/auditflow/common/json/EvidenceJson.java",
-        "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java"
+        "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java",
+        "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/TopicAdmin.java"
       ]
     },
     {

@@ -303,6 +303,7 @@ drill_restore() {
   # A database whose collector never started. No period it was active in is proven.
   db -q -c "INSERT INTO ingestion_sources(source_id, customer_id, kind, mysql_instance, dedicated, approval_ref)
     VALUES ('late-load-02', 'load-02', 'mysql', gen_random_uuid(), true, 'recovery-drill')"
+  ordinary_times
   # Dated by its session to 13 hours ago, which intake refuses for good. Both that time and the true one are gaps
   collector_sql demo-mysql <<< "SET time_zone='-13:00'; UPDATE orders AS refused_a SET status='synthetic' WHERE id=0;"
   issued+=' load-01:refused_a'
@@ -408,6 +409,11 @@ drill_restore() {
   echo '  A period after the restore is complete again'
 }
 
+# Neither polling, backlogs, restarts of the collector nor a replay look like another time zone
+ordinary_times() {
+  [[ $(scalar "count(*) FROM source_coverage WHERE opened_because='TIMES_UNCERTAIN'") == 0 ]]
+}
+
 # Bytes that nobody can read, at a position that intake gave to a customer
 # and at one that it never gave out.
 damaged_records() {
@@ -478,4 +484,43 @@ drill_expiry() {
   loader drill.mjs measured expiry $((SECONDS-started)) 'apart from the 1 that the queue dropped'
   loader drill.mjs pairs expiry "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE:lost=1 load-03=UNVERIFIED
   loader drill.mjs same expiry "$from" "$to" load-01 load-03
+}
+
+# MySQL dates a row in the time zone of its session, so this event is listed
+# where its customer did nothing. The period it belongs to has to say so.
+drill_zone() {
+  local from at to started old_from old_to
+  echo 'Drill 7. A session dates its activity in another time zone.'
+  close_sources
+  ordinary_times
+  old_from=$(moment '-6 hours')
+  old_to=$(moment '-4 hours')
+  from=$(moment)
+  activity ordinary
+  to=$(moment)
+  covered_past "$to"
+  settle 'One time zone'
+  loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=COMPLETE load-03=UNVERIFIED
+  loader drill.mjs keep listed "$old_from" "$old_to" load-01 load-03
+  from=$(moment)
+  activity zone
+  collector_sql mysql-load-02 <<< "SET time_zone='-05:00'; UPDATE orders AS elsewhere_b SET status='synthetic' WHERE id=0;"
+  issued+=' load-02:elsewhere_b'
+  to=$(moment)
+  started=$SECONDS
+  covered_past "$to"
+  settle 'Another time zone'
+  loader drill.mjs measured zone $((SECONDS-started)) '1 event listed five hours early'
+  loader drill.mjs pairs zone "$from" "$to" load-01=COMPLETE load-02=INCOMPLETE:TIMES_UNCERTAIN load-03=UNVERIFIED
+  # The refusal of drill 5 left a gap from 13 hours ago until then
+  loader drill.mjs wait "$old_from" "$old_to" load-01=INCOMPLETE:EVENTS_REFUSED load-02=UNVERIFIED load-03=UNVERIFIED
+  loader drill.mjs pairs listed "$old_from" "$old_to" load-01=INCOMPLETE:EVENTS_REFUSED load-02=UNVERIFIED load-03=UNVERIFIED
+  loader drill.mjs same listed "$old_from" "$old_to" load-01 load-03
+  [[ $(scalar "string_agg(DISTINCT source_id, ' ') FROM source_coverage WHERE opened_because='TIMES_UNCERTAIN'") == mysql-load-02 ]]
+  from=$(moment)
+  activity zone_over
+  to=$(moment)
+  covered_past "$to"
+  settle 'One time zone again'
+  loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=COMPLETE load-03=UNVERIFIED
 }
