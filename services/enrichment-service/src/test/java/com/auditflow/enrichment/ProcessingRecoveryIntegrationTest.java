@@ -601,7 +601,10 @@ class ProcessingRecoveryIntegrationTest {
         absence.execute("BEGIN; LOCK TABLE processing_progress");
         broker("touch /tmp/stopped; pkill -9 java; while pgrep java; do sleep 0.1; done; rm -r " + directory
                 + (kept > 0 ? "; mv /tmp/kept " + directory : ""));
-        Timestamp lost = now();
+        // As if that was a minute ago. Until then an entry can still be of the old log
+        absence.execute("UPDATE processing_progress SET verified_at = verified_at - interval '1 minute'");
+        absence.execute("UPDATE accepted_batches SET accepted_at = accepted_at - interval '1 minute'");
+        Timestamp lost = Timestamp.from(now().toInstant().minusSeconds(60));
         broker("rm /tmp/stopped");
         await().atMost(Duration.ofSeconds(60)).ignoreExceptions().until(() -> ends().get(partition) == breaks);
         assertThat(topicId()).isEqualTo(topicId);

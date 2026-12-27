@@ -243,8 +243,9 @@ Monitor consumer lag, dead-letter arrivals, conflicting event IDs, pending publi
 oldest unsettled publication age, pending
 notifications and failed deliveries. Quotas and concurrency limits apply per
 instance. Size the total database connection budget across replicas. In each
-gateway a customer gets one download, one dry run and two report summaries or
-text searches at a time. All customers together get
+gateway a customer gets one download, one dry run and two look-ups at a time.
+Look-ups are report summaries, the dashboard's statistics, and lists of events or
+alerts with a filter that no index serves: text, type, risk, anomaly or delivery. All customers together get
 `audit.database.heavy-requests` (4) of the first two and
 `audit.database.look-ups` (4) of the others. The gateway does not start unless
 both together are fewer than `AUDIT_DATABASE_POOL` (10). Beyond that a request

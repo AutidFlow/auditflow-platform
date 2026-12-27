@@ -74,8 +74,10 @@ public class AuditLogRepository {
      *                  not there (any more) has nothing after it.
      */
     public List<AuditLogRow> find(String customerId, AuditLogFilter filter, String olderThan, int limit) {
-        // no index helps with a piece of text
-        return filter.q() == null ? list(customerId, filter, olderThan, limit)
+        // Indexes find a person and a period. For the rest every event is read until enough match,
+        // also in the one of serious events: they may all be HIGH when CRITICAL is asked for.
+        boolean indexed = filter.eventType() == null && filter.riskLevel() == null && filter.anomalous() == null && filter.q() == null;
+        return indexed ? list(customerId, filter, olderThan, limit)
                 : heavy.lookUp(customerId, () -> list(customerId, filter, olderThan, limit));
     }
 

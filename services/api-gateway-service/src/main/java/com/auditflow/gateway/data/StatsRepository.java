@@ -34,14 +34,16 @@ public class StatsRepository {
     private static final Duration HOURLY_UP_TO = Duration.ofDays(3);
 
     private final TenantJdbc tenant;
+    private final HeavyWork heavy;
 
-    public StatsRepository(TenantJdbc tenant) {
+    public StatsRepository(TenantJdbc tenant, HeavyWork heavy) {
         this.tenant = tenant;
+        this.heavy = heavy;
     }
 
     public Stats stats(String customerId, Instant from, Instant to) {
         Instant before = from.minus(Duration.between(from, to));
-        return tenant.read(customerId, jdbc -> {
+        return heavy.lookUp(customerId, () -> tenant.read(customerId, jdbc -> {
             EventCounts events = EventCounts.of(jdbc, customerId, from, to);
             EventCounts earlier = EventCounts.of(jdbc, customerId, before, from);
             Map<String, Long> byRisk = events.by(Dimension.RISK);
@@ -63,7 +65,7 @@ public class StatsRepository {
                     ranked(users),
                     ranked(events.top(Dimension.RESOURCE, TOP_N)),
                     events.byHourOfWeek());
-        });
+        }));
     }
 
     private static Stats.Totals totals(Map<String, Long> byRisk, EventCounts events, EventCounts.Top users, Alerts alerts) {

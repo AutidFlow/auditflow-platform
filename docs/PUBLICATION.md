@@ -142,10 +142,11 @@ Create an alarm for it. Intake goes on, and its events stay pending.
    intake running if the topic works.
 2. Choose the time of the loss: after the last write to the old log and before
    the first to the new one. If you do not know it, take a later one, at most
-   now. Then events that are still on the topic are reported as lost too. Never
+   now. Then more events that are still on the topic are reported as lost. Never
    take an earlier one: a lost event would count as stored once storage passes
    its position again.
-3. Run this as the database owner:
+3. Wait at least a minute after the loss. Intake writes an entry only after Kafka
+   has the event, which can take up to half a minute. Then run this as the database owner:
 
    ```sql
    SELECT partition, next_offset, broken_at, verified_at FROM processing_progress WHERE topic = 'audit-events';
@@ -154,10 +155,13 @@ Create an alarm for it. Intake goes on, and its events stay pending.
 
    It takes all partitions that were found damaged. Each goes on at `broken_at`,
    so everything in the log is read, and what is stored already counts as a
-   replay. What was accepted up to that time and is not known to be stored is
-   marked as lost, even if a part of the old log is left that has it. So is
-   what had expired from the new log before anybody read it. Its
-   customers see it, and nobody else does. That includes the events of the last
+   replay. What was accepted up to one minute after that time and is not known to
+   be stored is marked as lost. The minute is for those late entries. So events
+   that are still on the topic can be marked too: those that the new log got in
+   that minute, and those in a part of the old log that is left. They are read and
+   stored all the same. What had expired from the new log before anybody read it
+   is also marked as lost. The customers of those events see it, and nobody else
+   does. That includes the events of the last
    second before the loss, which may be stored but were not verified. It returns
    how many events were lost. If storage never got as far as the ledger of such a
    partition, nobody knows whose the missing records were. Then it also records

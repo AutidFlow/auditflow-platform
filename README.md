@@ -164,7 +164,7 @@ system. The demo provides no production isolation or retention guarantees.
   evidence objects and downloaded copies on their own retention schedules.
 - Rate limits and concurrency caps apply per instance. Each gateway allows
   four concurrent report downloads and dry runs combined by default, and four
-  report summaries and text searches. The rest get **429**. Dry runs stop
+  report summaries, statistics and filtered searches. The rest get **429**. Dry runs stop
   after 50,000 candidates by default. Check `complete` and the actual `from`.
   A report streams from a database snapshot, but the browser still
   buffers a file. Large reports can hit database, network or browser limits.

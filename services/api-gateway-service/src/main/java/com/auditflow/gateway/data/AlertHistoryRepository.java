@@ -49,13 +49,21 @@ public class AlertHistoryRepository {
     };
 
     private final TenantJdbc tenant;
+    private final HeavyWork heavy;
 
-    public AlertHistoryRepository(TenantJdbc tenant) {
+    public AlertHistoryRepository(TenantJdbc tenant, HeavyWork heavy) {
         this.tenant = tenant;
+        this.heavy = heavy;
     }
 
     /** Newest first; {@code olderThan} is the id of the last alert already seen, or null. */
     public List<AlertRow> find(String customerId, AlertFilter filter, String olderThan, int limit) {
+        // No index finds a customer's alerts by delivery, and the suppressed ones can be as many as the events
+        return filter.delivery() == null ? list(customerId, filter, olderThan, limit)
+                : heavy.lookUp(customerId, () -> list(customerId, filter, olderThan, limit));
+    }
+
+    private List<AlertRow> list(String customerId, AlertFilter filter, String olderThan, int limit) {
         return tenant.read(customerId, jdbc -> {
             Query query = new Query(SELECT, customerId)
                     .and("h.rule_id = ?", filter.ruleId())

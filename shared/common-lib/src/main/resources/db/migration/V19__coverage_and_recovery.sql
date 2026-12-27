@@ -644,8 +644,10 @@ END $$;
 -- log. Nobody can tell which of the records in it are older than that. So each goes
 -- on where the log begins, and what is stored already counts as a replay. What was
 -- accepted up to lost_by and is not known to be stored is lost, and so is what the
--- log no longer had when that was found. Returns how many events that is. If in doubt
--- take a later time: too early, and a lost event waits for a record that is not its own.
+-- log no longer had when that was found. Intake writes the entry after Kafka has the
+-- event, within half a minute, so entries of one more minute count as before the loss.
+-- Returns how many events that is. If in doubt take a later time: too early, and a lost
+-- event waits for a record that is not its own.
 -- Every customer is concerned only if storage never got as far as the ledger.
 CREATE FUNCTION ${flyway:defaultSchema}.accept_lost_log(damaged text, lost_by timestamptz)
 RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
@@ -666,7 +668,7 @@ BEGIN
             PERFORM ${flyway:defaultSchema}.note_interruption(lost_by, 'RECORDS_EXPIRED');
         END IF;
         gone := gone + ${flyway:defaultSchema}.lose_accepted(part.topic, part.topic_id, part.partition,
-                                                             0, 9223372036854775807, lost_by)
+                                                             0, 9223372036854775807, lost_by + interval '1 minute')
                      + ${flyway:defaultSchema}.lose_accepted(part.topic, part.topic_id, part.partition,
                                                              0, part.broken_at, 'infinity');
     END LOOP;

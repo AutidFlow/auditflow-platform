@@ -170,7 +170,8 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         setAside(TOPIC, 4, "first", null);
         progress(TOPIC, 5);
         accept(source("late"), TOPIC, "{1,3}"); // stored before the loss, and never verified
-        Timestamp lost = jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class);
+        aMinutePasses();
+        Timestamp lost = jdbc.queryForObject("SELECT clock_timestamp() - interval '1 minute'", Timestamp.class);
         byte[] second = source("second");
         accept(second, TOPIC, "{2,3,4,5}"); // of the new log
 
@@ -210,6 +211,21 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(outstanding("late")).isEqualTo("0/2 0");
         assertThat(jdbc.queryForList("SELECT customer_id FROM set_aside_events ORDER BY customer_id", String.class))
                 .containsExactly("first", "second");
+    }
+
+    /** Kafka had the event before the loss, and intake wrote that down after it. */
+    @Test
+    void anEntryMadeShortlyAfterTheLossIsOfTheOldLog() {
+        accept(source("stored"), TOPIC, "{2}");
+        progress(TOPIC, 5);
+        aMinutePasses();
+        accept(source("first"), TOPIC, "{6}");
+        check(5, "clock_timestamp()", 0);
+        assertThat(jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp() - interval '30 seconds')", Long.class)).isOne();
+        progress(TOPIC, 10);
+        sweep();
+        assertThat(outstanding("first")).as("the new log has passed its position").isEqualTo("0/1 0");
+        assertThat(outstanding("stored")).isEqualTo("0/0 -");
     }
 
     /** The first events of the new log are below the start of the ledger, and it knew nothing of the old log for that. */
@@ -606,6 +622,12 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     private static void accept(JdbcTemplate intake, byte[] credential, String topicId, String offsets, Instant earliest, Instant latest) {
         intake.queryForObject("SELECT record_accepted_batch(?, 'audit-events', ?, 0, ?::bigint[], ?::timestamptz, ?::timestamptz)",
                 (row, i) -> true, credential, topicId, offsets, earliest == null ? null : earliest.toString(), latest.toString());
+    }
+
+    /** Since everything that is on record so far. */
+    private void aMinutePasses() {
+        jdbc.update("UPDATE accepted_batches SET accepted_at = accepted_at - interval '1 minute'");
+        jdbc.update("UPDATE processing_progress SET verified_at = verified_at - interval '1 minute'");
     }
 
     /** A worker stores up to there, and then finds the log intact. */

@@ -2,6 +2,8 @@ package com.auditflow.gateway.controllers;
 
 import com.auditflow.gateway.DatabaseTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -40,14 +42,20 @@ class SharedPoolTest extends DatabaseTest {
         assertThat(othersWaitWhileAcmeAsksFor("/api/v1/reports/soc2/summary?" + WINDOW)).isLessThan(ORDINARY);
     }
 
-    /** No index helps with a piece of text, so a search reads every event of its period. */
-    @Test
-    void oneCustomersSlowSearchesLeaveTheOthersAConnection() throws Exception {
+    /** Without a match these read every event of their period. The statistics do so for the part of a day at either end. */
+    @ParameterizedTest
+    @ValueSource(strings = {"audit-logs?q=nowhere", "audit-logs?type=DATA_EXPORT", "audit-logs?riskLevel=MEDIUM",
+            "audit-logs?riskLevel=CRITICAL", "audit-logs?anomalous=true", "alerts?delivery=FAILED", "stats?"})
+    void oneCustomersSlowLookUpsLeaveTheOthersAConnection(String path) throws Exception {
         jdbc.update("""
-                INSERT INTO audit_events (event_id, customer_id, occurred_at, event_type, resource)
-                SELECT 'e-' || i, 'acme', ?::timestamptz + i * interval '1 second', 'AUTH_EVENT', repeat('orders ', 60)
+                INSERT INTO audit_events (event_id, customer_id, occurred_at, event_type, risk_level, resource)
+                SELECT 'e-' || i, 'acme', ?::timestamptz + i * interval '1 second', 'AUTH_EVENT', 'HIGH', repeat('orders ', 60)
                 FROM generate_series(1, 150000) i""", FROM.toString());
-        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/audit-logs?q=nowhere&" + WINDOW)).isLessThan(ORDINARY);
+        jdbc.update("""
+                INSERT INTO alert_history (alert_id, customer_id, event_id, triggered_at, delivery)
+                SELECT 'a-' || i, 'acme', 'e-' || i, ?::timestamptz + i * interval '1 second', 'SUPPRESSED'
+                FROM generate_series(1, 150000) i""", FROM.toString());
+        assertThat(othersWaitWhileAcmeAsksFor("/api/v1/" + path + "&from=" + FROM.plusSeconds(1800) + "&to=" + TO)).isLessThan(ORDINARY);
     }
 
     /** @return the longest that one ordinary request of another customer took */

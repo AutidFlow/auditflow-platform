@@ -18,8 +18,8 @@ import java.util.function.Supplier;
  * fit is told to come back (429), which the console does by itself.
  *
  * <p>Long work, a report or a dry run, is one of a kind per customer.
- * Look-ups, a report's summary or a text search, are normally short, so a
- * customer gets two. They have room of their own: a download does not keep
+ * Look-ups, a report's summary, the statistics or a search that no index
+ * serves, are normally short, so a customer gets two. They have room of their own: a download does not keep
  * anyone from a summary, nor the other way round.
  *
  * <p>Per instance of the gateway, like the pool it protects.
@@ -52,7 +52,7 @@ public class HeavyWork {
     /** For what is short unless the customer has a lot of data. */
     public <T> T lookUp(String customerId, Supplier<T> work) {
         return within(lookUpRoom, "/" + customerId, LOOK_UPS_PER_CUSTOMER,
-                "summaries or searches are already running for this customer; try again in a moment", work);
+                "summaries, statistics or searches are already running for this customer; try again in a moment", work);
     }
 
     private <T> T within(Semaphore room, String mine, int limit, String busy, Supplier<T> work) {
