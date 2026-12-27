@@ -13,9 +13,10 @@ bash docker/recovery/run.sh
 
 It uses three customers who share event IDs. Two of them have a database
 source each. After each drill it compares every event that a sender was told
-was accepted with stored rows, evidence objects, publications and alerts, and
-reads the reports of all three customers. What happens to one customer must
-leave the reports of the others the same byte for byte. An event for an old
+was accepted with stored rows, evidence objects, publications, alerts and
+notifications. It also checks the status, reasons and counts in the SOC 2
+reports of all three customers, and that none of them can read what belongs to
+another. An event for an old
 period arrives while enrichment is stopped, and again before the restore. After
 the restore one accepted record and one that nobody sent are damaged, and then
 the queue drops an accepted event of one customer. Last, a session dates its
@@ -24,6 +25,23 @@ loss is not in it, because no later report of that day could be complete.
 `ProcessingRecoveryIntegrationTest` and `ReportCoverageTest` have that case. It prints
 recovery seconds and measured loss per drill and fails on any difference it
 cannot explain.
+
+What happens to one customer must not change the reports of the others. For the
+damaged records and in every drill but the restore, the run keeps the SOC 2
+summary, CSV and text report of the customers who are not concerned, for a
+period that is closed and settled for them. Afterwards they must be the same
+byte for byte. With a lost checkpoint, a replaced log, an event set aside or an
+expired one, that is a period in which the other customer's report changes.
+
+A restore concerns everybody, so nothing is compared byte for byte there. It
+checks that
+
+- every accepted event is stored or counted as a conflict
+- every alert from before the loss exists again with the same outcome
+- each customer's reports on the period around the loss have the expected
+  status, reasons and counts
+- the summaries of the old periods to which a refused and a late event belong do
+  not say complete again, and those of a period after the restore can.
 
 **Recovery objectives are yours to agree with each customer.** The drill times
 come from a handful of events on one machine. They show that a procedure
@@ -45,7 +63,7 @@ repository does not configure them. Prove each one in the target environment.
    pending, and that nobody is told are lost. A new collector holds its checkpoint until ingestion records
    coverage. It loses nothing while it waits, but it does not advance. The
    ingestion identity must be allowed to describe the raw topic. Until it has
-   read the topic's ID it is not ready and answers every event with 503.
+   read the topic's ID it is not ready and answers every valid event with 503.
 4. Start enrichment. It has no stored positions yet, so it
    [reads the retained raw topic once more](PUBLICATION.md#resuming-from-storage),
    seven days by default. Expect a backlog, replays and a second dead letter
@@ -98,7 +116,7 @@ sent nothing sees no difference.
    enrichment stopped until it is back. Otherwise it sets events aside one by one.
 3. Wait until `through` passes the time of the start.
 4. Read a report on the period. It is complete again if nothing else broke and
-   no API source sent anything from it.
+   no API source was active in it or sent anything from it.
 
 **Loss.** None within the retention. After it, whoever lost events sees at most
 how many, and the period is incomplete. Nobody else sees a difference, because
@@ -166,7 +184,8 @@ event has its own verb.
 `TIMES_UNCERTAIN` is no loss. Some rows are dated with another time than when
 they were written, so their events are listed in another period. Or a session has
 set a time zone and nobody read the log for a while, so nothing shows whether that
-happened. Expect one after each stop of such a source's collector or of intake.
+happened. Expect one after each stop of such a source's collector or of intake
+that leaves the log without a row for more than 30 seconds.
 A restart of the source server ends that, unless a routine, trigger or event sets
 the time zone.
 [Give the server and its sessions one time zone](SOURCES.md#rows-with-another-time).
@@ -199,7 +218,10 @@ arrived counts, and other periods it can belong to are unverified.
 1. Fix the cause first. After an object without an upload receipt, verify the
    object and [record the receipt](PUBLICATION.md#interruptions).
 2. Run [the replay](DELIVERY.md#replaying-one-customer) for one customer without
-   `--execute`. Compare `replayable` with the number of receipts.
+   `--execute`. Compare `replayable` with the number of receipts. A damaged
+   record cannot be replayed. It counts as `refused` if its customer was known
+   when it was set aside. The period in which it arrived stays incomplete, also if
+   the source sends the event again.
 3. Run it again with `--execute`. It republishes only that customer's records.
 4. Wait until the events are stored. The receipts stay and count as resolved,
    if the stored event has the same content. If another event won that ID first,
@@ -234,7 +256,7 @@ and approval changes made since the previous one. For a source, keep the exact
    ```sh
    createdb roles_only
    MIGRATION_JDBC_URL=jdbc:postgresql://<host>:5432/roles_only \
-     java -cp app.jar com.auditflow.common.schema.Migrate
+     java -cp /app/app.jar com.auditflow.common.schema.Migrate
    dropdb roles_only
    ```
 
@@ -331,8 +353,10 @@ and approval changes made since the previous one. For a source, keep the exact
 - Reports show a `LEDGER_BEHIND` gap for each database source from the backup
   to its next confirmation, even if every event came back. Later periods can be
   complete again.
-- Evidence objects from before the loss stay in the bucket next to the ones
-  written again. Both have a receipt, and only the second is referenced.
+- Evidence objects from after the backup stay in the bucket. If the same events
+  are stored together again, the object is the same and is referenced again.
+  Otherwise they are in another object too. Both have a receipt, and only the
+  second is referenced.
 
 **Alerting does not know its position.** Unlike enrichment, it cannot tell that
 the database is behind. If step 11 is skipped, the alerts between the backup

@@ -158,8 +158,8 @@ for any occupied key without proof.
 
 ## Coverage and recovery records
 
-V19 adds the records that let a report say what it can prove. It changes no
-existing row and makes no claim about earlier periods. With no coverage
+V19 adds the records that let a report say what it can prove. In existing rows it
+only fills in `earliest_event_at`, and it makes no claim about earlier periods. With no coverage
 recorded, they are unverified. The code tour lists
 [how a report uses them](CODE-TOUR.md#what-a-report-can-prove).
 
@@ -214,7 +214,7 @@ recorded, they are unverified. The code tour lists
   ledger cannot say whose they were, and how far retention has reached. They describe the deployment and name no customer. An interruption
   ends with a UTC day, so that its time says nothing about anybody's traffic,
   and it has no start. A late delivery can carry events of any age, so no
-  period that begins before the end is complete.
+  period that begins before that midnight, or right at it, is complete.
 - `event_conflicts.occurred_at` is the time of a submission that lost its ID to
   another version. It makes that period incomplete. Rows from before V19 have
   no time, and leave the periods they can belong to unverified. `source_sha256`
@@ -227,7 +227,7 @@ recorded, they are unverified. The code tour lists
   null. The receipt of a readable event
   has its `source_sha256`. It counts as resolved when that content is stored,
   retired or recorded as a conflict.
-  Its position includes the ID of the topic, for both consumers, and the time at
+  Its position includes the ID of the topic and, for enrichment, the time at
   which the owner accepted the loss of that log, because either can give the same
   position to another record.
   Only those of enrichment count in a report, because an event that alerting

@@ -186,7 +186,8 @@ Every summary, text file and CSV carries one status for its period.
   cannot prove continuity. Nor can a source that never started, or was enrolled
   or retired during the period. An accepted event that is not stored yet
   leaves its period unverified too. So does a damaged record of this customer
-  without a readable time that arrived outside the period.
+  without a known time that arrived after the period, or up to five minutes
+  before it.
 
 A source counts as active from its enrollment, or from its earliest event if
 that is from before. One that delivers something old makes that old period
@@ -200,15 +201,18 @@ period counts as a whole.
 
 A set-aside record counts as resolved when an event of the same customer, ID and
 content is stored or retired. If it was left out as a conflict, it counts there.
-Content is compared by its digest. Where a digest is missing, on a record that
-could not be read or an event from before version 16, the time has to be the
-same, or before the horizon for a retired ID. When two submissions share an ID, the first one is stored
+Content is compared by its digest. Where a digest is missing, as on an event
+from before version 16, the time has to be the same, or before the horizon for
+a retired ID. The receipt of a damaged record names no event, so it never counts
+as resolved. When two submissions share an ID, the first one is stored
 and the other is in `event_conflicts` only. `conflictCount` says how many
 versions were left out. An exact repetition is not one.
 
-Lists stop at 50 sources, 20 gaps per source and 20 interruptions. The counts
+Lists stop at 50 sources, 20 gaps per source and 20 interruptions. The `gaps`
+cell of a CSV has at most 100 gaps over all sources, because a spreadsheet cuts
+a long cell. The text report lists more. The counts
 beside them and the status cover all of them. The text report states the
-coverage before the lines and again at the end.
+coverage before the lines and the status again at the end.
 
 The first data line of a CSV is about the period and the rest are events. The
 column `record` says `coverage` or `event`, so a period without events has one line.
@@ -218,10 +222,10 @@ column `record` says `coverage` or `event`, so a period without events has one l
 | `occurred_at` to `source_id` | Empty | The event |
 | `coverage_status` | Status of the period | The same |
 | `confirmed_through` | How far the period is confirmed, empty if it is not | Empty |
-| `gap_count`, `gaps` | All gaps, and those that are listed with their source, times and reason | Empty |
-| `set_aside`, `set_aside_undated` | Events that could not be processed, and those without a readable time | Empty |
+| `gap_count`, `gaps` | The number of all gaps, and up to 100 of them with their source, times and reason | Empty |
+| `set_aside`, `set_aside_undated` | Events that could not be processed, and those without a known time that may belong to the period | Empty |
 | `pending`, `lost` | Accepted and not stored yet, and lost, at most | Empty |
-| `conflicts`, `conflicts_undated` | Left out because of a shared ID, and those without a known time | Empty |
+| `conflicts`, `conflicts_undated` | Left out because of a shared ID, and those without a known time that may belong to the period | Empty |
 | `expired_before`, `interruptions` | How far retention reaches in, and what was lost that nobody can assign | Empty |
 
 An incomplete or unverified CSV also says so in its file name. A text report
@@ -262,7 +266,8 @@ After successful handling, the collector claims the period it delivered at
 `/api/v1/source/coverage` and then commits its position to `CheckpointStore`.
 `CollectedPage` holds one page of the log and says which period it proves.
 Without a checkpoint it asks there whether this is a first enrollment, which
-starts at the current end of the log, or a loss, which replays what is left.
+starts at the current end of the log by default, or a loss, which replays the
+retained log from 28 hours before the last confirmed time.
 See [coverage](SOURCES.md#coverage).
 
 Read `CoverageTest`, `StatementClassifierDifferentialTest`, `MySqlGeneralLogCollectorIntegrationTest`, `CheckpointStoreTest`,
