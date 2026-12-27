@@ -170,6 +170,7 @@ class MySqlGeneralLogCollectorTest {
         for (String start : List.of("SET @padding = '\ufffd", "INSERT INTO notes VALUES ('a'); ", "/*M! SELECT */ 1, '\ufffd",
                 "SELECT 'a\\'; SET sql_l\ufffdg_off = 1 -- '", "SELECT 'a\\', 'sql_l\ufffdg_off' INTO @x, @v -- '",
                 "SELECT 'a\\'; SET t\ufffdme_zone = 1 -- '", "SELECT 1 AS `\ufffd``; SET sql_l\ufffdg_off = 1 -- `",
+                "SELECT 'a\\'; SET @padding = '\ufffd", "DELETE FROM notes WHERE body = 'a\\', '\ufffd",
                 "SELECT " + "a.b, ".repeat(900) + "'\ufffd' INTO @v; SELECT '")) {
             assertThat(StatementClassifier.startsHarmless(start)).as(start).isFalse();
         }

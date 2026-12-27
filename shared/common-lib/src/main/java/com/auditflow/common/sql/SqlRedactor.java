@@ -70,7 +70,7 @@ public enum SqlRedactor {
             return new Redaction(null, false, false);
         }
         Reading reading = read(sql);
-        return new Redaction(render(sql, reading.kinds, 0, sql.length(), MAX_LENGTH), reading.ambiguousQuote,
+        return new Redaction(render(sql, reading.kinds, 0, sql.length()), reading.ambiguousQuote,
                 reading.executableComment);
     }
 
@@ -88,17 +88,31 @@ public enum SqlRedactor {
     }
 
     /**
-     * Whether one of the statements passes the test, each without its data. Only the test sees them,
-     * so they are not cut, and nothing can hide behind a long list of columns. Text after the last semicolon counts as a statement, even when there is none.
+     * One of several statements that were sent at once.
+     *
+     * @param query        without its data, cut at {@link #MAX_LENGTH}
+     * @param userVariable whether there is a MySQL user variable anywhere in it, also in the part that was cut off
      */
-    public boolean anyStatement(String sql, Predicate<String> test) {
+    public record Part(String query, boolean userVariable) {}
+
+    /**
+     * Whether one of the statements passes the test. A long first one hides no other. Text after the last semicolon
+     * counts as a statement, even when there is none.
+     */
+    public boolean anyStatement(String sql, Predicate<Part> test) {
         byte[] kinds = read(sql).kinds;
+        boolean variable = false;
         for (int start = 0, i = 0; i <= kinds.length; i++) {
             if (i == kinds.length || kinds[i] == CODE && sql.charAt(i) == ';') {
-                if (test.test(render(sql, kinds, start, i, sql.length()))) {
+                if (test.test(new Part(render(sql, kinds, start, i), variable))) {
                     return true;
                 }
                 start = i + 1;
+                variable = false;
+            } else if (kinds[i] == CODE && sql.charAt(i) == '@') {
+                boolean system = sql.startsWith("@@", i);
+                variable |= !system;
+                i += system ? 1 : 0;
             }
         }
         return false;
@@ -112,8 +126,8 @@ public enum SqlRedactor {
         }
     }
 
-    private static String render(String sql, byte[] kinds, int from, int to, int limit) {
-        StringBuilder out = new StringBuilder(Math.min(to - from, limit + 1));
+    private static String render(String sql, byte[] kinds, int from, int to) {
+        StringBuilder out = new StringBuilder(Math.min(to - from, MAX_LENGTH + 1));
         byte previous = SPACE;
         for (int i = from; i < to; i++) {
             byte kind = kinds[i];
@@ -121,7 +135,7 @@ public enum SqlRedactor {
                 if (previous == SPACE && !out.isEmpty()) {
                     out.append(' ');
                 }
-                if (out.length() >= limit) {
+                if (out.length() >= MAX_LENGTH) {
                     return out.append('…').toString();
                 }
                 out.append(kind == CODE ? sql.charAt(i) : '?');

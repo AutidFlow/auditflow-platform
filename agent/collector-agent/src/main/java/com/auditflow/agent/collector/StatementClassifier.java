@@ -116,8 +116,8 @@ final class StatementClassifier {
             "ANALYZE BEGIN CHECK CHECKSUM COMMIT DELETE DESC DESCRIBE DO DROP EXPLAIN FLUSH GRANT HANDLER HELP INSERT KILL "
             + "LOAD LOCK OPTIMIZE RELEASE RENAME REPAIR REPLACE REVOKE ROLLBACK SAVEPOINT SELECT SHOW START TABLE TRUNCATE "
             + "UNLOCK UPDATE USE VALUES WITH").split(" "));
-    /** It can keep a text that a procedure runs later. */
-    private static final Pattern USER_VARIABLE = Pattern.compile("(?<!@)@(?!@)");
+    /** What an application stores a picture with. */
+    private static final Set<String> STORES = Set.of("INSERT", "REPLACE", "UPDATE");
     /**
      * What ends in another place for the server than for {@link SqlRedactor}. In some character sets a space is not
      * ASCII, and a quote or backslash can be the second half of the character before it.
@@ -234,25 +234,27 @@ final class StatementClassifier {
      */
     private static boolean provenHarmless(String statement, boolean bounded, boolean executable) {
         return !executable && (bounded || !ANOTHER_STATEMENT.matcher(statement).find() && statement.indexOf('@') < 0)
-                && !SqlRedactor.MYSQL.anyStatement(statement, redacted -> !redacted.isEmpty() && canSilence(redacted, bounded));
+                && !SqlRedactor.MYSQL.anyStatement(statement, part -> !part.query().isEmpty() && canSilence(part, bounded));
     }
 
     /**
      * Whether what is visible of a long statement shows no sign of leaving the log or of setting a time zone. MySQL
      * cannot search one in another character set for a name with accents. Most of those store a picture, which can have
-     * any character in it, so where a string ends matters only if a name is visible.
+     * any character in it. So where a string ends matters to them only if a name is visible.
      */
     static boolean startsHarmless(String visible) {
         var redaction = SqlRedactor.MYSQL.inspect(visible);
-        boolean names = SILENCE.matcher(visible).find() || TIME_ZONE.matcher(visible).find();
-        return !redaction.executableComment()
-                && !SqlRedactor.MYSQL.anyStatement(visible, redacted -> canSilence(redacted, false))
-                && (!names || provenHarmless(visible, isBounded(redaction, visible), false));
+        if (redaction.executableComment() || SqlRedactor.MYSQL.anyStatement(visible, part -> canSilence(part, false))) {
+            return false;
+        }
+        return isBounded(redaction, visible) || STORES.contains(verb(redaction.query(), false))
+                && (!SILENCE.matcher(visible).find() && !TIME_ZONE.matcher(visible).find() || provenHarmless(visible, false, false));
     }
 
-    private static boolean canSilence(String redacted, boolean bounded) {
-        String code = redacted.replaceAll("`[^`]*`", "`");
-        return CANNOT_SILENCE.contains(verb(code, false)) ? USER_VARIABLE.matcher(code).find()
+    /** A user variable can keep a text that a procedure runs later. */
+    private static boolean canSilence(SqlRedactor.Part part, boolean bounded) {
+        String code = part.query().replaceAll("`[^`]*`", "`");
+        return CANNOT_SILENCE.contains(verb(code, false)) ? part.userVariable()
                 : !bounded || !CANNOT_ACT_LATER.matcher(code).find();
     }
 
@@ -262,8 +264,8 @@ final class StatementClassifier {
     }
 
     /** Whether a statement that nobody has the end of can turn out to define a routine, trigger or event. */
-    private static boolean canActLater(String redacted) {
-        String code = redacted.replaceAll("`[^`]*`", "`");
+    private static boolean canActLater(SqlRedactor.Part part) {
+        String code = part.query().replaceAll("`[^`]*`", "`");
         String verb = verb(code, false);
         if (verb.equals("CREATE") || verb.equals("ALTER")) {
             return !CANNOT_ACT_LATER.matcher(code).find();

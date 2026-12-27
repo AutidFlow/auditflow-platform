@@ -85,6 +85,18 @@ class SqlRedactorTest {
                 .isEqualTo("SELECT ? UNION SELECT ? FROM payments");
     }
 
+    @Test
+    void aUserVariableIsFoundWhereverItStands() {
+        String columns = "a.b, ".repeat(SqlRedactor.MAX_LENGTH);
+        for (String sql : List.of("SELECT " + columns + "@v := 1", "SELECT 1; SELECT 1.0INTO @`v`; SELECT 2", "SELECT @@a, @v")) {
+            assertThat(MYSQL.anyStatement(sql, SqlRedactor.Part::userVariable)).isTrue();
+        }
+        for (String sql : List.of("SELECT " + columns + "@@session.a", "SELECT '@v', `@v` /* @v */ -- @v")) {
+            assertThat(MYSQL.anyStatement(sql, SqlRedactor.Part::userVariable)).isFalse();
+        }
+        assertThat(MYSQL.anyStatement("SELECT @v; SELECT 2", part -> part.query().equals("SELECT ?") && part.userVariable())).isFalse();
+    }
+
     /** MySQL takes any control character for the space that has to follow the dashes. */
     @Test
     void aControlCharacterAfterTheDashesStartsAComment() {

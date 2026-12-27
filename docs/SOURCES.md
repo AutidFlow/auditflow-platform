@@ -115,7 +115,7 @@ That holds only if it is certain how MySQL reads the statement and if no procedu
 - one with a comment that only some servers run, `/*! ... */` or `/*M! ... */`, outside of strings
 - one that is a `SET`, `CREATE` or `ALTER`, or has an `@` or a semicolon that something follows, also in a string, if the end of a string or name depends on the session: a backslash before a quote, or a character that is not ASCII before a backtick or before a backslash and a quote. If an application writes a quote as `\'`, a user who types a quote, a semicolon or `@`, and the name of the setting can therefore end coverage. Let the driver send parameters or double the quotes.
 
-MySQL ignores accents in the name, so `sql_lög_off` counts as well. In a statement that is longer than the collector reads and not valid UTF-8, nobody can search for such a spelling. It ends coverage unless the part that the collector reads consists of harmless statements, such as an `INSERT` with a picture.
+MySQL ignores accents in the name, so `sql_lög_off` counts as well. In a statement that is longer than the collector reads and not valid UTF-8, nobody can search for such a spelling. It ends coverage unless the part that the collector reads consists of harmless statements, such as an `INSERT` with a picture. If the end of a string in that part depends on the session, only `INSERT`, `REPLACE` and `UPDATE` count as harmless.
 
 ## Check event attribution
 

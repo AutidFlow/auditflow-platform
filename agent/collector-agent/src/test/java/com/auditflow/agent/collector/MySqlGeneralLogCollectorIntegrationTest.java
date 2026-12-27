@@ -182,6 +182,28 @@ class MySqlGeneralLogCollectorIntegrationTest {
         assertThat(drain(collector(500, Duration.ofHours(1)))).isEmpty();
     }
 
+    /** One that needs too much memory would stop the collector at its row again and again. Anybody can send one. */
+    @Test
+    void severalOfTheLongestStatementsFitIntoOnePage() {
+        long longest = Runtime.getRuntime().maxMemory() / 16;
+        db.execute("SET GLOBAL general_log = OFF");
+        try {
+            db.execute("CREATE TABLE mysql.long_log LIKE mysql.general_log");
+            // all of it is code, and a character that is not latin1 doubles what a text takes
+            for (String end : List.of("a.b FROM sql_log_off", "a.b FROM sql_log_off", "a.b INTO @v FROM sql_log_off", "\u00ff.b" + ", a.b".repeat(20))) {
+                db.update("INSERT INTO mysql.long_log SELECT NOW(6), 'root[root] @ localhost []', 7, 1, 'Query', CONCAT("
+                        + "CAST('SELECT \u540d.b, ' AS BINARY), REPEAT('a.b, ', ?), CAST(CONVERT(? USING latin1) AS BINARY))", longest / 5 - 10, end);
+            }
+            db.execute("RENAME TABLE mysql.general_log TO mysql.replaced_log, mysql.long_log TO mysql.general_log");
+            db.execute("DROP TABLE mysql.replaced_log");
+        } finally {
+            db.execute("SET GLOBAL general_log = ON");
+        }
+        assertThat(drain(collector(500, Duration.ofDays(1)))).filteredOn(event -> event.getQuery() != null
+                        && event.getQuery().startsWith("SELECT \u540d.b, a.b")).extracting(AuditEvent::getAction)
+                .containsExactly("SELECT", "SELECT", "AUDIT_CONFIG_CHANGE", "SELECT");
+    }
+
     @Test
     void everyStatementInABacklogLargerThanOneBatchIsCollectedExactlyOnce() {
         var collector = collector(8, Duration.ZERO);
