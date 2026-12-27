@@ -375,7 +375,8 @@ drill_restore() {
   repeat_refusals collector-agent mysql-load-01
   # Nor what was accepted after it. What expires before it is read again can be anybody's.
   [[ $(scalar 'count(*)>0 FROM ledger_starts') == t ]]
-  db -q -c 'DELETE FROM ledger_starts'
+  db -q -c 'DO $$ BEGIN PERFORM forget_ledger(); END $$'
+  [[ $(scalar 'count(*) FROM ledger_starts') == 0 && $(scalar 'count(*) FROM processing_interruptions') == 0 ]]
   [[ $(scalar "count(*) FROM ingestion_sources WHERE kind='api' AND retired_at IS NULL") == 0 ]]
 
   observe

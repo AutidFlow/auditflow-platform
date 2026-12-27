@@ -287,6 +287,7 @@ happens in four cases:
   expired or were on a replaced topic.
 - A record from before this ledger, that a restored ledger has forgotten, or that
   was read before the first entry of its partition, [is damaged](RECOVERY.md#damaged-records).
+  So is one that was set aside for nobody shortly before the backup that was restored.
 - A topic is [replaced](PUBLICATION.md#a-recreated-raw-topic) and one of its partitions never got an accepted event.
   Nothing shows since when the ledger covers that partition, so this also
   happens **without any loss**. It is likely with few customers.

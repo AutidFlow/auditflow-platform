@@ -205,10 +205,11 @@ carry. These are the steps that concern publication:
 2. Restore all tables from one backup. Never restore `processing_progress`
    separately. A backup from before the first start on V19 has no positions.
    The worker then reads everything that is retained, as on that first start.
-3. As the owner run `DELETE FROM ledger_starts;`. The restored ledger does not
+3. As the owner run `SELECT forget_ledger();`. The restored ledger does not
    know what was accepted after the backup, so it must not claim to. Everybody then
    hears of a record from before the next entry of intake that expired, or that
-   has no entry and cannot be read. [Nobody is named](RECOVERY.md#damaged-records). Do the same
+   has no entry and cannot be read, and of one that was set aside for nobody shortly
+   before the backup, whose entry may be missing from it. [Nobody is named](RECOVERY.md#damaged-records). Do the same
    after a failover to a replica that lacked the last commits, and step 5 too.
 4. List the evidence objects written after the backup. Their upload receipts
    are gone. Verify each object as described above and record its receipt

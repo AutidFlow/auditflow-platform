@@ -345,7 +345,7 @@ ALTER TABLE ${flyway:defaultSchema}.accepted_batches ENABLE ROW LEVEL SECURITY;
 -- The first position on record in each partition. From there on, what is not in
 -- accepted_batches is stored, or was accepted from nobody so far. Before it, and in a partition
 -- without a row, it can be anybody's. A restored backup does not know what it
--- has forgotten, so its owner deletes these rows before enrichment starts.
+-- has forgotten, so its owner calls forget_ledger before enrichment starts.
 -- No later claim lowers the position: one customer's credential would then take
 -- the notice of a loss away from all the others. Only a log that starts over does,
 -- if the ledger was kept before that. Passed says that storage has reached it.
@@ -588,6 +588,21 @@ BEGIN
     RETURN NEXT;
 END $$;
 
+-- For the owner of a restored database, before enrichment starts. The ledger must not
+-- claim to know what was accepted after the backup. A receipt without a customer from
+-- shortly before it can have lost its entry too: enrichment is sometimes faster than
+-- intake, and does not read that record again. Then it can be anybody's. The backup is
+-- no older than the confirmed time. Intake needs seconds for an entry, so an hour is ample.
+CREATE FUNCTION ${flyway:defaultSchema}.forget_ledger()
+RETURNS void LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    PERFORM ${flyway:defaultSchema}.note_interruption(least(s.broker_at, clock_timestamp()), 'OWNER_UNKNOWN')
+       FROM ${flyway:defaultSchema}.set_aside_events s
+      WHERE s.consumer = 'enrichment' AND s.customer_id IS NULL
+        AND s.recorded_at > coalesce((SELECT c.through FROM ${flyway:defaultSchema}.processing_confirmed c), '-infinity') - interval '1 hour';
+    DELETE FROM ${flyway:defaultSchema}.ledger_starts;
+END $$;
+
 -- Mark accepted events in a range of positions as lost, unless they are stored.
 -- Only a part of a batch may be. Split it. Returns how many events that is.
 CREATE FUNCTION ${flyway:defaultSchema}.lose_accepted(
@@ -760,7 +775,7 @@ REVOKE ALL ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, 
     ${flyway:defaultSchema}.is_stored(bigint, timestamptz, bigint, timestamptz),
     ${flyway:defaultSchema}.settle_accepted_batches(integer),
     ${flyway:defaultSchema}.outstanding_events(text, timestamptz, timestamptz),
-    ${flyway:defaultSchema}.note_interruption(timestamptz, text),
+    ${flyway:defaultSchema}.note_interruption(timestamptz, text), ${flyway:defaultSchema}.forget_ledger(),
     ${flyway:defaultSchema}.record_expired_records(text, text, integer, bigint, timestamptz),
     ${flyway:defaultSchema}.accept_replaced_topic(text, text, timestamptz) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION ${flyway:defaultSchema}.record_accepted_batch(

@@ -196,8 +196,8 @@ recorded, they are unverified. The code tour lists
   The first entry of a partition sets it, and no later one lowers it. Only
   `accept_lost_log` does, if the ledger was already kept when the log was lost.
   `passed` says that storage has got that far.
-  No runtime login can read it. After a restore
-  [the owner empties it](RECOVERY.md#5-database-lost-restore-from-a-backup).
+  No runtime login can read it. After a restore the owner empties it with
+  [`forget_ledger()`](RECOVERY.md#5-database-lost-restore-from-a-backup).
 - `ingestion_sources.earliest_event_at` is the time of the earliest event that
   a source delivered from before its enrollment. The source counts as active
   from then on. V19 fills it from the stored events. After a restore

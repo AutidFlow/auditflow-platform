@@ -21,8 +21,8 @@ period arrives while enrichment is stopped, and again before the restore. After
 the restore one accepted record and one that nobody sent are damaged, both with
 the key of a customer whose record it is not, and then the queue drops an
 accepted event of one customer. Last, a session dates its activity in another
-time zone. A damaged record from between the backup and the loss is not in it,
-because no later report of that day could be complete.
+time zone. A damaged record from shortly before the backup, or from between it and
+the loss, is not in it, because no later report of that day could be complete.
 `ProcessingRecoveryIntegrationTest` and `ReportCoverageTest` have that case. It prints
 recovery seconds and measured loss per drill and fails on any difference it
 cannot explain.
@@ -324,13 +324,16 @@ and approval changes made since the previous one. For a source, keep the exact
    enrichment starts:
 
    ```sql
-   DELETE FROM ledger_starts;
+   SELECT forget_ledger();
    ```
 
    It lacks what was accepted after the backup, but still says that it knows
-   everything. If some of that expires before it is read again, only this makes
-   the reports incomplete. The same goes for what [is damaged](#damaged-records)
-   of it. Intake begins a new one when it opens.
+   everything. If some of that expires before it is read again, or
+   [is damaged](#damaged-records), only this makes the reports incomplete. A damaged
+   record that was set aside just before the backup is not read again, and its entry
+   can be newer than the backup. So each receipt without a customer from the last hour
+   before `processing_confirmed.through` in the backup, or later, becomes
+   `OWNER_UNKNOWN` here. Intake begins a new ledger when it opens.
 10. Start enrichment. Its stored positions are behind the consumer group, so it
     goes back by itself. Never reset its group. **Keep the gateway closed until
     all three hold.** The ledger of accepted events is as old as the backup, so
@@ -399,7 +402,10 @@ a valid customer ID.
   [for any customer](SECURITY.md#what-a-loss-tells-other-customers). This concerns
   records from before V19, records that a restored database has forgotten, and a
   record that enrichment read before intake had written the very first entry of
-  its partition. Nothing takes the notice back, also not when the owner is found.
+  its partition. After a restore it also concerns
+  [receipts from shortly before the backup](#5-database-lost-restore-from-a-backup),
+  although the ledger did reach back to them. Nothing takes the notice back, also
+  not when the owner is found.
 
 A receipt that is already there keeps its customer when the record is read again.
 

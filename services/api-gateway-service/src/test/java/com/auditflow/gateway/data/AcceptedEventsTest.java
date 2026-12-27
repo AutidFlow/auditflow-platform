@@ -105,7 +105,8 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                     "INSERT INTO accepted_batches (topic) VALUES ('t')",
                     "SELECT accept_replaced_topic('audit-events', '" + NEW_TOPIC + "', now())", "SELECT refresh_earliest_events()",
                     "SELECT accept_lost_log('audit-events', now())", "SELECT lose_accepted('t', 't', 0, 0, 1, now())",
-                    "SELECT is_stored(1, now(), 2, now())", "SELECT note_interruption(now(), 'RECORDS_EXPIRED')")) {
+                    "SELECT is_stored(1, now(), 2, now())", "SELECT note_interruption(now(), 'RECORDS_EXPIRED')",
+                    "SELECT forget_ledger()")) {
                 denied(db, sql);
             }
             if (!workload.equals("ingestion")) {
@@ -445,6 +446,35 @@ class AcceptedEventsTest extends RuntimeLoginTest {
             assertThat(interruptions()).as("sent at " + sentAt).containsExactly("OWNER_UNKNOWN " + jdbc.queryForObject(
                     "SELECT date_trunc('day', now() + interval '5 minutes', 'UTC') + interval '24 hours'", Timestamp.class).toInstant());
         }
+    }
+
+    /** Intake needs seconds for an entry. What nobody claimed for an hour before the backup was nobody's. */
+    @Test
+    void aRestoredLedgerForgetsItsStartAndDoubtsOnlyRecentReceiptsWithoutACustomer() {
+        accept(source("first"), TOPIC, "{1}");
+        setAside(TOPIC, 1, "first", null);
+        setAside(TOPIC, 2, null, null);
+        jdbc.update("UPDATE set_aside_events SET broker_at = '2026-09-01T12:00:00Z', recorded_at = now() - interval '62 minutes'");
+        jdbc.queryForObject("SELECT confirm_processing(now() - interval '1 minute')", Timestamp.class);
+        login("alerting").update("INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, broker_at)"
+                + " VALUES ('alerting', 'audit-events-enriched', ?, 0, 2, now())", TOPIC);
+        jdbc.execute("SELECT forget_ledger()");
+        assertThat(interruptions()).isEmpty();
+        assertThat(jdbc.queryForList("SELECT FROM ledger_starts")).isEmpty();
+
+        jdbc.update("UPDATE set_aside_events SET recorded_at = now() - interval '59 minutes' WHERE consumer = 'enrichment'");
+        List<String> told = List.of("OWNER_UNKNOWN 2026-09-02T00:00:00Z");
+        for (int again = 0; again < 2; again++) {
+            jdbc.execute("SELECT forget_ledger()");
+            assertThat(interruptions()).isEqualTo(told);
+        }
+
+        // Nothing was confirmed yet, so the backup can be of any age
+        jdbc.update("DELETE FROM processing_interruptions");
+        jdbc.update("DELETE FROM processing_confirmed");
+        jdbc.update("UPDATE set_aside_events SET recorded_at = now() - interval '9 days'");
+        jdbc.execute("SELECT forget_ledger()");
+        assertThat(interruptions()).isEqualTo(told);
     }
 
     /** Enrichment can be faster than the first entry of a partition. Its customer still gets the receipt, and the notice stays. */

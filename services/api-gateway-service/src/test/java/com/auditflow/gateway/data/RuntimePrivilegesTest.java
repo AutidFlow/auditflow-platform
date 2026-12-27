@@ -230,9 +230,9 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
                 "SELECT event_id FROM set_aside_events", String.class)).containsExactly("lost"));
     }
 
-    /** It is nobody's accepted event, or the ledger would name them. No customer hears of it. */
+    /** Only owner_of_damaged and forget_ledger decide whether everybody has to hear of it (OWNER_UNKNOWN). */
     @Test
-    void anUnattributableRecordInterruptsNobody() {
+    void aReceiptWithoutACustomerAddsNoInterruptionByItself() {
         login("enrichment").update(SET_ASIDE, "enrichment", "audit-events", 3, null, null);
         assertThat(jdbc.queryForList("SELECT * FROM processing_interruptions")).isEmpty();
         assertThatThrownBy(() -> insert("processing_interruptions", "to_at", Instant.now(), "reason", "UNATTRIBUTED_RECORD"))

@@ -436,11 +436,7 @@ class ReportCoverageTest extends DatabaseTest {
             covered(customer);
             summary(customer).andExpect(jsonPath("$.coverage.status").value("COMPLETE"));
         }
-        // As enrichment does it
-        jdbc.update("""
-                INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, customer_id, source_id, occurred_at, broker_at)
-                SELECT 'enrichment', 'audit-events', repeat('b', 22), 0, 7, o.*, ?::timestamptz
-                FROM owner_of_damaged('audit-events', repeat('b', 22), 0, 7, ?::timestamptz) o""", day(20).toString(), day(20).toString());
+        setAsideDamaged(7);
 
         for (String customer : List.of("acme", "other-co")) {
             summary(customer).andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
@@ -455,6 +451,40 @@ class ReportCoverageTest extends DatabaseTest {
                         .contains("INCOMPLETE", "a record could not be read, and nobody can tell whose it was");
             }
         }
+    }
+
+    /** The backup has the receipt and the position, but not the entry that intake wrote a moment later. The record is not read again. */
+    @Test
+    void aReceiptWhoseEntryTheBackupMissedConcernsEverybodyAfterTheRestore() throws Exception {
+        for (String customer : List.of("acme", "other-co")) {
+            covered(customer);
+        }
+        String topic = "b".repeat(22);
+        insert("ledger_starts", "topic", "audit-events", "topic_id", topic, "partition", 0, "ledgered_from", 0L);
+        setAsideDamaged(7);
+        jdbc.queryForObject("SELECT record_processing_progress('audit-events', ?, 0, 8, NULL, NULL)", Long.class, topic);
+        jdbc.queryForObject("SELECT confirm_processing(now())", Object.class);
+        for (String customer : List.of("acme", "other-co")) {
+            summary(customer).andExpect(jsonPath("$.coverage.status").value("COMPLETE"));
+        }
+
+        jdbc.execute("SELECT forget_ledger()");
+
+        for (String customer : List.of("acme", "other-co")) {
+            summary(customer).andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                    .andExpect(jsonPath("$.coverage.interruptions[*].reason").value(equalTo(List.of("OWNER_UNKNOWN"))))
+                    .andExpect(jsonPath("$.coverage.setAside").value(0))
+                    .andExpect(jsonPath("$.coverage.setAsideUndated").value(0));
+        }
+    }
+
+    /** As enrichment does it. */
+    private void setAsideDamaged(long offset) {
+        jdbc.update("""
+                INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, customer_id, source_id, occurred_at, broker_at)
+                SELECT 'enrichment', 'audit-events', repeat('b', 22), 0, ?, o.*, ?::timestamptz
+                FROM owner_of_damaged('audit-events', repeat('b', 22), 0, ?, ?::timestamptz) o""",
+                offset, day(20).toString(), offset, day(20).toString());
     }
 
     private List<String> everyFormat(String customer) throws Exception {
