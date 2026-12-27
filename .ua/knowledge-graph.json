@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-27T06:11:56.000Z",
-    "gitCommitHash": "290b9a87ec1ccda574f9061e924e7d72f1ff7bd3"
+    "analyzedAt": "2026-12-27T09:50:00.000Z",
+    "gitCommitHash": "e39f04bfb394b1f02b3e14f302ea2223812d7223"
   },
   "nodes": [
     {
@@ -213,7 +213,7 @@
       "type": "file",
       "name": "MySqlGeneralLogCollector.java",
       "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
-      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming. Claims only periods that the log can prove, names every break, notices rows dated in another time zone and stops claiming when a session may have left the log.",
+      "summary": "Verifies the MySQL server UUID on the log connection and checks the prior position before resuming. Claims only periods that the log can prove, names every break, notices rows dated in another time zone and routines that set one and stops claiming when a session may have left the log.",
       "tags": [
         "collector",
         "mysql",
@@ -252,9 +252,22 @@
       "type": "file",
       "name": "StatementClassifier.java",
       "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/StatementClassifier.java",
-      "summary": "Classifies SQL statements by the activity they describe.",
+      "summary": "Classifies SQL statements by the activity they describe. A statement that names sql_log_off counts as leaving the log unless it is proven harmless.",
       "tags": [
         "collector",
+        "mysql",
+        "classification"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:agent/collector-agent/src/test/java/com/auditflow/agent/collector/StatementClassifierDifferentialTest.java",
+      "type": "file",
+      "name": "StatementClassifierDifferentialTest.java",
+      "filePath": "agent/collector-agent/src/test/java/com/auditflow/agent/collector/StatementClassifierDifferentialTest.java",
+      "summary": "Disguises thousands of statements, runs them on a real MySQL and checks that the classifier reports each one that left the log, set a time zone or created a routine that can.",
+      "tags": [
+        "test",
         "mysql",
         "classification"
       ],
@@ -4805,6 +4818,14 @@
       "description": "Use its settings for the admin client.",
       "direction": "forward",
       "weight": 0.6
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/StatementClassifier.java",
+      "target": "file:agent/collector-agent/src/test/java/com/auditflow/agent/collector/StatementClassifierDifferentialTest.java",
+      "type": "tested_by",
+      "description": "Compare each finding with what MySQL did.",
+      "direction": "forward",
+      "weight": 0.9
     }
   ],
   "layers": [
@@ -4844,7 +4865,8 @@
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/publish/IngestionPublisher.java",
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/publish/Quarantine.java",
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CoverageClaim.java",
-        "file:agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java"
+        "file:agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java",
+        "file:agent/collector-agent/src/test/java/com/auditflow/agent/collector/StatementClassifierDifferentialTest.java"
       ]
     },
     {

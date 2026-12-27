@@ -261,7 +261,7 @@ Without a checkpoint it asks there whether this is a first enrollment, which
 starts at the current end of the log, or a loss, which replays what is left.
 See [coverage](SOURCES.md#coverage).
 
-Read `CoverageTest`, `MySqlGeneralLogCollectorIntegrationTest`, `CheckpointStoreTest`,
+Read `CoverageTest`, `StatementClassifierDifferentialTest`, `MySqlGeneralLogCollectorIntegrationTest`, `CheckpointStoreTest`,
 `SqlRedactorTest` and `IngestionPublisherTest`.
 
 ## 7. Verify the assembled system
