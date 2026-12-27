@@ -95,6 +95,11 @@
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
         <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <!-- The parent's, and a heap on which the collector reads less of a
+               statement than the log keeps, on any machine. -->
+          <argLine>-Dapi.version=1.44 -Xmx224m</argLine>
+        </configuration>
         <executions>
           <!-- What ships is the repackaged jar, and that exists only after
                the package phase. The unit test run cannot see a driver that

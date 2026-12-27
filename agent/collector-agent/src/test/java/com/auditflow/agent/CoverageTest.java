@@ -15,6 +15,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.PermissionDeniedDataAccessException;
@@ -1141,28 +1142,83 @@ class CoverageTest {
         assertOpenGap(before);
     }
 
-    /** The log keeps no more than 16 MB of a statement, and the collector may read less. */
+    /** Large inserts are ordinary. MySQL looks at the part that the collector does not read. */
     @Test
-    void aStatementThatIsCutOffCanHideAnAttempt() {
+    void aLongStatementThatDoesNotNameTheSettingIsDeliveredAndEndsNothing() {
         acme.poll();
-        List<Span> before = acme.spans();
-        tryToLeaveTheLog("SET @padding = '" + "x".repeat(1 << 24) + "', SESSION sql_log_off = 1");
+        tryToLeaveTheLog("INSERT INTO shop.notes (created_at, event_id) VALUES ('" + "x".repeat(15 << 20) + "')");
+        acme.db.execute("SET autocommit=1 /* " + "x".repeat(15 << 20) + " */");
+        Instant after = acme.now();
         acme.poll();
         acme.poll();
-        assertOpenGap(before);
+        assertThat(delivered).extracting(Delivered::action).contains("INSERT", "SET");
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
+        assertThat(acme.spans().get(0).to).isAfterOrEqualTo(after);
     }
 
-    /** What was cut off can be anything, and nothing shows that this was not a routine. */
-    @Test
-    void aDefinitionThatIsCutOffBeforeItsKindEndsCoverageForGood() throws Exception {
+    /** The collector reads less than 15 MB here, and the log itself keeps less than 16. What it cut off is unknown. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
+            "15 | false | SET @padding = '%s', SESSION SQL_Log_Off = 1",
+            "15 | true  | create /* TABLE %s */ Procedure shop.leave() SET Sql_Log_Off = 1",
+            "16 | false | INSERT INTO shop.notes (created_at, event_id) VALUES ('%s')",
+            "16 | true  | CREATE EVENT shop.leave ON SCHEDULE EVERY 1 DAY COMMENT '%s' DO SET sql_log_off = 1"})
+    void aLongStatementThatCanHideAnAttemptEndsCoverage(int megabytes, boolean lasting, String statement) throws Exception {
         acme.poll();
         List<Span> before = acme.spans();
-        tryToLeaveTheLog("CREATE /* TABLE " + "x".repeat(1 << 24) + " */ PROCEDURE shop.leave() SET sql_log_off = 1");
-        acme.poll();
-        acme.restartServer();
+        tryToLeaveTheLog(statement.formatted("x".repeat(megabytes << 20)));
         acme.poll();
         acme.poll();
         assertOpenGap(before);
+
+        acme.restartServer();
+        Instant up = acme.now();
+        acme.poll();
+        acme.poll();
+        if (lasting) {
+            assertOpenGap(before);
+        } else {
+            assertThat(acme.spans()).hasSize(2);
+            assertGap(acme.spans(), 1, "RECORDING_OFF", up, up);
+        }
+    }
+
+    /** With log_raw, everything that a client sends at once is one row. */
+    @Test
+    void aRoutineBehindALongFirstStatementEndsCoverageForGood() throws Exception {
+        acme.db.execute("SET GLOBAL log_raw = ON");
+        try {
+            acme.poll();
+            List<Span> before = acme.spans();
+            try (var db = DriverManager.getConnection(acme.root.getUrl() + "?allowMultiQueries=true", "root", "test");
+                 var session = db.createStatement()) {
+                session.execute("SELECT LENGTH('" + "x".repeat(15 << 20)
+                        + "'); CREATE PROCEDURE shop.leave() SET SESSION sql_log_off = 1");
+            }
+            acme.poll();
+            assertOpenGap(before);
+            acme.restartServer();
+            acme.poll();
+            acme.poll();
+            assertOpenGap(before);
+        } finally {
+            acme.db.execute("SET GLOBAL log_raw = OFF");
+            acme.db.execute("DROP PROCEDURE IF EXISTS shop.leave");
+        }
+    }
+
+    /** The rows that an enrollment skips are decided in the same way. */
+    @Test
+    void aLongStatementFromBeforeTheEnrollmentCountsOnlyIfItNamesTheSetting() {
+        tryToLeaveTheLog("SET @padding = '" + "x".repeat(15 << 20) + "', SESSION SQL_Log_Off = 1");
+        beta.db.execute("SELECT LENGTH('" + "x".repeat(15 << 20) + "')");
+        for (Source source : List.of(acme, beta)) {
+            source.poll();
+            source.poll();
+        }
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "RECORDING_OFF");
+        assertThat(beta.reasons()).containsExactly("FIRST_ENROLLMENT");
+        assertThat(beta.spans()).allSatisfy(span -> assertThat(span.to).isAfter(span.from));
     }
 
     private void tryToLeaveTheLog(String statement) {

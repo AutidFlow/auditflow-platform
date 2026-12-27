@@ -62,8 +62,9 @@ If the clock was ahead and steps back, the period confirmed last can end up to f
 | --- | --- |
 | Somebody set `sql_log_off` globally, or a session set its own | After a restart of the server, which ends those sessions |
 | A statement that can set it, although it failed. MySQL logs a refused attempt just like a successful one. Any account that can log in can therefore end coverage. | After a restart of the server |
-| Any statement that is longer than the collector reads, which is a sixteenth of its memory and at most 16 MB. What was cut off can be anything, also a second statement. A large `INSERT` therefore ends coverage too. | After a restart of the server |
-| Such a statement that begins with `CREATE`, `ALTER` or something unknown, unless what is left of it names another kind of object, such as a table, view, index, user or database. It can have been a routine. | Never for this enrollment, as below |
+| A statement that is longer than the collector reads and names `sql_log_off` anywhere, also in its data. The collector reads a sixteenth of its memory at most. MySQL searches the rest, so other long statements, such as a large `INSERT`, end nothing. | After a restart of the server |
+| Any statement of 16 MB or more. The log itself cuts it there, so nobody can say what followed. | After a restart of the server |
+| One of these two that also has the word `CREATE` or `ALTER`, and `PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT`. With `log_raw` a routine can stand behind a harmless first statement. | Never for this enrollment, as below |
 | `CREATE` or `ALTER` of a routine, trigger or event whose text names `sql_log_off`. What it does later is not logged, and a restart does not remove it. | Never for this enrollment. A server UUID has one enrollment for its lifetime, so it takes a new server with its own UUID, without that object. |
 
 Each statement is delivered as an `AUDIT_CONFIG_CHANGE` or with its own verb, with the account that sent it. Restrict who may set `sql_log_off` and who may create routines.
@@ -76,6 +77,7 @@ At the first enrollment, without a checkpoint and after an upgrade the collector
 
 - A session that left the log before the oldest row that is still there. MySQL 9 records a change of the setting in `performance_schema.variables_info`, so there this shows until the next restart. Restart an older server right before enrolling it.
 - A routine, trigger or event that existed before the oldest row, or that builds the statement from parts so that its text does not name `sql_log_off`. Search `information_schema.routines`, `triggers` and `events` before enrollment, and restrict `CREATE ROUTINE`, `TRIGGER` and `EVENT` afterwards.
+- A routine, trigger or event in a statement of 16 MB or more, if the words that define it come after what the log keeps. Such a statement ends coverage, but only until the next restart. Search again before that restart.
 
 [The runbooks](RECOVERY.md) say what to do about each of these gaps. None of them closes one.
 

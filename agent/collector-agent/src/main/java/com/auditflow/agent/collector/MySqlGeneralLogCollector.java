@@ -55,16 +55,29 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private static final String FIXTURE = """
             SELECT @@global.server_uuid, customer_id, mysql_instance
             FROM auditflow_fixture.synthetic_source LIMIT 2""";
+    /** In bytes. The log itself cuts what is longer. */
+    private static final long LONGEST_STATEMENT = (1 << 24) - 1;
+    /** All of a statement. As latin1 any bytes are text, and case does not matter. */
+    private static final String WHOLE = "CONVERT(argument USING latin1)";
+    private static final String NAMES = WHOLE + " LIKE '%sql|_log|_off%' ESCAPE '|'";
+    /**
+     * Whether it can define a routine. {@code created_at} is no CREATE, so what can follow the word is spelled out. A
+     * regular expression would be shorter, but MySQL gives up on one in a long text, and the page could never be read.
+     */
+    private static final String DEFINES = contains("PROCEDURE", "FUNCTION", "TRIGGER", "EVENT") + " AND "
+            + contains(Stream.of("CREATE", "ALTER").flatMap(verb -> " \t\n\u000b\f\r\u00a0/*#-".chars()
+                    .mapToObj(next -> verb + (char) next)).toArray(String[]::new));
+    /** See {@link LogRow.Cut}. MySQL stops at the first case that applies, so only a long statement is searched. */
     private static final String ROWS = """
             SELECT event_time, UNIX_TIMESTAMP(event_time) AS written, user_host, thread_id, @@global.server_uuid AS instance_id,
                    thread_id = CONNECTION_ID() AS ours, command_type, LEFT(argument, ?) AS argument,
-                   LENGTH(argument) >= ? AS cut
-            FROM mysql.general_log""";
+                   CASE WHEN LENGTH(argument) < ? THEN 'NO'
+                        WHEN LENGTH(argument) < """ + LONGEST_STATEMENT + " AND NOT " + NAMES + " THEN 'HARMLESS'"
+            + " WHEN " + DEFINES + " THEN 'LASTING' ELSE 'SILENCING' END AS cut FROM mysql.general_log";
     private static final String READ = ROWS + " LIMIT ?, ?";
-    /** The rows that can be about leaving the log. As latin1 any bytes are text, and case does not matter. */
-    private static final String SILENCING = ROWS + " " + """
-            WHERE command_type IN ('Query', 'Execute') AND (LENGTH(argument) >= ?
-                OR CONVERT(argument USING latin1) COLLATE latin1_general_ci LIKE '%sql|_log|_off%' ESCAPE '|')""";
+    /** The rows that can be about leaving the log. */
+    private static final String SILENCING = ROWS + " WHERE command_type IN ('Query', 'Execute') AND (LENGTH(argument) >= "
+            + LONGEST_STATEMENT + " OR " + NAMES + ")";
     private static final String COUNT = "SELECT COUNT(*) FROM mysql.general_log";
     private static final String TIMES =
             "SELECT event_time, UNIX_TIMESTAMP(event_time) AS written FROM mysql.general_log";
@@ -80,8 +93,6 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     /** Room on a page for our own rows. Reading one writes 22 with the driver's, and a page has to get past them. */
     private static final int OWN_ROWS = 64;
 
-    /** In bytes. The log itself cuts what is longer. */
-    private static final long LONGEST_STATEMENT = (1 << 24) - 1;
     /**
      * Looking at a statement takes several times its size in memory. On a
      * small heap one huge statement would stop the agent at its row for good,
@@ -94,6 +105,10 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private static final Duration ZONES = Duration.ofHours(28);
     /** The registry takes no claim that is further ahead of its own clock. */
     private static final Duration AHEAD = Duration.ofMinutes(5);
+
+    private static String contains(String... words) {
+        return Stream.of(words).map(word -> WHOLE + " LIKE '%" + word + "%'").collect(Collectors.joining(" OR ", "(", ")"));
+    }
 
     private final DataSource database;
     private final ConfirmedCoverage confirmed;
@@ -241,7 +256,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                         .orElse(Silence.NONE).and(found);
             }
             return found;
-        }, MAX_STATEMENT, MAX_STATEMENT, MAX_STATEMENT);
+        }, MAX_STATEMENT, MAX_STATEMENT);
     }
 
     /** Whether a row can have been written since the server started. If in doubt, it was. */
@@ -328,7 +343,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         boolean ours = rows.getBoolean("ours") && (!command.equals("Query") && !command.equals("Execute")
                 || OWN.contains(SqlRedactor.MYSQL.redact(text)));
         return new LogRow(id, LogSettings.instant(rows.getBigDecimal("written")),
-                rows.getString("user_host"), thread, ours, command, text, rows.getBoolean("cut"));
+                rows.getString("user_host"), thread, ours, command, text, LogRow.Cut.valueOf(rows.getString("cut")));
     }
 
     private final class Page {

@@ -127,7 +127,8 @@ about planned restarts and keep them short.
 until recording is back. One that stays open although the log is on has
 [another cause](SOURCES.md#sessions-outside-the-log): a session may have left
 the log, or somebody tried to. The `AUDIT_CONFIG_CHANGE` event of that source
-says which account it was.
+says which account it was. If none does, a statement was too long for the log
+or for the collector, and its event has its own verb.
 
 1. Preserve the old log table if it still exists. The collector never reads it.
 2. Check `general_log`, `log_output` and who can change them.
