@@ -620,7 +620,8 @@ END $$;
 -- For the owner, once the record at a disputed position is proven to be of the customer
 -- who made this claim. The receipt is theirs then, with the time of their event. The
 -- event of whoever had the receipt is neither stored nor on the topic. If their own claim is
--- settled, only the receipt knows of it, so it goes on record as lost. Without a time it can be
+-- settled, only the receipt knows of it, so it goes on record as lost. A claim that is newer than
+-- the receipt is not the one that got it. Without a time the event can be
 -- from any time up to its arrival. Intake needs seconds for an entry, so an hour is ample.
 -- Returns the ID of that entry, or null if there is none.
 CREATE FUNCTION ${flyway:defaultSchema}.give_disputed_record(claim_id bigint, at_offset bigint)
@@ -642,7 +643,7 @@ BEGIN
     IF receipt.customer_id IS NOT NULL AND NOT EXISTS (SELECT FROM ${flyway:defaultSchema}.accepted_batches b
             WHERE b.topic = receipt.topic AND b.topic_id = receipt.topic_id AND b.partition = receipt.partition
               AND at_offset = ANY (b.offsets) AND NOT b.lost
-              AND b.customer_id = receipt.customer_id AND b.source_id = receipt.source_id
+              AND b.customer_id = receipt.customer_id AND b.source_id = receipt.source_id AND b.accepted_at <= receipt.recorded_at
               AND CASE WHEN b.earliest = b.latest THEN b.earliest END IS NOT DISTINCT FROM receipt.occurred_at) THEN
         INSERT INTO ${flyway:defaultSchema}.accepted_batches
             (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at, lost)

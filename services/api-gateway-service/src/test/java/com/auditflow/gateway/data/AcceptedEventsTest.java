@@ -916,6 +916,28 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertState("22023", () -> jdbc.queryForObject("SELECT give_disputed_record(-1, 6)", Long.class));
     }
 
+    /** A later claim of the same source on that position is about another event, so it says nothing about the first one. */
+    @Test
+    void anotherClaimOfTheSameSourceDoesNotHideTheEventThatLosesItsReceipt() throws Exception {
+        byte[] first = theLedgerIsKept();
+        byte[] third = covered("third");
+        Instant early = T.minusSeconds(5400);
+        accept(login("ingestion"), third, TOPIC, "{5}", early, early.plusSeconds(10));
+        setAsideDamaged(5);
+        progress(TOPIC, 6);
+        assertThat(sweep()).isOne();
+        accept(third, TOPIC, "{5}");
+        accept(first, TOPIC, "{5}");
+        progress(TOPIC, 6);
+        sweep();
+
+        assertThat(give("first", 5)).isNotNull();
+        jdbc.update(MARK_LOST, disputed("third"));
+        assertThat(report("third", early)).isEqualTo("INCOMPLETE lost=1");
+        assertThat(report("third")).isEqualTo("INCOMPLETE lost=2");
+        reports("INCOMPLETE setAside=1", "COMPLETE");
+    }
+
     /** By the time that a dispute shows such a loss, the ledger has settled the other events that are gone. */
     @Test
     void anAcceptedEventThatIsFoundMissingLaterIsPutOnRecordAgain() throws Exception {
