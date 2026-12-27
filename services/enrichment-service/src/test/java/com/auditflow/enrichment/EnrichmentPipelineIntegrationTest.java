@@ -450,6 +450,12 @@ class EnrichmentPipelineIntegrationTest {
 
     @Test
     void whatCannotBeStoredIsDeadLetteredAndEverythingAroundItArrivesInOrder() {
+        // Before the ledger, a damaged record would be nobody's, and so would its letter
+        await().untilAsserted(() -> {
+            inspector.update("INSERT INTO ledger_starts SELECT topic, topic_id, partition, 0 FROM processing_progress"
+                    + " WHERE topic_id IS NOT NULL ON CONFLICT DO NOTHING");
+            assertThat(inspector.queryForObject("SELECT count(*) FROM ledger_starts", Integer.class)).isEqualTo(6);
+        });
         List<ProducerRecord<String, byte[]>> records = new ArrayList<>();
         List<String> good = new ArrayList<>();
         for (int i = 0; i < 400; i++) {

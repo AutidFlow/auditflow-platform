@@ -39,8 +39,8 @@ if (perTenant < 50000) {
     const results=await Promise.all(burst.map(preview));
     const admitted=results.filter(x=>x.status===200);
     const refused=results.filter(x=>x.status===429);
-    const reason=new Set(burst).size>1 ? 'too many large requests' : 'a dry run is already running';
-    assert.ok(refused.every(x=>x.reason.startsWith(reason)), 'unexpected source of throttling');
+    // The rate limit has another text. Which of the two limits on large requests it was, no customer learns.
+    assert.ok(refused.every(x=>x.reason.startsWith('too many large requests')), 'unexpected source of throttling');
     console.log(JSON.stringify({clients:burst.length,customers:new Set(burst).size,
       completed:admitted.length,limited:refused.length,successMs:admitted.map(r=>r.elapsed)}));
     assert.ok(admitted.length>0 && refused.length>0,'expected both progress and throttling');

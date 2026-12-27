@@ -18,6 +18,7 @@ const REASONS: Record<GapReason | InterruptionReason, string> = {
   TIMES_UNCERTAIN: 'Some activity may have been recorded with another time than when it happened, and be listed in another period',
   RECORDS_EXPIRED: 'accepted records expired before they were stored',
   TOPIC_REPLACED: 'the queue of accepted records was replaced, perhaps before all of them were stored',
+  OWNER_UNKNOWN: 'a record could not be read, and nobody can tell whose it was',
 };
 
 /** What the report can prove about its own period. The status is always a word, never a colour alone. */

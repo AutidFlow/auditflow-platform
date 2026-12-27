@@ -63,12 +63,12 @@ class RawTopic {
 
     /** Asks the broker. Every record that was read before belongs to this topic if storage knows this ID. */
     String id() {
-        return id(broker.describe(name));
+        return TopicAdmin.id(broker.describe(name));
     }
 
     Ends ends() {
         TopicDescription topic = broker.describe(name);
-        return new Ends(id(topic), ends(topic.partitions().stream().map(TopicPartitionInfo::partition).toList()));
+        return new Ends(TopicAdmin.id(topic), ends(topic.partitions().stream().map(TopicPartitionInfo::partition).toList()));
     }
 
     Map<Integer, Long> ends(Collection<Integer> partitions) {
@@ -147,14 +147,6 @@ class RawTopic {
             }
         }
         throw new KafkaRetries.Held("The broker did not send the last stored record");
-    }
-
-    private static String id(TopicDescription topic) {
-        String id = TopicAdmin.id(topic);
-        if (id == null) {
-            throw new KafkaRetries.Held("The broker gives topics no ID");
-        }
-        return id;
     }
 
     @PreDestroy

@@ -180,8 +180,8 @@ Every summary, text file and CSV carries one status for its period.
   gap that touches the period, a record of this customer that was set aside
   and never stored, an accepted event that was lost, one that is left out
   because another event has the same ID, a start before the retention horizon,
-  or accepted records that expired or were on a queue that was replaced and
-  that [nobody can assign](SECURITY.md#what-a-loss-tells-other-customers).
+  or accepted records that expired, were on a queue that was replaced or could not
+  be read, and that [nobody can assign](SECURITY.md#what-a-loss-tells-other-customers).
 - **Unverified** is everything else. A source that pushes through the API
   cannot prove continuity. Nor can a source that never started, or was enrolled
   or retired during the period. An accepted event that is not stored yet

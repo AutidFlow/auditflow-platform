@@ -155,11 +155,11 @@ final class Coverage {
         private int count;
     }
 
-    /** This customer's accepted events that storage does not have. The database picks the customer, by the transaction. */
+    /** This customer's accepted events that storage does not have. The database refuses any other customer than the transaction's. */
     private Outstanding outstanding() {
-        return jdbc.queryForObject("SELECT pending, lost, earliest FROM outstanding_events(?, ?)",
+        return jdbc.queryForObject("SELECT pending, lost, earliest FROM outstanding_events(?, ?, ?)",
                 (row, i) -> new Outstanding(row.getLong("pending"), row.getLong("lost"), instant(row, "earliest")),
-                Timestamp.from(from), Timestamp.from(to));
+                customerId, Timestamp.from(from), Timestamp.from(to));
     }
 
     private record Outstanding(long pending, long lost, Instant earliest) {

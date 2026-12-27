@@ -98,11 +98,7 @@ public class AcceptedLedger {
         long now = System.nanoTime();
         asked = new Reading(null, now);
         try {
-            String id = TopicAdmin.id(broker.describe(topic));
-            if (id == null) {
-                throw new IllegalStateException("The broker gives topics no ID");
-            }
-            asked = latest = new Reading(id, now);
+            asked = latest = new Reading(TopicAdmin.id(broker.describe(topic)), now);
             failed = false;
         } catch (Exception e) {
             Throwable cause = NestedExceptionUtils.getMostSpecificCause(e);

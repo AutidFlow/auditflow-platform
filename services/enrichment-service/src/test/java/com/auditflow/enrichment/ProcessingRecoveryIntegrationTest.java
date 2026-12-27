@@ -136,6 +136,7 @@ class ProcessingRecoveryIntegrationTest {
         AuditEvent theirs = poison.toBuilder().customerId(neighbour).sourceId("erp").build();
         String misrouted = json(event(neighbour, "misrouted").build());
         long next = progress().get(2);
+        ledgerFrom(2, next);
         accepted(neighbour, "erp", T, T, 2, next + 5);
         accepted(customer, "crm", T, T.plusSeconds(1), 2, next + 6, next + 8);
         double unknown = unattributed();
@@ -165,6 +166,42 @@ class ProcessingRecoveryIntegrationTest {
         assertThat(log.getOut()).contains("Nobody is known to have sent audit-events-2@" + sent.get(7).offset())
                 .doesNotContain("private-malformed", "no key");
         assertThat(letters(neighbour)).hasSize(2);
+    }
+
+    /** After a restore, or before the first entry of a partition. A key that names another customer is damaged like the rest. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aDamagedRecordThatTheLedgerDoesNotReachBackToIsNobodysAndEverybodyHearsOfIt(boolean restored) {
+        String unknown = "SELECT to_at FROM processing_interruptions WHERE reason = 'OWNER_UNKNOWN'";
+        inspector.update("DELETE FROM ledger_starts");
+        inspector.update("DELETE FROM processing_interruptions");
+        long next = progress().get(3);
+        if (!restored) {
+            ledgerFrom(3, next + 4);
+        }
+        List<RecordMetadata> sent = publish(raw(3, customer, "damaged"), raw(3, neighbour, "damaged"), raw(3, "no key", "damaged"),
+                record(3, event(customer, "after").build()));
+        await().untilAsserted(() -> assertThat(progress().get(3)).isEqualTo(sent.get(3).offset() + 1));
+
+        var nobodys = sent.subList(0, 3).stream().map(each -> receipt(each, null, null, null, null)).toList();
+        assertThat(receipts(3, next)).isEqualTo(nobodys);
+        assertThat(letters(customer)).isEmpty();
+        assertThat(letters(neighbour)).isEmpty();
+        List<Timestamp> told = inspector.queryForList(unknown, Timestamp.class);
+        assertThat(told).as("the day, and not when somebody's event arrived").containsExactly(endOfDay(sent.get(0).timestamp()));
+
+        // Now it does. The same records again are still nobody's, and hold nothing
+        inspector.update("DELETE FROM ledger_starts");
+        ledgerFrom(3, 0);
+        listeners.stop();
+        restoreTo(neighbour, 3, next); // who has no events, so only the position goes back
+        listeners.start();
+        await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(progress()).isEqualTo(ends()));
+        assertThat(receipts(3, next)).isEqualTo(nobodys);
+
+        RecordMetadata reached = publish(raw(3, customer, "damaged")).get(0);
+        await().untilAsserted(() -> assertThat(receipts(3, reached.offset())).containsExactly(receipt(reached, customer, null, null, null)));
+        assertThat(inspector.queryForList(unknown, Timestamp.class)).isEqualTo(told);
     }
 
     @Test
@@ -579,6 +616,7 @@ class ProcessingRecoveryIntegrationTest {
         String directory = "/tmp/kafka-logs/" + RAW + "-" + partition;
         await().untilAsserted(() -> assertThat(through()).isNotNull());
         inspector.update("DELETE FROM processing_interruptions");
+        inspector.update("INSERT INTO ledger_starts VALUES (?, ?, ?, 0, true) ON CONFLICT DO NOTHING", RAW, topicId, partition);
         publish(record(partition, event(neighbour, "1").build()), record(partition, event(neighbour, "2").build()));
         if (kept > 0) {
             broker("cp -r " + directory + " /tmp/kept");
@@ -592,7 +630,6 @@ class ProcessingRecoveryIntegrationTest {
         assertThat(receipts(partition, held - 1)).hasSize(1);
         // Accepted into the log that will be lost, and never read
         listeners.stop();
-        inspector.update("INSERT INTO ledger_starts VALUES (?, ?, ?, 0, true) ON CONFLICT DO NOTHING", RAW, topicId, partition);
         accepted(neighbour, "erp", T, T, partition, publish(record(partition, event(neighbour, "4").build())).get(0).offset());
 
         // Nobody looks before the new log is longer
@@ -619,6 +656,8 @@ class ProcessingRecoveryIntegrationTest {
         ((SingleConnectionDataSource) absence.getDataSource()).destroy();
 
         await().atMost(Duration.ofSeconds(60)).until(() -> log.getOut().contains(RAW + "-" + partition + " lost its log"));
+        // A check that was under way at the lock has written its time since
+        inspector.update("UPDATE processing_progress SET verified_at = least(verified_at, ?)", lost);
         listeners.start();
         Timestamp stopped = stalled();
         Thread.sleep(3_000);
@@ -652,7 +691,8 @@ class ProcessingRecoveryIntegrationTest {
         var verifier = new JdbcTemplate(new SingleConnectionDataSource(POSTGRES.getJdbcUrl(), "verifier", "local-fixture", true));
         try {
             verifier.queryForList("SELECT set_config('auditflow.customer_id', ?, false)", customer);
-            return verifier.queryForObject("SELECT pending || '/' || lost FROM outstanding_events('-infinity', 'infinity')", String.class);
+            return verifier.queryForObject("SELECT pending || '/' || lost FROM outstanding_events(?, '-infinity', 'infinity')",
+                    String.class, customer);
         } finally {
             ((SingleConnectionDataSource) verifier.getDataSource()).destroy();
         }
@@ -782,6 +822,11 @@ class ProcessingRecoveryIntegrationTest {
                 VALUES (?, ?, ?, ?::bigint[], ?, ?, ?, ?)
                 """, RAW, topicId(), partition, Arrays.toString(offsets).replace('[', '{').replace(']', '}'),
                 customer, source, Timestamp.from(earliest), Timestamp.from(latest));
+    }
+
+    private void ledgerFrom(int partition, long offset) {
+        inspector.update("INSERT INTO ledger_starts VALUES (?, ?, ?, ?) ON CONFLICT (topic, topic_id, partition)"
+                + " DO UPDATE SET ledgered_from = EXCLUDED.ledgered_from", RAW, topicId(), partition, offset);
     }
 
     private static List<String> ledger(String customer) {

@@ -441,7 +441,8 @@ SELECT record_accepted_batch(verifier, 'audit-events', (SELECT DISTINCT topic_id
 FROM ingestion_credentials WHERE source_id='mysql-load-02' AND revoked_at IS NULL AND expires_at > now()
 ORDER BY issued_at DESC LIMIT 1;
 SQL
-  kafka kafka-console-producer --topic audit-events <<< 'not-an-event'
+  # In the same partition, which the ledger reaches since the first one. Elsewhere it would concern everybody.
+  kafka kafka-console-producer --topic audit-events --property parse.key=true --property key.separator='|' <<< 'a damaged key|not-an-event'
   loader drill.mjs wait "$from" "$to" load-01=COMPLETE load-02=UNVERIFIED:pending load-03=UNVERIFIED
   compose up -d --no-build --no-deps --pull never --wait --wait-timeout 150 enrichment-service
   wait_for_state 'both receipts' "count(*) FILTER (WHERE customer_id='load-02' AND source_id='mysql-load-02')=1
