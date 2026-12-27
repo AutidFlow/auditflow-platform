@@ -22,6 +22,8 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.builder.SpringApplicationBuilder;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -29,6 +31,7 @@ import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.kafka.config.KafkaListenerEndpointRegistry;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
@@ -84,8 +87,10 @@ class ProcessingRecoveryIntegrationTest {
     private static final String ENRICHED = "audit-events-enriched";
     private static final Instant T = Instant.parse("2026-09-01T12:00:00Z");
 
+    /** The broker of this one can be stopped while the container and its ports stay. */
     @Container
-    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.1");
+    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.1").withCommand("sh", "-c",
+            "while true; do [ -f /tmp/testcontainers_start.sh ] && [ ! -f /tmp/stopped ] && /tmp/testcontainers_start.sh; sleep 0.1; done");
 
     @Container
     static final PostgreSQLContainer POSTGRES = TestDatabase.container();
@@ -98,6 +103,7 @@ class ProcessingRecoveryIntegrationTest {
     @DynamicPropertySource
     static void containers(DynamicPropertyRegistry registry) {
         inspector = new JdbcTemplate(TestDatabase.migrated(POSTGRES));
+        inspector.execute("CREATE ROLE verifier LOGIN PASSWORD 'local-fixture' IN ROLE auditflow_reconciliation");
         registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
         registry.add("spring.datasource.url", POSTGRES::getJdbcUrl);
         registry.add("spring.datasource.username", () -> "writer");
@@ -499,19 +505,19 @@ class ProcessingRecoveryIntegrationTest {
     @Test
     void storageAheadOfTheBrokerConfirmsNothingAndHoldsWhatArrives(CapturedOutput log) throws Exception {
         inspector.update("UPDATE processing_progress SET next_offset = next_offset + 1000 WHERE topic = ? AND partition = 5", RAW);
-        try {
-            Timestamp stopped = stalled();
-            RecordMetadata sent = publish(record(5, event(customer, "1").build())).get(0);
-            await().atMost(Duration.ofSeconds(20)).until(() -> log.getOut().contains("beyond the end of audit-events-5"));
-            Thread.sleep(3_000);
-            assertThat(through()).isEqualTo(stopped);
-            assertThat(rows(customer)).isEmpty();
-            assertThat(letters(customer)).isEmpty();
-            assertThat(committed(5)).isLessThanOrEqualTo(sent.offset());
-        } finally {
-            inspector.update("UPDATE processing_progress SET next_offset = next_offset - 1000 WHERE topic = ? AND partition = 5", RAW);
-        }
+        await().until(() -> log.getOut().contains("audit-events-5 lost its log"));
+        Timestamp lost = now();
+        Timestamp stopped = stalled();
+        RecordMetadata sent = publish(record(5, event(customer, "1").build())).get(0);
+        accepted(customer, "crm", T, T, 5, sent.offset());
+        Thread.sleep(3_000);
+        assertThat(through()).isEqualTo(stopped);
+        assertThat(rows(customer)).isEmpty();
+        assertThat(letters(customer)).isEmpty();
+        assertThat(committed(5)).isLessThanOrEqualTo(sent.offset());
+        assertThat(outstanding(customer)).as("its position is below the one of storage").isEqualTo("1/0");
 
+        inspector.queryForObject("SELECT accept_lost_log(?, ?)", Long.class, RAW, lost);
         await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> assertThat(rows(customer)).containsExactly("1"));
         Timestamp now = now();
         await().untilAsserted(() -> assertThat(through()).isAfter(now));
@@ -555,6 +561,97 @@ class ProcessingRecoveryIntegrationTest {
             Timestamp now = now();
             await().untilAsserted(() -> assertThat(through()).isAfter(now));
             inspector.update("DELETE FROM accepted_batches WHERE customer_id = ?", neighbour);
+        }
+    }
+
+    /**
+     * The broker keeps its metadata, so the topic keeps its ID, and the log is soon
+     * longer than the one that storage knows. By their offsets the first new events look stored.
+     * A lone broker does not even begin a new leader epoch.
+     *
+     * @param kept how many records of it are left, as after an election that took a replica behind the others
+     */
+    @ParameterizedTest
+    @ValueSource(ints = {0, 2})
+    void aLogThatWasLostAndGrewAgainIsHeldUntilTheOwnerAcceptsIt(int kept, CapturedOutput log) throws Exception {
+        int partition = kept == 0 ? 0 : 5;
+        String topicId = topicId();
+        String directory = "/tmp/kafka-logs/" + RAW + "-" + partition;
+        await().untilAsserted(() -> assertThat(through()).isNotNull());
+        inspector.update("DELETE FROM processing_interruptions");
+        publish(record(partition, event(neighbour, "1").build()), record(partition, event(neighbour, "2").build()));
+        if (kept > 0) {
+            broker("cp -r " + directory + " /tmp/kept");
+        }
+        long breaks = kept > 0 ? ends().get(partition) : 0;
+        RecordMetadata damaged = publish(record(partition, event(neighbour, "3").build()), raw(partition, neighbour, "damaged")).get(1);
+        accepted(neighbour, "erp", T, T, partition, damaged.offset() - 1);
+        await().untilAsserted(() -> assertThat(progress()).isEqualTo(ends()));
+        await().untilAsserted(() -> assertThat(outstanding(neighbour)).isEqualTo("0/0"));
+        long held = progress().get(partition);
+        assertThat(receipts(partition, held - 1)).hasSize(1);
+        // Accepted into the log that will be lost, and never read
+        listeners.stop();
+        inspector.update("INSERT INTO ledger_starts VALUES (?, ?, ?, 0, true) ON CONFLICT DO NOTHING", RAW, topicId, partition);
+        accepted(neighbour, "erp", T, T, partition, publish(record(partition, event(neighbour, "4").build())).get(0).offset());
+
+        // Nobody looks before the new log is longer
+        var absence = new JdbcTemplate(new SingleConnectionDataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(),
+                POSTGRES.getPassword(), true));
+        absence.execute("BEGIN; LOCK TABLE processing_progress");
+        broker("touch /tmp/stopped; pkill -9 java; while pgrep java; do sleep 0.1; done; rm -r " + directory
+                + (kept > 0 ? "; mv /tmp/kept " + directory : ""));
+        Timestamp lost = now();
+        broker("rm /tmp/stopped");
+        await().atMost(Duration.ofSeconds(60)).ignoreExceptions().until(() -> ends().get(partition) == breaks);
+        assertThat(topicId()).isEqualTo(topicId);
+        List<ProducerRecord<String, byte[]>> again = new ArrayList<>();
+        for (long offset = breaks; offset < held + 2; offset++) {
+            again.add(offset == held - 1 ? raw(partition, customer, "damaged") : record(partition, event(customer, "new-" + offset).build()));
+        }
+        List<RecordMetadata> sent = publish(again.<ProducerRecord<String, byte[]>>toArray(ProducerRecord[]::new));
+        accepted(customer, "crm", T, T, partition, sent.stream().mapToLong(RecordMetadata::offset).toArray());
+        assertThat(ends().get(partition)).isEqualTo(held + 2);
+        absence.execute("COMMIT");
+        ((SingleConnectionDataSource) absence.getDataSource()).destroy();
+
+        await().atMost(Duration.ofSeconds(60)).until(() -> log.getOut().contains(RAW + "-" + partition + " lost its log"));
+        listeners.start();
+        Timestamp stopped = stalled();
+        Thread.sleep(3_000);
+        assertThat(through()).isEqualTo(stopped);
+        assertThat(rows(customer)).isEmpty();
+        assertThat(progress().get(partition)).isEqualTo(held);
+        assertThat(outstanding(customer)).isEqualTo(again.size() + "/0");
+        assertThat(outstanding(neighbour)).isEqualTo("1/0");
+
+        assertThat(inspector.queryForObject("SELECT accept_lost_log(?, ?)", Long.class, RAW, lost)).isOne();
+        await().atMost(Duration.ofSeconds(60)).untilAsserted(() -> assertThat(progress()).isEqualTo(ends()));
+        assertThat(rows(customer)).hasSize(again.size() - 1).contains("new-" + breaks, "new-" + held);
+        assertThat(rows(neighbour)).containsExactly("1", "2", "3");
+        assertThat(receipts(partition, held - 1)).extracting(receipt -> receipt.get("customer_id"))
+                .containsExactlyInAnyOrder(neighbour, customer);
+        await().untilAsserted(() -> assertThat(outstanding(customer)).isEqualTo("0/0"));
+        assertThat(outstanding(neighbour)).isEqualTo("0/1");
+        assertThat(interruptions()).as("the ledger says whose they were").isEmpty();
+        Timestamp now = now();
+        await().untilAsserted(() -> assertThat(through()).as("the other partitions only have another leader").isAfter(now));
+        inspector.update("DELETE FROM accepted_batches WHERE customer_id = ?", neighbour);
+    }
+
+    private static void broker(String script) throws Exception {
+        var result = KAFKA.execInContainer("sh", "-c", script);
+        assertThat(result.getExitCode()).as(result.getStderr()).isZero();
+    }
+
+    /** Pending and lost, as this customer's reports have them. */
+    private static String outstanding(String customer) {
+        var verifier = new JdbcTemplate(new SingleConnectionDataSource(POSTGRES.getJdbcUrl(), "verifier", "local-fixture", true));
+        try {
+            verifier.queryForList("SELECT set_config('auditflow.customer_id', ?, false)", customer);
+            return verifier.queryForObject("SELECT pending || '/' || lost FROM outstanding_events('-infinity', 'infinity')", String.class);
+        } finally {
+            ((SingleConnectionDataSource) verifier.getDataSource()).destroy();
         }
     }
 
@@ -642,13 +739,27 @@ class ProcessingRecoveryIntegrationTest {
             SELECT event_id, source_sha256, evidence_sha256 FROM audit_events WHERE customer_id = ? ORDER BY event_id""";
 
     /** As a backup from before these events would leave it. The evidence and the broker's offsets are not in one. */
-    private static void restoreTo(String customer, int partition, long offset) {
+    private void restoreTo(String customer, int partition, long offset) {
         inspector.execute("SET session_replication_role = replica; "
                 + String.join("; ", List.of("event_publications", "event_replays", "event_conflicts", "audit_events").stream()
                         .map(table -> "DELETE FROM " + table + " WHERE customer_id = '" + customer + "'").toList())
                 + "; DELETE FROM evidence_uploads WHERE evidence_key LIKE 'customer_id=" + customer + "/%'"
-                + "; UPDATE processing_progress SET next_offset = " + offset + " WHERE topic = '" + RAW
+                + "; UPDATE processing_progress SET next_offset = " + offset + ", last_timestamp = " + timestampBefore(partition, offset)
+                + " WHERE topic = '" + RAW
                 + "' AND partition = " + partition + "; SET session_replication_role = DEFAULT");
+    }
+
+    /** @return null if there is no such record, or none any more */
+    private Long timestampBefore(int partition, long offset) {
+        var log = new TopicPartition(RAW, partition);
+        try (var reader = kafka.reader(Map.of("auto.offset.reset", "none", "max.poll.records", 1))) {
+            reader.assign(List.of(log));
+            if (reader.beginningOffsets(List.of(log)).get(log) >= offset) {
+                return null;
+            }
+            reader.seek(log, offset - 1);
+            return reader.poll(Duration.ofSeconds(10)).iterator().next().timestamp();
+        }
     }
 
     private static void forgetPosition(int partition) {

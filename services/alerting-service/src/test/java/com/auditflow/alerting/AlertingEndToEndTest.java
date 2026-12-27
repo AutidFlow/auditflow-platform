@@ -9,6 +9,7 @@ import com.auditflow.common.kafka.KafkaConnection;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.rules.AlertRuleRows;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -294,6 +295,11 @@ class AlertingEndToEndTest {
         // ingestion refuses an id this long, so nothing after it has room for one
         AuditEvent tooLong = event("x".repeat(65), "acme").build();
         String wrongTenant = AuditJson.mapper().writeValueAsString(event("misrouted", "globex").build());
+        // What another customer left at the same positions of a topic that had the name before
+        jdbc().update("""
+                INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, customer_id, event_id, broker_at)
+                SELECT 'alerting', ?, repeat('b', 22), partition, position, 'globex', 'before', now()
+                FROM generate_series(0, 5) partition, generate_series(0, 200) position""", ENRICHED);
 
         publish(savedEvent("first", "acme"));
         publishBytes("acme", "{\"not\": \"an event\"}");
@@ -313,9 +319,15 @@ class AlertingEndToEndTest {
         // The key says whose they are. No receipt names an event it cannot prove, or the other tenant.
         assertThat(jdbc().queryForList("""
                 SELECT concat_ws('/', consumer, topic, coalesce(customer_id, '-'), coalesce(event_id, '-'))
-                FROM set_aside_events ORDER BY customer_id
-                """, String.class)).containsExactly("alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/acme/-",
+                FROM set_aside_events WHERE topic_id = ? ORDER BY customer_id
+                """, String.class, enrichedTopicId())).containsExactly("alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/acme/-",
                 "alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/-/-");
+    }
+
+    private static String enrichedTopicId() throws Exception {
+        try (var admin = Admin.create(new KafkaConnection(KAFKA.getBootstrapServers(), false).adminProperties())) {
+            return admin.describeTopics(List.of(ENRICHED)).allTopicNames().get().get(ENRICHED).topicId().toString();
+        }
     }
 
     @Test

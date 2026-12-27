@@ -54,8 +54,8 @@ without the last commits, under a running worker.
 | Behind | It goes back to the stored offset. Events that are stored already count as replays. |
 | Behind the earliest retained record | It marks what the ledger has of those records as lost, logs an error and goes on with the earliest record. Only the reports of their customers become incomplete. If the ledger of that partition begins later than that, or was restored, it also records a `RECORDS_EXPIRED` interruption, and every report on a period up to the end of that UTC day is incomplete. |
 | Ahead, within the topic | It reads the records again. |
-| Beyond the end of the topic | It logs an error, holds every partition of that consumer and confirms nothing. The broker lost data. See [below](#a-recreated-raw-topic). |
-| Of a topic with another ID | The same, and `auditflow.enrichment.topic.replaced` counts up. Another topic took this name. See [below](#a-recreated-raw-topic). |
+| Of records that the topic no longer has, although they did not expire | The broker lost its log. The worker logs an error, holds every partition of that consumer, stores and confirms nothing, and `auditflow.enrichment.log.lost` counts up. The database remembers it until the owner accepts the loss. See [below](#a-raw-topic-that-lost-its-log). |
+| Of a topic with another ID | It holds in the same way, and `auditflow.enrichment.topic.replaced` counts up. Another topic took this name. See [below](#a-recreated-raw-topic). |
 
 The first start on V19 finds no rows. It reads the retained raw topic once more,
 up to seven days by default. Stored events count as replays, and records that
@@ -70,8 +70,17 @@ that exceeds its deadline. Any other object-store failure that outlasts the
 retries still sets events aside, one after the other. Stop
 enrichment during a long one, then replay what was set aside.
 
-Every five seconds `ProcessingConfirmer` reads the database clock and then the
-end of every raw partition. Once storage has reached all of those ends, that
+Every second `ProcessingConfirmer` reads the database clock and then compares
+every stored position with the broker's log. It writes the time to
+`processing_progress.verified_at` where the log still holds what storage was
+filled from. A report counts an accepted event as stored only if its position is
+below the stored one **and** was verified after the ledger entry was made. So
+while the worker is stopped, holds or cannot reach the broker, new events are
+pending, whatever their position is. With a working one, 60 local measurements
+from sending an event to its last pending answer gave a median of 0.7 seconds
+and at most 1.1.
+
+It also reads the end of every raw partition. Once storage has reached all of those ends, that
 time becomes `processing_confirmed.through`. A stopped worker, a held partition
 or any failed check leaves it where it is. Compare it with the current time to
 find a stalled deployment. It appears in no report. What a customer waits for
@@ -108,27 +117,72 @@ say which topic has those events. The source sends them again.
    also records `TOPIC_REPLACED`. Then no report on a period up to the end of that
    UTC day is complete, for any customer. A partition that never got an accepted
    event has no ledger, so this can happen on a small deployment without a loss.
+   Events accepted in the last second before the replacement count as lost even if
+   they were stored, because nobody verified them.
 4. Run the same command again ten seconds later. It resets nothing. It only
    settles what an instance recorded late under the old ID.
 5. Wait until `processing_confirmed.through` passes the current time.
 
-**A topic that lost its log and kept its ID** shows only while it ends before
-the stored offset. Once new records take it past that offset, nothing detects
-it, and the worker skips every record below it. If that happened, or a topic
-was truncated or restored:
+### A raw topic that lost its log
 
-1. Stop ingestion and enrichment before anything else is accepted. Collectors
-   hold their position and API senders must retry.
-2. Compare the retained records of each partition with the stored events and
-   `set_aside_events`.
-3. As the database owner call
-   `note_interruption(clock_timestamp(), 'RECORDS_EXPIRED')`. Then set
-   `processing_progress.next_offset` of each partition to its earliest offset
-   that is not stored, or to 0 for an empty log. Set `lost` on the rows of
-   `accepted_batches` that are neither stored nor on the topic any more. Ask the
-   sources to submit those again.
-4. Start enrichment, wait for `processing_confirmed.through` to pass that time,
-   and then start ingestion.
+A broker can lose the log of a partition, or a part of it, and keep the topic
+with its ID. New events then get offsets that storage has passed, and the log
+soon ends beyond the stored position again. So each position keeps the time and
+the leader epoch of its last record, and the worker reads the record at that
+offset again. If it is another one, the log is another one, and
+`processing_progress.broken_at` says where that begins. If the record has
+expired since, the worker asks the broker whether it still knows that epoch
+up to the position. The epoch alone would not do: a lone broker that restarts
+without its log goes on in the same one.
+
+Enrichment then stores nothing and counts up `auditflow.enrichment.log.lost`.
+Create an alarm for it. Intake goes on, and its events stay pending.
+
+1. Find out why the broker lost the log, and stop it from happening again. Keep
+   intake running if the topic works.
+2. Choose the time of the loss: after the last write to the old log and before
+   the first to the new one. If you do not know it, take a later one, at most
+   now. Then events that are still on the topic are reported as lost too. Never
+   take an earlier one: a lost event would count as stored once storage passes
+   its position again.
+3. Run this as the database owner:
+
+   ```sql
+   SELECT partition, next_offset, broken_at, verified_at FROM processing_progress WHERE topic = 'audit-events';
+   SELECT accept_lost_log('audit-events', '<time>');
+   ```
+
+   It takes all partitions that were found damaged. Each goes on at `broken_at`,
+   so everything in the log is read, and what is stored already counts as a
+   replay. What was accepted up to that time and is not known to be stored is
+   marked as lost, even if a part of the old log is left that has it. So is
+   what had expired from the new log before anybody read it. Its
+   customers see it, and nobody else does. That includes the events of the last
+   second before the loss, which may be stored but were not verified. It returns
+   how many events were lost. If storage never got as far as the ledger of such a
+   partition, nobody knows whose the missing records were. Then it also records
+   `RECORDS_EXPIRED`, and no report on a period up to the end of that UTC day is
+   complete, for any customer. A repetition changes nothing.
+4. Ask the sources of the lost events to submit them again.
+5. Wait until `processing_confirmed.through` passes the current time. If another
+   partition is found damaged meanwhile, repeat step 3. Take a later time if the
+   database refuses the first one.
+
+What this cannot find:
+
+- A loss of records that storage had not reached yet. If a partition is cut
+  exactly at or after the stored position and grows again, everything that
+  storage claims is still there, and the lost events count as stored once the
+  position passes theirs. The size of that risk is the lag of enrichment.
+- A new log that has a record from the same millisecond at that very offset.
+- A new log in the same leader epoch, if the last stored record had expired
+  before the loss and the new log also begins after it.
+- A second loss right after the command above, before anything was stored again.
+  Until then only the end of the topic is compared.
+
+After such an incident stop ingestion and enrichment before more is accepted.
+Compare the retained records with the stored events. As the owner set `lost` on
+the rows of `accepted_batches` that are neither stored nor on the topic any more.
 
 Never delete a position or lower one to silence the error alone.
 

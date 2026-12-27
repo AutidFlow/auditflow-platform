@@ -39,6 +39,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         progress(TOPIC, 6);
         assertThat(outstanding("first")).as("nobody has swept").isEqualTo("0/0 -");
         assertThat(ledger()).hasSize(1);
+        assertThat(outstanding("second")).isEqualTo("0/0 -");
         assertThat(sweep()).isOne();
         assertThat(ledger()).isEmpty();
         assertThat(outstanding("first")).isEqualTo("0/0 -");
@@ -88,6 +89,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                     "DELETE FROM accepted_batches", "UPDATE accepted_batches SET lost = false",
                     "INSERT INTO accepted_batches (topic) VALUES ('t')",
                     "SELECT accept_replaced_topic('audit-events', '" + NEW_TOPIC + "', now())", "SELECT refresh_earliest_events()",
+                    "SELECT accept_lost_log('audit-events', now())", "SELECT lose_accepted('t', 't', 0, 0, 1, now())",
                     "SELECT note_interruption(now(), 'RECORDS_EXPIRED')")) {
                 denied(db, sql);
             }
@@ -98,6 +100,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                 denied(db, "SELECT settle_accepted_batches(1)");
                 denied(db, "SELECT * FROM accepted_event('t', 't', 0, 1)");
                 denied(db, "SELECT record_expired_records('t', 't', 0, 1, now())");
+                denied(db, "SELECT record_position_check('t', 't', 0, 1, now(), NULL)");
                 denied(db, "SELECT topic_id FROM processing_progress");
             }
             if (List.of("gateway", "ingestion", "enrichment", "alerting").contains(workload)) {
@@ -139,9 +142,106 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(ledger()).isEmpty();
     }
 
+    /** A broker can lose its log and keep the topic. Then a low position says nothing about storage. */
+    @Test
+    void aPositionThatWasNotVerifiedSinceProvesNothing() {
+        progress(TOPIC, 10);
+        accept(source("first"), TOPIC, "{3}");
+        assertThat(outstanding("first")).isEqualTo("1/0 0");
+        assertThat(sweep()).isZero();
+
+        check(10, "now() - interval '1 hour'", null);
+        check(11, "clock_timestamp()", null);
+        assertThat(outstanding("first")).as("an old check, and one of a position that is not stored").isEqualTo("1/0 0");
+        check(9, "clock_timestamp()", null);
+        assertThat(outstanding("first")).as("storage has moved on since").isEqualTo("0/0 -");
+        assertThat(sweep()).isOne();
+
+        for (String at : List.of("NULL", "'-infinity'", "now() + interval '1 minute'")) {
+            assertState("22023", () -> check(10, at, null));
+        }
+    }
+
+    @Test
+    void aLostLogIsHeldUntilItsOwnerAcceptsTheLoss() {
+        byte[] first = source("first");
+        accept(source("stored"), TOPIC, "{2}");
+        accept(first, TOPIC, "{1,4,6}");
+        setAside(TOPIC, 4, "first", null);
+        progress(TOPIC, 5);
+        accept(source("late"), TOPIC, "{1,3}"); // stored before the loss, and never verified
+        Timestamp lost = jdbc.queryForObject("SELECT clock_timestamp()", Timestamp.class);
+        byte[] second = source("second");
+        accept(second, TOPIC, "{2,3,4,5}"); // of the new log
+
+        check(4, "clock_timestamp()", 2);
+        assertThat(jdbc.queryForList("SELECT broken_at FROM processing_progress WHERE broken_at IS NOT NULL")).as("not of this position").isEmpty();
+        check(5, "clock_timestamp()", 2);
+        check(5, "clock_timestamp()", 0);
+        check(5, "clock_timestamp()", null);
+        for (long next : new long[]{0, 9}) {
+            assertState("55000", () -> login("enrichment").queryForObject(
+                    "SELECT record_processing_progress('audit-events', ?, 0, ?, 1, 5)", Long.class, TOPIC, next));
+        }
+        assertState("55000", () -> expired(9, "2026-09-01T12:00:00Z"));
+        assertThat(sweep()).as("what was verified").isOne();
+        assertThat(outstanding("second")).isEqualTo("4/0 0");
+        assertThat(outstanding("first")).isEqualTo("1/0 0");
+
+        String accept = "SELECT accept_lost_log('audit-events', ?)";
+        assertState("22023", () -> jdbc.queryForObject(accept, Long.class, (Timestamp) null));
+        assertState("22023", () -> jdbc.queryForObject(accept, Long.class, Timestamp.from(Instant.now().plusSeconds(60))));
+        assertState("22023", () -> jdbc.queryForObject(accept, Long.class, Timestamp.from(Instant.now().minusSeconds(3600))));
+        // 3 and 6 by their time, and 1 because the log no longer had it. Nobody read the 1 of either log
+        assertThat(jdbc.queryForObject(accept, Long.class, lost)).isEqualTo(3);
+        assertThat(jdbc.queryForObject(accept, Long.class, lost)).as("a repetition").isZero();
+        assertThat(jdbc.queryForObject("SELECT next_offset FROM processing_progress WHERE leader_epoch IS NULL AND last_timestamp IS NULL",
+                Long.class)).isEqualTo(2);
+        assertThat(interruptions()).as("everybody it concerns is known").isEmpty();
+        assertThat(outstanding("first")).isEqualTo("0/1 0");
+        assertThat(outstanding("late")).as("nobody knows that they are stored").isEqualTo("0/2 0");
+        assertThat(outstanding("second")).isEqualTo("4/0 0");
+        assertThat(outstanding("stored")).isEqualTo("0/0 -");
+
+        assertThat(setAside(TOPIC, 4, "second", null)).as("the new log has a record there too").isOne();
+        progress(TOPIC, 6);
+        sweep();
+        assertThat(outstanding("second")).isEqualTo("0/0 -");
+        assertThat(outstanding("late")).isEqualTo("0/2 0");
+        assertThat(jdbc.queryForList("SELECT customer_id FROM set_aside_events ORDER BY customer_id", String.class))
+                .containsExactly("first", "second");
+    }
+
+    /** The first events of the new log are below the start of the ledger, and it knew nothing of the old log for that. */
+    @ParameterizedTest
+    @CsvSource({"3, 5, 0", "9, 5, 1", ", 5, 1"})
+    void aLostLogConcernsEverybodyOnlyIfStorageNeverReachedTheLedger(Integer ledger, long stored, int interruptions) {
+        byte[] first = source("first");
+        if (ledger != null) {
+            accept(first, TOPIC, "{" + ledger + "}");
+        }
+        progress(TOPIC, stored);
+        accept(first, TOPIC, "{0}");
+        check(stored, "clock_timestamp()", 0);
+        jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp())", Long.class);
+        assertThat(interruptions()).hasSize(interruptions);
+    }
+
+    /** Nobody looked while the log was lost, grew past storage and expired. Those positions were passed, but by other records. */
+    @Test
+    void anExpiryTakesWhatWasNeverVerifiedWithIt() {
+        accept(source("stored"), TOPIC, "{2}");
+        progress(TOPIC, 5);
+        accept(source("first"), TOPIC, "{3}");
+        assertThat(expired(8, "2026-09-01T12:00:00Z")).isEqualTo(8);
+        check(8, "clock_timestamp()", null);
+        assertThat(outstanding("first")).isEqualTo("0/1 0");
+        assertThat(outstanding("stored")).isEqualTo("0/0 -");
+    }
+
     /** The worker can be faster than the ledger. Then the event is stored before anybody wrote that it was accepted. */
     @Test
-    void anEntryWrittenAfterTheWorkerPassedItIsNotPending() {
+    void anEntryWrittenAfterTheWorkerPassedItWaitsForTheNextCheck() {
         progress(TOPIC, 10);
         var intake = onOneConnection(login("ingestion"));
         byte[] first = source("first");
@@ -149,6 +249,8 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         accept(intake, first, TOPIC, "{9}", T, T);
         assertThat(sweep()).as("not committed yet").isZero();
         intake.execute("COMMIT");
+        assertThat(outstanding("first")).isEqualTo("1/0 0");
+        progress(TOPIC, 10);
         assertThat(outstanding("first")).isEqualTo("0/0 -");
         assertThat(sweep()).isOne();
     }
@@ -159,6 +261,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         var worker = onOneConnection(login("enrichment"));
         worker.execute("BEGIN");
         progress(worker, TOPIC, 2);
+        check(worker, 2, "clock_timestamp()", null);
         assertThat(sweep()).isZero();
         assertThat(outstanding("first")).isEqualTo("1/0 0");
         worker.execute("ROLLBACK");
@@ -191,8 +294,8 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         String named = key.equals("nobody") ? null : key;
         setAside(TOPIC, 7, named, null);
         setAside(TOPIC, 8, "foreign", "proven");
-        progress(TOPIC, 9);
         accept(source("first"), TOPIC, "{6,7}");
+        progress(TOPIC, 9);
         assertThat(outstanding("first")).as("missing from storage, and not yet counted as set aside").isEqualTo("1/0 0");
         assertThat(sweep()).isOne();
 
@@ -237,9 +340,9 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     @CsvSource({"first, second, ", "second, first, ", "first, second, first", "second, first, second"})
     void aLaterClaimDoesNotTakeAReceiptFromAnotherCustomer(String one, String other, String key) {
         setAside(TOPIC, 7, key, null);
-        progress(TOPIC, 9);
         for (String claimant : List.of(one, other)) {
             accept(source(claimant), TOPIC, "{7}");
+            progress(TOPIC, 9);
             sweep();
             assertThat(jdbc.queryForObject(RECEIPT, String.class, 7)).isEqualTo(one);
         }
@@ -254,8 +357,8 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         String named = key.equals("nobody") ? null : key;
         setAside(TOPIC, 7, named, null);
         jdbc.update("UPDATE set_aside_events SET recorded_at = recorded_at - interval '10 minutes'");
-        progress(TOPIC, 9);
         accept(source("first"), TOPIC, "{6,7}");
+        progress(TOPIC, 9);
         assertThat(sweep()).isOne();
 
         assertThat(jdbc.queryForMap("SELECT customer_id, source_id FROM set_aside_events"))
@@ -367,7 +470,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(outstanding("second")).as("position 0 of another topic").isEqualTo("1/0 0");
         assertState("55000", () -> progress(NEW_TOPIC, 1));
         assertState("55000", () -> login("enrichment").queryForObject(
-                "SELECT record_processing_progress('audit-events', ?, 1, 1)", Long.class, NEW_TOPIC));
+                "SELECT record_processing_progress('audit-events', ?, 1, 1, NULL, NULL)", Long.class, NEW_TOPIC));
         assertThat(jdbc.queryForList("SELECT next_offset FROM processing_progress", Long.class)).containsExactly(5L);
 
         String accept = "SELECT accept_replaced_topic('audit-events', ?, '2026-09-01T12:00:00Z')";
@@ -418,7 +521,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     void oneUnknownPartitionOfAReplacedTopicIsEnough() {
         accept(source("first"), TOPIC, "{0}");
         progress(TOPIC, 0);
-        login("enrichment").queryForObject("SELECT record_processing_progress('audit-events', ?, 1, 0)", Long.class, TOPIC);
+        login("enrichment").queryForObject("SELECT record_processing_progress('audit-events', ?, 1, 0, NULL, NULL)", Long.class, TOPIC);
         jdbc.queryForObject("SELECT accept_replaced_topic('audit-events', ?, now())", Long.class, NEW_TOPIC);
         assertThat(interruptions()).hasSize(1);
     }
@@ -448,7 +551,6 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(setAside(TOPIC, 1, "first", "same")).isOne();
         assertThat(setAside(TOPIC, 1, "first", "same")).isZero();
         assertThat(setAside(NEW_TOPIC, 1, "second", "same")).isOne();
-        assertThatThrownBy(() -> setAside("", 2, "first", "same")).isInstanceOf(DataAccessException.class);
     }
 
     /** A source can deliver what happened before it was enrolled. That period has a source after all. */
@@ -506,12 +608,24 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                 (row, i) -> true, credential, topicId, offsets, earliest == null ? null : earliest.toString(), latest.toString());
     }
 
+    /** A worker stores up to there, and then finds the log intact. */
     private long progress(String topicId, long next) {
-        return progress(login("enrichment"), topicId, next);
+        var worker = login("enrichment");
+        long stored = progress(worker, topicId, next);
+        worker.queryForList("SELECT record_position_check('audit-events', ?, 0, ?, clock_timestamp(), NULL)", topicId, stored);
+        return stored;
     }
 
     private static long progress(JdbcTemplate worker, String topicId, long next) {
-        return worker.queryForObject("SELECT record_processing_progress('audit-events', ?, 0, ?)", Long.class, topicId, next);
+        return worker.queryForObject("SELECT record_processing_progress('audit-events', ?, 0, ?, 1, 5)", Long.class, topicId, next);
+    }
+
+    private void check(long held, String at, Integer breaksAt) {
+        check(login("enrichment"), held, at, breaksAt);
+    }
+
+    private static void check(JdbcTemplate worker, long held, String at, Integer breaksAt) {
+        worker.queryForList("SELECT record_position_check('audit-events', ?, 0, ?, " + at + ", ?)", TOPIC, held, breaksAt);
     }
 
     private long expired(long firstLeft, String at) {

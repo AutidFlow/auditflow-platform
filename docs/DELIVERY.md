@@ -115,7 +115,13 @@ and offset headers to locate failures. Do not paste payloads into tickets.
   that also sends the dead letter, before the offset passes. It names the
   record's position and, if the record proves them, its customer, event and
   source. For a damaged raw record [the ledger](RECOVERY.md#damaged-records)
-  names the customer and source. It outlives the dead letter, which Kafka drops after seven days by
+  names the customer and source. If the receipt at a position is already there,
+  but of another event, the consumer logs an error and holds the offset. Both
+  topics' receipts carry the topic ID, so a topic that was created again
+  does not cause this. An enriched topic that lost its log and kept its ID does.
+  Then, as the database owner, set `log_lost_at = now()` on the receipts with
+  `consumer = 'alerting'` and `log_lost_at = 'infinity'` that were recorded before
+  the loss. A receipt outlives the dead letter, which Kafka drops after seven days by
   default. Replay before then.
 - An event in the raw dead-letter topic is missing from storage. Fix the cause,
   then [replay the customer](#replaying-one-customer). The receipt stays and

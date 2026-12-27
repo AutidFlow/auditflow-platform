@@ -6,6 +6,8 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.header.internals.RecordHeaders;
+import org.apache.kafka.common.record.TimestampType;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.testcontainers.junit.jupiter.Container;
@@ -16,6 +18,7 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -23,6 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ProcessingConfirmerIntegrationTest {
 
     private static final String RAW = "raw";
+    private static final long SENT = System.currentTimeMillis();
 
     @Container
     static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.1");
@@ -56,7 +60,8 @@ class ProcessingConfirmerIntegrationTest {
 
             Timestamp accepted = owner.queryForObject("SELECT clock_timestamp()", Timestamp.class);
             progress.follow(topic.id());
-            progress.passed(List.of(new ConsumerRecord<>(RAW, 0, 0, "acme", "")));
+            progress.passed(List.of(new ConsumerRecord<>(RAW, 0, 0, SENT, TimestampType.CREATE_TIME,
+                    0, 0, "acme", "", new RecordHeaders(), Optional.empty())));
             confirmer.confirm();
             // The time the end was read for, and not the time it was reached
             assertThat(through(owner)).singleElement().satisfies(time -> assertThat(time).isBefore(accepted));
@@ -67,7 +72,7 @@ class ProcessingConfirmerIntegrationTest {
 
     private static void accept(KafkaConnection kafka) {
         try (var producer = kafka.evidenceProducer(Duration.ofSeconds(10)).createProducer()) {
-            producer.send(new ProducerRecord<>(RAW, "acme", new byte[0])).get();
+            producer.send(new ProducerRecord<>(RAW, 0, SENT, "acme", new byte[0])).get();
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }

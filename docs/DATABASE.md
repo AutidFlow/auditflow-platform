@@ -187,13 +187,18 @@ recorded, they are unverified. The code tour lists
   [somebody has decided](RECOVERY.md#damaged-records).
 - `ledger_starts` has the first position on record in each partition of a raw
   topic. From there on `accepted_batches` names everybody who lost something.
+  `passed` says that storage has got that far.
   No runtime login can read it. After a restore
   [the owner empties it](RECOVERY.md#5-database-lost-restore-from-a-backup).
 - `ingestion_sources.earliest_event_at` is the time of the earliest event that
   a source delivered from before its enrollment. The source counts as active
   from then on. V19 fills it from the stored events.
 - `processing_progress` and `processing_confirmed` say how far the raw topic
-  is stored, and under which topic ID. They only move forward. The confirmed
+  is stored, and under which topic ID. `verified_at` is when the broker's log was
+  last found to hold all of that. An accepted event counts as stored only if
+  that is later than its entry in the ledger. `broken_at` is set when the log
+  turned out to be another one, until [the owner accepts the
+  loss](PUBLICATION.md#a-raw-topic-that-lost-its-log). Without that, positions only move forward. The confirmed
   time is for operators. Customers cannot read it, because it moves with
   everybody's traffic. If the raw topic was replaced, [the owner has to accept
   the new one](PUBLICATION.md#a-recreated-raw-topic).
@@ -214,6 +219,9 @@ recorded, they are unverified. The code tour lists
   accepted from nobody has a null `customer_id`. The receipt of a readable event
   has its `source_sha256`. It counts as resolved when that content is stored,
   retired or recorded as a conflict.
+  Its position includes the ID of the topic, for both consumers, and the time at
+  which the owner accepted the loss of that log, because either can give the same
+  position to another record.
   Only those of enrichment count in a report, because an event that alerting
   gave up on is stored. Only the owner can see one without a customer, and [it is an alarm](RECOVERY.md#damaged-records):
   `SELECT count(*) FROM set_aside_events WHERE customer_id IS NULL`.

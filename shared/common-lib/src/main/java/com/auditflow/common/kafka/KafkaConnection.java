@@ -159,12 +159,16 @@ public final class KafkaConnection {
                         new JacksonJsonDeserializer<>(valueType, AuditJson.mapper(), false)));
     }
 
-    /** The bytes as they are, for a job that assigns itself partitions. It has no group and commits nothing. */
-    public Consumer<String, byte[]> reader() {
+    /**
+     * The bytes as they are, for a job that assigns itself partitions. It has no group and commits nothing.
+     *
+     * @param settings what else the job needs, by {@link ConsumerConfig} name
+     */
+    public Consumer<String, byte[]> reader(Map<String, Object> settings) {
         Map<String, Object> props = new HashMap<>(connection);
-        props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.ALLOW_AUTO_CREATE_TOPICS_CONFIG, false);
         props.put(ConsumerConfig.ENABLE_AUTO_COMMIT_CONFIG, false);
+        props.putAll(settings);
         return new KafkaConsumer<>(props, new StringDeserializer(), new ByteArrayDeserializer());
     }
 
