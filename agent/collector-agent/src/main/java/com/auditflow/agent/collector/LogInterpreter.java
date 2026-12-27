@@ -45,46 +45,25 @@ final class LogInterpreter {
     private final List<AuditEvent> events = new ArrayList<>();
     /** By session, the index in {@link #events} of a login that is still an attempt. */
     private final Map<Long, Integer> attempts = new HashMap<>();
-    private Silence silence = Silence.NONE;
+    private final Instant startedAt;
+    private Traces traces = Traces.NONE;
 
-    /** @param newEvent starts an event, with everything on it that is the same for each of them */
-    LogInterpreter(Supplier<AuditEvent.Builder> newEvent) {
+    /**
+     * @param newEvent  starts an event, with everything on it that is the same for each of them
+     * @param startedAt when the server started, null when it does not say
+     */
+    LogInterpreter(Supplier<AuditEvent.Builder> newEvent, Instant startedAt) {
         this.newEvent = newEvent;
+        this.startedAt = startedAt;
     }
 
     List<AuditEvent> events() {
         return events;
     }
 
-    /**
-     * What can take sessions out of the log, or date their rows in another time zone.
-     *
-     * @param latest  the latest time of a statement that can have done it to its own session, or null
-     * @param lasting whether a routine, trigger or event can do it later
-     * @param zoned   the latest time of a statement that can have set a time zone, or null
-     * @param zonedLasting whether a routine, trigger or event can set one later
-     */
-    record Silence(Instant latest, boolean lasting, Instant zoned, boolean zonedLasting) {
-
-        static final Silence NONE = new Silence(null, false, null, false);
-
-        static Silence of(LogRow row, StatementClassifier.Finding found) {
-            return new Silence(found.silence() ? row.time() : null, found.lasting(),
-                    row.zoned() ? row.time() : null, row.zoned() && (row.defines() || found.defines()));
-        }
-
-        Silence and(Silence other) {
-            return new Silence(later(latest, other.latest), lasting || other.lasting, later(zoned, other.zoned),
-                    zonedLasting || other.zonedLasting);
-        }
-
-        private static Instant later(Instant one, Instant other) {
-            return one == null || other != null && other.isAfter(one) ? other : one;
-        }
-    }
-
-    Silence silence() {
-        return silence;
+    /** Of the statements in these rows. */
+    Traces traces() {
+        return traces;
     }
 
     void add(LogRow row) {
@@ -149,7 +128,7 @@ final class LogInterpreter {
     private void reportUse(LogRow row) {
         if (row.command().equals("Query") || row.command().equals("Execute")) {
             StatementClassifier.classify(row.text(), row.cut()).ifPresent(found -> {
-                silence = silence.and(Silence.of(row, found));
+                traces = traces.and(Traces.of(row, found, startedAt));
                 report(row, found.type(), found.action(), found.query());
             });
         } else {

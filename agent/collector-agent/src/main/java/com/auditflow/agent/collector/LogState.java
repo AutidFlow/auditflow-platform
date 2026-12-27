@@ -13,35 +13,10 @@ import java.time.Instant;
  *                  This gives away a log that was off and on again between two polls
  * @param startedAt when the server started, null when it is not known. A restart forgets {@code changedAt}.
  *                  The last release did not save this
- * @param silentRun when the server started on which a session can have left the log, {@link Instant#EPOCH} when that is
- *                  not known; null when none did. Only the end of that run is sure to end the session
- * @param lasting   whether a routine, trigger or event can take sessions out of the log. A restart does not remove it.
- *                  Null when nobody has looked at the rows before the first one that was read
- * @param zonedRun  like {@code silentRun}, the run of the server on which a session can have set its time zone
- * @param zonedLasting like {@code lasting}, whether a routine, trigger or event can set the time zone of a session
+ * @param traces    of sessions that can have left the log or set a time zone. Null when nobody has looked at the rows
+ *                  before the first one that was read
  */
-record LogState(boolean recording, String settings, Instant changedAt, Instant startedAt, Instant silentRun,
-                Boolean lasting, Instant zonedRun, Boolean zonedLasting) {
-
-    /**
-     * @param known     the run that was saved, or null
-     * @param seen      whether it happened again, on this run
-     * @param startedAt when the server started that is asked now, null when it does not say
-     */
-    static Instant run(Instant known, boolean seen, Instant startedAt) {
-        if (seen) {
-            return startedAt == null ? Instant.EPOCH : startedAt;
-        }
-        if (known == null || startedAt == null || known.equals(startedAt)) {
-            return known;
-        }
-        return known.equals(Instant.EPOCH) ? startedAt : null;
-    }
-
-    /** Whether a session can have a time zone of its own. */
-    boolean zoned() {
-        return zonedRun != null || Boolean.TRUE.equals(zonedLasting);
-    }
+record LogState(boolean recording, String settings, Instant changedAt, Instant startedAt, Traces traces) {
 
     /** @param before what was reported last, or null when nothing ever was */
     boolean isNewsAfter(LogState before) {

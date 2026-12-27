@@ -20,7 +20,7 @@ class MySqlGeneralLogCollectorTest {
     private static final Instant NOW = Instant.parse("2026-08-31T12:00:00Z");
 
     private static LogInterpreter interpreter() {
-        return new LogInterpreter(() -> AuditEvent.builder().customerId("resistance").resource("resistance-mysql"));
+        return new LogInterpreter(() -> AuditEvent.builder().customerId("resistance").resource("resistance-mysql"), NOW);
     }
 
     private static LogRow row(String command, String text) {

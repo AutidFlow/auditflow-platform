@@ -2,7 +2,6 @@ package com.auditflow.agent.collector;
 
 import com.auditflow.agent.SourceBinding;
 import com.auditflow.agent.collector.CoverageClaim.Reason;
-import com.auditflow.agent.collector.LogInterpreter.Silence;
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.sql.SqlRedactor;
@@ -107,8 +106,6 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      */
     private static final long MAX_STATEMENT = Math.min(LONGEST_STATEMENT, Runtime.getRuntime().maxMemory() / 16);
 
-    /** A row says when it was written in the time zone of its session. From +14:00 to -13:59 is the most it can be off. */
-    private static final Duration ZONES = Duration.ofHours(28);
     /** Rows of busy sessions are a little out of order. Two time zones are at least a minute apart. */
     private static final Duration DISORDER = Duration.ofSeconds(30);
     /** After a longer one, a row that is off by a minute is within the disorder that is allowed. */
@@ -234,13 +231,10 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             // The server answered, and the answer is no: a grant, the account or the table is gone.
             Checkpoint from = settled != null ? settled
                     : store.load().orElse(new Checkpoint(0, null, settings.now(), null, null));
-            Page page = new Page(from);
+            Page page = new Page(from, settings.startedAt());
             page.readBy = settings.now();
             LogState state = new LogState(false, "mysql.general_log is unreadable", null, null,
-                    LogState.run(silentRun(from), false, settings.startedAt()),
-                    from.log() == null ? null : from.log().lasting(),
-                    LogState.run(zonedRun(from), false, settings.startedAt()),
-                    from.log() == null ? null : from.log().zonedLasting());
+                    earlierTraces(from, settings));
             pending = finish(page, settings, state, from, false);
             settled = from;
         }
@@ -248,55 +242,44 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     }
 
     private List<AuditEvent> collect(JdbcTemplate jdbc, LogSettings settings, Checkpoint from) {
-        LogState known = from.log();
-        Silence earlier = known == null || known.lasting() == null || known.zonedLasting() == null ? silence(jdbc) : Silence.NONE;
-        if (known != null) {
-            earlier = earlier.and(new Silence(null, Boolean.TRUE.equals(known.lasting()), null, Boolean.TRUE.equals(known.zonedLasting())));
+        Traces earlier = earlierTraces(from, settings);
+        if (earlier == null) {
+            earlier = search(jdbc, settings.startedAt());
         }
-        Page page = read(jdbc, from);
+        Page page = read(jdbc, from, settings.startedAt());
         boolean rotated = !page.matches;
         if (rotated) {
             // Replaying retained rows is safe. Guessing a new offset can lose evidence.
-            page = read(jdbc, new Checkpoint(0, null, from.since(), from.log(), null));
+            page = read(jdbc, new Checkpoint(0, null, from.since(), from.log(), null), settings.startedAt());
         }
         page.readBy = LogSettings.clock(jdbc);
-        Silence silence = earlier.and(page.interpreter.silence());
-        Instant silentRun = LogState.run(silentRun(from), thisRun(silence.latest(), settings), settings.startedAt());
+        Traces traces = earlier.and(page.interpreter.traces());
         LogState state = new LogState(settings.toTable() && !settings.silent() && settings.startedAt() != null
-                && silentRun == null && !silence.lasting(), settings.text()
-                + (silentRun == null ? "" : ", a statement tried to set sql_log_off")
-                + (silence.lasting() ? ", a routine, trigger or event can set sql_log_off" : ""),
-                settings.changedAt(), settings.startedAt(), silentRun, silence.lasting(),
-                LogState.run(zonedRun(from), thisRun(silence.zoned(), settings), settings.startedAt()), silence.zonedLasting());
+                && !traces.logOff().possible(), settings.text()
+                + (traces.logOff().run() == null ? "" : ", a statement tried to set sql_log_off")
+                + (traces.logOff().lasting() ? ", a routine, trigger or event can set sql_log_off" : ""),
+                settings.changedAt(), settings.startedAt(), traces);
         List<AuditEvent> events = finish(page, settings, state, from, rotated);
         settled = from;
         return events;
     }
 
+    /** What is left of the traces that were saved, null when nobody has looked for any. */
+    private static Traces earlierTraces(Checkpoint from, LogSettings settings) {
+        return from.log() == null || from.log().traces() == null ? null : from.log().traces().on(settings.startedAt());
+    }
+
     /** What the rows that no page has can say about it. One that was already read by the last release is one of them. */
-    private Silence silence(JdbcTemplate jdbc) {
+    private Traces search(JdbcTemplate jdbc, Instant startedAt) {
         return jdbc.query(SILENCING, rows -> {
-            Silence found = Silence.NONE;
+            Traces found = Traces.NONE;
             while (rows.next()) {
                 LogRow row = row(rows);
-                found = StatementClassifier.classify(row.text(), row.cut()).map(it -> Silence.of(row, it))
-                        .orElse(Silence.NONE).and(found);
+                found = StatementClassifier.classify(row.text(), row.cut()).map(it -> Traces.of(row, it, startedAt))
+                        .orElse(Traces.NONE).and(found);
             }
             return found;
         }, MAX_STATEMENT, MAX_STATEMENT);
-    }
-
-    private static Instant silentRun(Checkpoint from) {
-        return from.log() == null ? null : from.log().silentRun();
-    }
-
-    private static Instant zonedRun(Checkpoint from) {
-        return from.log() == null ? null : from.log().zonedRun();
-    }
-
-    /** Whether there is such a row and it can have been written since the server started. If in doubt, it was. */
-    private static boolean thisRun(Instant written, LogSettings settings) {
-        return written != null && (settings.startedAt() == null || written.isAfter(settings.startedAt().minus(ZONES)));
     }
 
     /**
@@ -326,8 +309,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             return new Checkpoint(jdbc.queryForObject(COUNT, Long.class), null, now, null, null);
         }
         Instant since = now.minus(startupLookback);
-        if (through != null && through.minus(ZONES).isBefore(since)) {
-            since = through.minus(ZONES);
+        if (through != null && through.minus(Traces.ZONES).isBefore(since)) {
+            since = through.minus(Traces.ZONES);
         }
         Instant first = since;
         // Stream just the times to locate the first row to replay.
@@ -341,12 +324,12 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         return new Checkpoint(offset, null, now, null, null);
     }
 
-    private Page read(JdbcTemplate jdbc, Checkpoint start) {
+    private Page read(JdbcTemplate jdbc, Checkpoint start, Instant startedAt) {
         boolean overlap = start.position() > 0;
         // Verify the anchor in the same read as the next page so rotation
         // between two queries cannot silently skip the new table's first rows.
         return jdbc.query(READ, rows -> {
-            Page page = new Page(start);
+            Page page = new Page(start, startedAt);
             if (overlap) {
                 if (!rows.next()) {
                     page.matches = false;
@@ -398,7 +381,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     }
 
     private final class Page {
-        private final LogInterpreter interpreter = new LogInterpreter(MySqlGeneralLogCollector.this::newEvent);
+        private final LogInterpreter interpreter;
         private final List<Instant> times = new ArrayList<>();
         private final long start;
         private Instant highest;
@@ -408,7 +391,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         private boolean matches = true;
         private Instant readBy;
 
-        Page(Checkpoint at) {
+        Page(Checkpoint at, Instant startedAt) {
+            interpreter = new LogInterpreter(MySqlGeneralLogCollector.this::newEvent, startedAt);
             start = at.position();
             last = at.lastRow();
             highest = at.highest();
@@ -468,7 +452,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         }
         // Such a row was written after what was proven, whatever it says. The gap of a log that is off already
         // starts there, and the rows of a replay are from before
-        if (page.misdated(state.zoned()) && opening == null && state.recording()) {
+        if (opening == null && state.recording() && page.misdated(state.traces().timeZone().possible())) {
             breaks.add(Reason.TIMES_UNCERTAIN);
         }
         Instant since;
