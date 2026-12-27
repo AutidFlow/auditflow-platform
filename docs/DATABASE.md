@@ -182,15 +182,18 @@ recorded, they are unverified. The code tour lists
   does not have yet. `record_accepted_batch` writes a row after Kafka
   acknowledged a request and before the source hears of it. It takes the
   customer from the credential too. No runtime login can read the table. A
-  report asks `outstanding_events`, which answers for the customer of the
-  transaction only, with two counts and a time. The counts are upper bounds,
+  report asks `outstanding_events` about its customer. It answers only if that
+  is the customer of the transaction, with two counts and a time. The counts are upper bounds,
   because a batch that reaches into the period counts as a whole. Enrichment
   removes settled rows with `settle_accepted_batches`. Rows marked `lost`
   stay, and so does the disclosure. A row marked `disputed` claims a set-aside
   record that is or may be another customer's. It stays until
   [somebody has decided](RECOVERY.md#damaged-records).
 - `ledger_starts` has the first position on record in each partition of a raw
-  topic. From there on `accepted_batches` names everybody who lost something.
+  topic. From there on `accepted_batches` names everybody who lost something, and
+  a position without a row was accepted from nobody. Before that it can be anybody's.
+  The first entry of a partition sets it, and no later one lowers it. Only
+  `accept_lost_log` does, if the ledger was already kept when the log was lost.
   `passed` says that storage has got that far.
   No runtime login can read it. After a restore
   [the owner empties it](RECOVERY.md#5-database-lost-restore-from-a-backup).
@@ -207,8 +210,8 @@ recorded, they are unverified. The code tour lists
   everybody's traffic. If the raw topic was replaced, [the owner has to accept
   the new one](PUBLICATION.md#a-recreated-raw-topic).
 - `processing_interruptions` and `retention_horizon` record accepted records
-  that expired or were on a topic that was replaced, if the ledger cannot say
-  whose they were, and how far retention has reached. They describe the deployment and name no customer. An interruption
+  that expired, were on a topic that was replaced or could not be read, if the
+  ledger cannot say whose they were, and how far retention has reached. They describe the deployment and name no customer. An interruption
   ends with a UTC day, so that its time says nothing about anybody's traffic,
   and it has no start. A late delivery can carry events of any age, so no
   period that begins before the end is complete.
@@ -219,8 +222,9 @@ recorded, they are unverified. The code tour lists
 - `set_aside_events` holds one receipt per record and consumer that gave up on
   it, with no payload. A damaged record gets the customer that the ledger has
   for its position, if that entry was made before the receipt or up to a
-  minute after it and no other customer claims the position. One that was
-  accepted from nobody has a null `customer_id`. The receipt of a readable event
+  minute after it and no other customer claims the position. Without a row its
+  key decides, but only from where the ledger begins. Otherwise `customer_id` is
+  null. The receipt of a readable event
   has its `source_sha256`. It counts as resolved when that content is stored,
   retired or recorded as a conflict.
   Its position includes the ID of the topic, for both consumers, and the time at

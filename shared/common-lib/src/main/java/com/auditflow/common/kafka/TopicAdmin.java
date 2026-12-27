@@ -50,10 +50,13 @@ public final class TopicAdmin implements AutoCloseable {
      * A topic that is deleted and created again has the same name and the same
      * offsets, but never the same ID.
      *
-     * @return null if the broker gives topics none
+     * @throws KafkaRetries.Held if the broker gives topics none
      */
     public static String id(TopicDescription topic) {
-        return topic.topicId().equals(Uuid.ZERO_UUID) ? null : topic.topicId().toString();
+        if (topic.topicId().equals(Uuid.ZERO_UUID)) {
+            throw new KafkaRetries.Held("The broker gives topics no ID");
+        }
+        return topic.topicId().toString();
     }
 
     private synchronized Admin admin() {

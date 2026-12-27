@@ -17,7 +17,8 @@ final class Reasons {
             "LEDGER_BEHIND", "the collector's confirmation is missing here, for example after a backup was restored",
             "TIMES_UNCERTAIN", "some activity may have been recorded with another time than when it happened, and be listed in another period",
             "RECORDS_EXPIRED", "accepted records expired before they were stored",
-            "TOPIC_REPLACED", "the queue of accepted records was replaced, perhaps before all of them were stored");
+            "TOPIC_REPLACED", "the queue of accepted records was replaced, perhaps before all of them were stored",
+            "OWNER_UNKNOWN", "a record could not be read, and nobody can tell whose it was");
 
     private Reasons() {
     }

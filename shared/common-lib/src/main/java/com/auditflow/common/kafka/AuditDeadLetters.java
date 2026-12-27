@@ -20,7 +20,6 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
-import java.util.List;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -40,9 +39,10 @@ import java.util.function.Supplier;
  * If the receipt at its position is of another record, neither passes for the other: the
  * offset is held.
  *
- * <p>The receipt of a damaged record goes to the customer it was accepted from, or
- * else to the one its key names. It then names no event. If nobody can tell, or
- * two customers claim it, that is for operators, and in no report.
+ * <p>The receipt of a damaged record names no event. It goes to the customer it was
+ * accepted from. If intake's ledger shows that this was nobody, or is not about
+ * this topic, it goes to the one that the key names. If the ledger cannot
+ * tell, or two customers claim the record, it goes to nobody, which is for operators.
  */
 public final class AuditDeadLetters {
 
@@ -94,11 +94,13 @@ public final class AuditDeadLetters {
         AuditEvent replayable = proven != null && Identifiers.isValid(proven.getEventId())
                 && (proven.getSourceId() == null || Identifiers.isValid(proven.getSourceId())) ? EventPrivacy.minimize(proven) : null;
         String from = topicId.get();
+        // Negative when the record has none
+        String sentAt = record.timestamp() < 0 ? null : timeOrNull(Instant.ofEpochMilli(record.timestamp()));
         Owner owner = transaction.execute(status -> {
-            Owner found = proven == null ? ownerOfDamaged(record, from)
+            Owner found = proven == null ? ownerOfDamaged(record, from, sentAt)
                     : new Owner(proven.getCustomerId(), validOrNull(proven.getEventId()), validOrNull(proven.getSourceId()),
                             timeOrNull(proven.getTimestamp()));
-            insertReceipt(record, from, found, replayable == null ? null : EvidenceJson.sourceDigest(replayable));
+            insertReceipt(record, from, sentAt, found, replayable == null ? null : EvidenceJson.sourceDigest(replayable));
             withReceipt.accept(record);
             publish(record, replayable, found.customer());
             return found;
@@ -110,19 +112,16 @@ public final class AuditDeadLetters {
         }
     }
 
-    private Owner ownerOfDamaged(ConsumerRecord<?, ?> record, String from) {
+    private Owner ownerOfDamaged(ConsumerRecord<?, ?> record, String from, String sentAt) {
+        String named = record.key() instanceof String key ? validOrNull(key) : null;
         // Intake's ledger knows only the raw topic
-        List<Owner> accepted = !consumer.equals("enrichment") ? List.of() : jdbc.query(
-                "SELECT customer_id, source_id, occurred_at FROM accepted_event(?, ?, ?, ?)",
+        return !consumer.equals("enrichment") ? new Owner(named, null, null, null) : jdbc.queryForObject(
+                "SELECT customer_id, source_id, occurred_at FROM owner_of_damaged(?, ?, ?, ?, ?, ?::timestamptz)",
                 (row, i) -> new Owner(row.getString(1), null, row.getString(2), row.getString(3)),
-                record.topic(), from, record.partition(), record.offset());
-        return accepted.isEmpty() ? new Owner(record.key() instanceof String key ? validOrNull(key) : null, null, null, null)
-                : accepted.get(0);
+                record.topic(), from, record.partition(), record.offset(), named, sentAt);
     }
 
-    private void insertReceipt(ConsumerRecord<?, ?> record, String from, Owner owner, String digest) {
-        // Negative when the record has none
-        String sentAt = record.timestamp() < 0 ? null : timeOrNull(Instant.ofEpochMilli(record.timestamp()));
+    private void insertReceipt(ConsumerRecord<?, ?> record, String from, String sentAt, Owner owner, String digest) {
         int inserted = jdbc.update("""
                 INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset,
                                               customer_id, event_id, source_id, source_sha256, occurred_at, broker_at)

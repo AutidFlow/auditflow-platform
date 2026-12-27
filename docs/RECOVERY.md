@@ -19,7 +19,9 @@ leave the reports of the others the same byte for byte. An event for an old
 period arrives while enrichment is stopped, and again before the restore. After
 the restore one accepted record and one that nobody sent are damaged, and then
 the queue drops an accepted event of one customer. Last, a session dates its
-activity in another time zone. It prints
+activity in another time zone. A damaged record from between the backup and the
+loss is not in it, because no later report of that day could be complete.
+`ProcessingRecoveryIntegrationTest` and `ReportCoverageTest` have that case. It prints
 recovery seconds and measured loss per drill and fails on any difference it
 cannot explain.
 
@@ -300,7 +302,9 @@ and approval changes made since the previous one. For a source, keep the exact
 
    It lacks what was accepted after the backup, but still says that it knows
    everything. If some of that expires before it is read again, only this makes
-   the reports incomplete. Intake begins a new one when it opens.
+   the reports incomplete. And if some of it [is damaged](#damaged-records), only
+   this keeps it from the customer that a damaged key names. Intake begins a new
+   one when it opens.
 10. Start enrichment. Its stored positions are behind the consumer group, so it
     goes back by itself. Never reset its group. **Keep the gateway closed until
     all three hold.** The ledger of accepted events is as old as the backup, so
@@ -345,13 +349,28 @@ the access log cannot show who read or exported data in it.
 A record on the raw topic can be too damaged to say whose it is. Intake put on
 record which customer and source it accepted at each position before it
 answered them, so enrichment looks there. The receipt then names that customer
-and source, and only their report changes. Without a ledger entry the key of
-the record decides, if it is a valid customer ID.
+and source, and only their report changes.
 
-If nothing names a customer, **nobody was told that this record was accepted**.
-Something other than intake wrote it, or intake could not finish and answered
-503. The receipt has a null `customer_id` and no report mentions it. It is an
-alarm for the operator:
+**Without an entry it matters whether the ledger reaches back to the record.**
+`ledger_starts` has the first position on record in each partition.
+
+- From there on, no entry means that intake told nobody that this record was
+  accepted. Something other than intake wrote it, or intake could not finish and
+  answered 503. The key of the record decides, if it is a valid customer ID.
+  Otherwise no report mentions it. If an entry there was lost with its log, the
+  record can be the one it was about, so nobody is named then either.
+- Before that position, or in a partition without one, the record can be
+  anybody's, and its key can be damaged like the rest. So nobody is named, not
+  even the customer in the key. `processing_interruptions` gets `OWNER_UNKNOWN`,
+  and no report on a period up to the end of that UTC day is complete,
+  [for any customer](SECURITY.md#what-a-loss-tells-other-customers). This concerns
+  records from before V19, records that a restored database has forgotten, and a
+  record that enrichment read before intake had written the very first entry of
+  its partition. Nothing takes the notice back, also not when the owner is found.
+
+A receipt that is already there keeps its customer when the record is read again.
+
+A receipt with a null `customer_id` is an alarm for the operator:
 
 - an error in the log, `Nobody is known to have sent <topic>-<partition>@<offset>`
 - the counters `auditflow.enrichment.unattributed` and
@@ -373,6 +392,10 @@ Create an alarm for it too.
 ```sql
 SELECT id, customer_id, source_id, topic_id, partition, offsets, accepted_at FROM accepted_batches WHERE disputed;
 ```
+
+If the topic loses its log, the dispute is about a record that is gone. When
+[the owner accepts that](PUBLICATION.md#a-raw-topic-that-lost-its-log), the event
+counts as lost for everybody who claimed it, and the rows are not disputed any more.
 
 1. Find out from the logs of intake and of both sources who sent the record.
    Tell neither customer about the other.

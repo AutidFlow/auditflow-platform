@@ -97,10 +97,11 @@ class KafkaConsumerConfig {
             @Value("${audit.alerting.retry.max-retries}") int maxRetries) {
 
         // Same partition as on the source topic, so a customer's events stay
-        // in order and an operator can find the record.
+        // in order and an operator can find the record. A topic that was created again
+        // gives the positions of its receipts to other events, so each has its ID.
         AuditDeadLetters deadLetters = new AuditDeadLetters(
                 new KafkaTemplate<>(deadLetterProducerFactory), deadLetterTopic, deliveryTimeout,
-                jdbc, "alerting", () -> topicId(enrichedTopicAdmin, enrichedTopic), record -> { }, meterRegistry);
+                jdbc, "alerting", () -> TopicAdmin.id(enrichedTopicAdmin.describe(enrichedTopic)), record -> { }, meterRegistry);
 
         // An alarm in the infra repo reads this counter: any non-zero minute
         // means events nobody checked against the rules.
@@ -120,15 +121,6 @@ class KafkaConsumerConfig {
         // everyone else on the partition would wait them out.
         handler.addNotRetryableExceptions(DataIntegrityViolationException.class);
         return handler;
-    }
-
-    /** A topic that was created again gives the positions of its receipts to other events. */
-    private static String topicId(TopicAdmin broker, String topic) {
-        String id = TopicAdmin.id(broker.describe(topic));
-        if (id == null) {
-            throw new KafkaRetries.Held("The broker gives topics no ID");
-        }
-        return id;
     }
 
     @Bean

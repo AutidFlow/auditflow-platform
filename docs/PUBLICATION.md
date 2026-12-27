@@ -62,6 +62,8 @@ up to seven days by default. Stored events count as replays, and records that
 were set aside before get a second dead letter and their first receipt. If
 anything in a partition has expired by then, this also records a
 `RECORDS_EXPIRED` interruption, because nothing shows that it was stored or whose it was.
+A record from before the ledger that nobody can read records `OWNER_UNKNOWN`, whatever
+[its key says](RECOVERY.md#damaged-records).
 Reports on periods up to that time stay incomplete.
 
 An unavailable database holds the offset for as long as it lasts. No event
@@ -166,7 +168,9 @@ Create an alarm for it. Intake goes on, and its events stay pending.
    how many events were lost. If storage never got as far as the ledger of such a
    partition, nobody knows whose the missing records were. Then it also records
    `RECORDS_EXPIRED`, and no report on a period up to the end of that UTC day is
-   complete, for any customer. A repetition changes nothing.
+   complete, for any customer. Otherwise the ledger now reaches back to where the
+   new log begins. Disputed claims on records of the old log are marked as lost,
+   for everybody who made one. A repetition changes nothing.
 4. Ask the sources of the lost events to submit them again.
 5. Wait until `processing_confirmed.through` passes the current time. If another
    partition is found damaged meanwhile, repeat step 3. Take a later time if the
@@ -202,7 +206,9 @@ carry. These are the steps that concern publication:
    separately. A backup from before the first start on V19 has no positions.
    The worker then reads everything that is retained, as on that first start.
 3. As the owner run `DELETE FROM ledger_starts;`. The restored ledger does not
-   know what was accepted after the backup, so it must not claim to. Do the same
+   know what was accepted after the backup, so it must not claim to. Until intake
+   writes again, everybody hears of a record that expired or that nobody can
+   read, and [nobody is named](RECOVERY.md#damaged-records). Do the same
    after a failover to a replica that lacked the last commits.
 4. List the evidence objects written after the backup. Their upload receipts
    are gone. Verify each object as described above and record its receipt

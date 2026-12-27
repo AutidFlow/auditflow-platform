@@ -249,7 +249,11 @@ alerts with a filter that no index serves: text, type, risk, anomaly or delivery
 `audit.database.heavy-requests` (4) of the first two and
 `audit.database.look-ups` (4) of the others. The gateway does not start unless
 both together are fewer than `AUDIT_DATABASE_POOL` (10). Beyond that a request
-gets 429, and the console asks once more after two seconds. Never
+gets 429, and the console asks once more after two seconds. The answer is the same
+whether the customer's own limit was reached or the one for all. Only the metric
+`auditflow.gateway.refused` tells them apart, with the tag `limit`. A customer that
+has nothing under way can still conclude from a 429 that others keep the gateway busy
+at that moment, but not who, with what or how many. Never
 infer complete delivery from a green liveness probe. Create alarms for
 `auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed`,
 `auditflow.enrichment.disputed`, `auditflow.enrichment.topic.replaced` and
@@ -272,10 +276,13 @@ broker lost are reported to the customers who sent them. Every other report stay
 The exception is a loss that the ledger cannot rule out for anybody. Then every
 customer is told that some accepted records are missing, and no report on an
 earlier period is complete. Otherwise one would say complete without proof. This
-happens in three cases:
+happens in four cases:
 
 - Events from before this ledger, or that a restored ledger has forgotten, have
   expired or were on a replaced topic.
+- A record from before the ledger [cannot be read](RECOVERY.md#damaged-records).
+  Its key is as doubtful as the rest, so the customer that it names hears no more
+  than the others.
 - A topic is [replaced](PUBLICATION.md#a-recreated-raw-topic) and one of its partitions never got an accepted event.
   Nothing shows since when the ledger covers that partition, so this also
   happens **without any loss**. It is likely with few customers.
@@ -291,6 +298,11 @@ The entry names nobody: it has a reason and the end of a UTC day, and no
 customer, count, position or time of arrival. Losses for the same reason on one
 day are one entry. A customer learns that the deployment may have lost something
 by that day, and not whose it was, or how much.
+
+The ledger is as good as the login of intake. A source's credential cannot make
+it reach further back than it did, so it cannot take such an entry away from the
+others. But whoever holds the ingestion login itself decides what the ledger
+says. It can make the first entry of a partition, and it can leave entries out.
 
 ### Partitions
 

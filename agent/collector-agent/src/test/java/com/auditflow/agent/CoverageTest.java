@@ -50,6 +50,7 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -57,6 +58,7 @@ import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1135,6 +1137,26 @@ class CoverageTest {
         acme.run("refuse_me");
         acme.poll();
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LEDGER_BEHIND", "EVENTS_REFUSED");
+    }
+
+    /** One that it refuses would hold the collector for good. */
+    @Test
+    void theRegistryTakesEveryReasonThatACollectorCanGive() throws Exception {
+        List<String> given = Stream.of(CoverageClaim.Reason.values()).map(Enum::name).toList();
+        Instant start = acme.now().minus(Duration.ofHours(1)).truncatedTo(ChronoUnit.SECONDS);
+        try (var db = DriverManager.getConnection(REGISTRY.getJdbcUrl(), "intake", "synthetic");
+             var claim = db.prepareStatement("SELECT record_source_coverage(?, ?::timestamptz, ?::timestamptz, ?)")) {
+            claim.setBytes(1, digest(acme.token));
+            for (int i = 0; i < given.size(); i++) {
+                claim.setString(2, start.plusSeconds(120L * i).toString());
+                claim.setString(3, start.plusSeconds(120L * i + 60).toString());
+                claim.setString(4, given.get(i));
+                claim.executeQuery().close();
+            }
+        }
+        assertThat(acme.reasons()).isEqualTo(given);
+        assertThat(ledger.queryForList("SELECT unnest(gap_reasons())", String.class)).as("and one that only the registry can see")
+                .containsExactlyInAnyOrderElementsOf(Stream.concat(given.stream(), Stream.of("LEDGER_BEHIND")).toList());
     }
 
     /** What the registry lost has its own reason, also when the first page after its restore finds another break. */

@@ -406,6 +406,34 @@ class ReportCoverageTest extends DatabaseTest {
         assertThat(everyFormat("acme")).isEqualTo(before);
     }
 
+    /** Accepted between a backup and the loss of the database, and damaged since. Its key names a customer, and proves nothing. */
+    @Test
+    void aDamagedRecordThatARestoredLedgerHasForgottenConcernsEverybodyAndNamesNobody() throws Exception {
+        for (String customer : List.of("acme", "other-co")) {
+            covered(customer);
+            summary(customer).andExpect(jsonPath("$.coverage.status").value("COMPLETE"));
+        }
+        // As enrichment does it
+        jdbc.update("""
+                INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, customer_id, source_id, occurred_at, broker_at)
+                SELECT 'enrichment', 'audit-events', repeat('b', 22), 0, 7, o.*, ?::timestamptz
+                FROM owner_of_damaged('audit-events', repeat('b', 22), 0, 7, 'other-co', ?::timestamptz) o""", day(20).toString(), day(20).toString());
+
+        for (String customer : List.of("acme", "other-co")) {
+            summary(customer).andExpect(jsonPath("$.coverage.status").value("INCOMPLETE"))
+                    .andExpect(jsonPath("$.coverage.confirmedThrough").isEmpty())
+                    .andExpect(jsonPath("$.coverage.interruptions[*].reason").value(equalTo(List.of("OWNER_UNKNOWN"))))
+                    .andExpect(jsonPath("$.coverage.setAside").value(0))
+                    .andExpect(jsonPath("$.coverage.setAsideUndated").value(0))
+                    .andExpect(jsonPath("$.coverage.pendingCount").value(0))
+                    .andExpect(jsonPath("$.coverage.lostCount").value(0));
+            for (String format : List.of("text", "csv")) {
+                assertThat(download(customer, format).andReturn().getResponse().getContentAsString())
+                        .contains("INCOMPLETE", "a record could not be read, and nobody can tell whose it was");
+            }
+        }
+    }
+
     private List<String> everyFormat(String customer) throws Exception {
         List<String> all = new ArrayList<>();
         all.add(summary(customer).andReturn().getResponse().getContentAsString());
@@ -814,12 +842,15 @@ class ReportCoverageTest extends DatabaseTest {
     private Map<String, String> wordings() throws Exception {
         source("acme-db", "acme", "mysql", BEFORE, null);
         span("acme-db", "acme", 1, BEFORE, day(1), "FIRST_ENROLLMENT");
-        List<String> codes = new ArrayList<>(reasons("source_coverage"));
+        List<String> codes = new ArrayList<>(jdbc.queryForList("SELECT unnest(gap_reasons())", String.class));
         codes.remove("FIRST_ENROLLMENT"); // which is no gap
         for (int i = 0; i < codes.size(); i++) {
             span("acme-db", "acme", i + 2, day(i + 2), day(i + 2), codes.get(i));
         }
-        List<String> interruptions = reasons("processing_interruptions");
+        List<String> interruptions = Pattern.compile("'([A-Z_]+)'").matcher(jdbc.queryForObject("""
+                SELECT string_agg(pg_get_constraintdef(oid), '') FROM pg_constraint
+                WHERE conrelid = 'processing_interruptions'::regclass AND contype = 'c'""", String.class))
+                .results().map(found -> found.group(1)).toList();
         for (int i = 0; i < interruptions.size(); i++) {
             insert("processing_interruptions", "to_at", AFTER.minusSeconds(i), "reason", interruptions.get(i));
         }
@@ -831,17 +862,10 @@ class ReportCoverageTest extends DatabaseTest {
         return wordings;
     }
 
-    private List<String> reasons(String table) {
-        return Pattern.compile("'([A-Z_]+)'").matcher(jdbc.queryForObject("""
-                SELECT string_agg(DISTINCT pg_get_constraintdef(oid), '') FROM pg_constraint
-                WHERE conrelid = ?::regclass AND pg_get_constraintdef(oid) LIKE '%ARRAY%'""", String.class, table))
-                .results().map(found -> found.group(1)).toList();
-    }
-
     @Test
     void everyReasonIsExplainedInWords() throws Exception {
         assertThat(wordings()).containsOnlyKeys("CHECKPOINT_LOST", "EVENTS_REFUSED", "LEDGER_BEHIND", "LOG_REPLACED",
-                        "RECORDING_OFF", "RECORDS_EXPIRED", "TIMES_UNCERTAIN", "TOPIC_REPLACED")
+                        "OWNER_UNKNOWN", "RECORDING_OFF", "RECORDS_EXPIRED", "TIMES_UNCERTAIN", "TOPIC_REPLACED")
                 .allSatisfy((code, text) -> assertThat(text).doesNotContain(code));
     }
 

@@ -110,6 +110,7 @@ const phrases = {
   EVENTS_REFUSED:'events were refused',
   LEDGER_BEHIND:"the collector's confirmation is missing here, for example after a backup was restored",
   TIMES_UNCERTAIN:'some activity may have been recorded with another time than when it happened, and be listed in another period',
+  OWNER_UNKNOWN:'a record could not be read, and nobody can tell whose it was',
 };
 
 /** Every byte that a customer gets about a period, under every format. */

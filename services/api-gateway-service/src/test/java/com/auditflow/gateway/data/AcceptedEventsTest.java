@@ -54,6 +54,16 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(outstanding("first", T.minusSeconds(90), T.minusSeconds(59))).isEqualTo("1/0 -60");
     }
 
+    /** The setting and the caller have to agree, as with every table that a row policy guards. */
+    @Test
+    void nobodyReadsTheLedgerOfAnotherCustomerThanTheTransactionIsFor() {
+        accept(source("second"), TOPIC, "{1}");
+        for (String other : new String[]{"second", "", null}) {
+            assertState("42501", () -> tenant.read("first", scope -> scope.queryForList(
+                    "SELECT * FROM outstanding_events(?, '-infinity', 'infinity')", other)));
+        }
+    }
+
     /** One of them is shown to visitors. Its login cannot ask for anybody else. */
     @ParameterizedTest
     @ValueSource(strings = {"guest", "reconciliation"})
@@ -61,7 +71,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         accept(source(DEMO), TOPIC, "{1}");
         accept(source("foreign"), TOPIC, "{2,3}");
         var db = onOneConnection(login(workload));
-        String sql = "SELECT pending FROM outstanding_events('-infinity', 'infinity')";
+        String sql = "SELECT pending FROM outstanding_events(current_setting('auditflow.customer_id', true), '-infinity', 'infinity')";
 
         refused("no customer was ever set", () -> db.queryForList(sql));
         for (int reuse = 0; reuse < 2; reuse++) {
@@ -75,7 +85,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         } else {
             scoped(db, "foreign", () -> assertThat(db.queryForList(sql, Long.class)).containsExactly(2L));
         }
-        scoped(db, DEMO, () -> assertThat(db.queryForMap("SELECT * FROM outstanding_events('-infinity', 'infinity')"))
+        scoped(db, DEMO, () -> assertThat(db.queryForMap("SELECT * FROM outstanding_events(?, '-infinity', 'infinity')", DEMO))
                 .as("no position and nobody's name").containsOnlyKeys("pending", "lost", "earliest"));
     }
 
@@ -98,16 +108,16 @@ class AcceptedEventsTest extends RuntimeLoginTest {
             }
             if (!workload.equals("enrichment")) {
                 denied(db, "SELECT settle_accepted_batches(1)");
-                denied(db, "SELECT * FROM accepted_event('t', 't', 0, 1)");
+                denied(db, "SELECT * FROM owner_of_damaged('t', 't', 0, 1, 'first', now())");
                 denied(db, "SELECT record_expired_records('t', 't', 0, 1, now())");
                 denied(db, "SELECT record_position_check('t', 't', 0, 1, now(), NULL)");
                 denied(db, "SELECT topic_id FROM processing_progress");
             }
             if (List.of("gateway", "ingestion", "enrichment", "alerting").contains(workload)) {
-                denied(db, "SELECT * FROM outstanding_events('-infinity', 'infinity')");
+                denied(db, "SELECT * FROM outstanding_events('first', '-infinity', 'infinity')");
             }
         }
-        assertState("22023", () -> tenant.read("first", scope -> scope.queryForList("SELECT * FROM outstanding_events(NULL, now())")));
+        assertState("22023", () -> tenant.read("first", scope -> scope.queryForList("SELECT * FROM outstanding_events('first', NULL, now())")));
         assertThatThrownBy(() -> tenant.read("first", scope -> scope.queryForList("SELECT id FROM accepted_batches")))
                 .rootCause().hasMessageContaining("permission denied");
     }
@@ -228,10 +238,14 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(outstanding("stored")).isEqualTo("0/0 -");
     }
 
-    /** The first events of the new log are below the start of the ledger, and it knew nothing of the old log for that. */
+    /**
+     * The new log begins at 0, below a ledger that was kept before the loss, and all of it is on record.
+     *
+     * @param later with one more loss, of the first record of the new log
+     */
     @ParameterizedTest
-    @CsvSource({"3, 5, 0", "9, 5, 1", ", 5, 1"})
-    void aLostLogConcernsEverybodyOnlyIfStorageNeverReachedTheLedger(Integer ledger, long stored, int interruptions) {
+    @CsvSource({"3, 5, 0, 0", "9, 5, 1, 2", ", 5, 1, 1"})
+    void aLostLogConcernsEverybodyOnlyIfStorageNeverReachedTheLedger(Integer ledger, long stored, int interruptions, int later) {
         byte[] first = source("first");
         if (ledger != null) {
             accept(first, TOPIC, "{" + ledger + "}");
@@ -241,6 +255,35 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         check(stored, "clock_timestamp()", 0);
         jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp())", Long.class);
         assertThat(interruptions()).hasSize(interruptions);
+        assertThat(expired(1, "2026-09-01T12:00:00Z")).isOne();
+        assertThat(interruptions()).hasSize(later);
+    }
+
+    /** Else their claims on the old log keep a record of the new one from the customer who sent it. */
+    @Test
+    void aDisputeEndsWithTheLogThatItWasAbout() {
+        for (String claimant : List.of("first", "second")) {
+            accept(source(claimant), TOPIC, "{7}");
+        }
+        setAside(TOPIC, 7, null, null);
+        progress(TOPIC, 9);
+        sweep();
+        assertThat(outstanding("first")).isEqualTo("1/0 0");
+        aMinutePasses();
+        check(9, "clock_timestamp()", 0);
+        long gone = jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp() - interval '1 minute')", Long.class);
+
+        accept(source("third"), TOPIC, "{7}");
+        setAside(TOPIC, 7, null, null);
+        progress(TOPIC, 9);
+        assertThat(sweep()).isOne();
+        assertThat(jdbc.queryForList("SELECT customer_id FROM set_aside_events ORDER BY log_lost_at", String.class))
+                .containsExactly(null, "third");
+        assertThat(outstanding("third")).isEqualTo("0/0 -");
+        for (String claimant : List.of("first", "second")) {
+            assertThat(outstanding(claimant)).as("nobody can decide it any more").isEqualTo("0/1 0");
+        }
+        assertThat(gone).as("one for each of them, at most").isEqualTo(2);
     }
 
     /** Nobody looked while the log was lost, grew past storage and expired. Those positions were passed, but by other records. */
@@ -331,11 +374,9 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     void aPositionThatTwoCustomersClaimIsAttributedToNeither(String one, String other, String key) {
         accept(source(one), TOPIC, "{6,7}");
         accept(source(other), TOPIC, "{7,8}");
-        var worker = login("enrichment");
-        String owner = "SELECT customer_id, source_id, occurred_at FROM accepted_event('audit-events', ?, 0, ?)";
-        assertThat(worker.queryForMap(owner, TOPIC, 7)).containsEntry("customer_id", null).containsEntry("source_id", null)
-                .containsEntry("occurred_at", null);
-        assertThat(worker.queryForMap(owner, TOPIC, 6)).containsEntry("customer_id", one);
+        assertThat(ownerOf(TOPIC, 7, key)).as("whatever the key says").isEqualTo("- - -");
+        assertThat(ownerOf(TOPIC, 6, key)).startsWith(one + " shop-" + one);
+        assertThat(interruptions()).as("they are known").isEmpty();
 
         setAside(TOPIC, 6, null, null);
         setAside(TOPIC, 7, key, null);
@@ -385,20 +426,80 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     void theWorkerFindsWhoAnUnreadableRecordWasAcceptedFrom() {
         accept(source("first"), TOPIC, "{1,3}");
         accept(login("ingestion"), source("second"), TOPIC, "{2}", T, T);
-        String sql = "SELECT customer_id || ' ' || source_id || ' ' || coalesce((occurred_at = ?::timestamptz)::text, 'undated')"
-                + " FROM accepted_event('audit-events', ?, ?, ?)";
-        var worker = login("enrichment");
-        assertThat(worker.queryForList(sql, String.class, T.toString(), TOPIC, 0, 3)).containsExactly("first shop-first undated");
-        assertThat(worker.queryForList(sql, String.class, T.toString(), TOPIC, 0, 2)).as("the only one of its batch")
-                .containsExactly("second shop-second true");
-        assertThat(worker.queryForList(sql, String.class, T.toString(), TOPIC, 0, 4)).isEmpty();
-        assertThat(worker.queryForList(sql, String.class, T.toString(), TOPIC, 1, 2)).isEmpty();
-        assertThat(worker.queryForList(sql, String.class, T.toString(), NEW_TOPIC, 0, 2)).isEmpty();
+        assertThat(ownerOf(TOPIC, 3, "foreign")).isEqualTo("first shop-first -");
+        assertThat(ownerOf(TOPIC, 2, "foreign")).as("the only one of its batch").isEqualTo("second shop-second 2026-08-10");
+        assertThat(ownerOf(TOPIC, 4, "foreign")).as("accepted from nobody, so its key decides").isEqualTo("foreign - -");
+        assertThat(ownerOf(TOPIC, 4, null)).isEqualTo("- - -");
+        assertThat(interruptions()).isEmpty();
 
         setAside(TOPIC, 2, null, null);
         progress(TOPIC, 4);
         sweep();
         assertThat(jdbc.queryForObject("SELECT occurred_at FROM set_aside_events", Timestamp.class).toInstant()).isEqualTo(T);
+    }
+
+    /** A key that names somebody proves nothing about a record that the ledger does not know. It can be anybody's. */
+    @Test
+    void aDamagedRecordFromBeforeTheLedgerIsNobodysAndConcernsEverybody() {
+        accept(source("first"), TOPIC, "{5}");
+        assertThat(ownerOf(TOPIC, 4, "foreign", "2026-09-01T03:14:15.926Z")).isEqualTo("- - -");
+        List<String> told = List.of("OWNER_UNKNOWN 2026-09-02T00:00:00Z");
+        assertThat(interruptions()).isEqualTo(told);
+        for (String topic : List.of(TOPIC, NEW_TOPIC)) {
+            assertThat(ownerOf(topic, 3, null, "2026-09-01T19:00:00Z")).isEqualTo("- - -");
+        }
+        assertThat(interruptions()).as("the same day again").isEqualTo(told);
+
+        jdbc.update("DELETE FROM ledger_starts");
+        assertThat(ownerOf(TOPIC, 5, "foreign")).as("a restored ledger still has the entries it has").startsWith("first shop-first");
+        assertThat(interruptions()).isEqualTo(told);
+        for (String sentAt : new String[]{null, Instant.now().plusSeconds(86_400).toString()}) {
+            jdbc.update("DELETE FROM processing_interruptions");
+            assertThat(ownerOf(TOPIC, 6, "foreign", sentAt)).isEqualTo("- - -");
+            assertThat(interruptions()).as("sent at " + sentAt).containsExactly("OWNER_UNKNOWN " + jdbc.queryForObject(
+                    "SELECT date_trunc('day', now() + interval '5 minutes', 'UTC') + interval '24 hours'", Timestamp.class).toInstant());
+        }
+    }
+
+    /** Enrichment can be faster than the first entry of a partition. Its customer still gets the receipt, and the notice stays. */
+    @Test
+    void aRecordThatIsReadBeforeTheVeryFirstEntryIsGivenToItsCustomerLater() {
+        assertThat(ownerOf(TOPIC, 0, "foreign")).isEqualTo("- - -");
+        setAside(TOPIC, 0, null, null);
+        accept(source("first"), TOPIC, "{0}");
+        progress(TOPIC, 1);
+        assertThat(sweep()).isOne();
+        assertThat(jdbc.queryForObject(RECEIPT, String.class, 0)).isEqualTo("first");
+        assertThat(interruptions()).hasSize(1);
+    }
+
+    /** Its entry is settled by then, so the ledger would call it nobody's, and a damaged key somebody else's. */
+    @Test
+    void aRecordThatIsReadAgainKeepsItsReceipt() {
+        String sentAt = "2026-09-01T12:00:00Z";
+        accept(source("first"), TOPIC, "{7}");
+        setAside(TOPIC, 7, null, null);
+        jdbc.update("UPDATE set_aside_events SET broker_at = ?::timestamptz", sentAt);
+        progress(TOPIC, 9);
+        assertThat(sweep()).isOne();
+        assertThat(ownerOf(TOPIC, 7, "foreign", sentAt)).startsWith("first shop-first");
+        jdbc.update("DELETE FROM ledger_starts");
+        assertThat(ownerOf(TOPIC, 7, "foreign", sentAt)).startsWith("first shop-first");
+        assertThat(interruptions()).as("before the ledger too").isEmpty();
+
+        accept(source("second"), TOPIC, "{9}");
+        jdbc.update("UPDATE ledger_starts SET ledgered_from = 0, passed = true");
+        check(9, "clock_timestamp()", 0);
+        jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp())", Long.class);
+        String receipts = "SELECT customer_id || ' ' || (log_lost_at = 'infinity') FROM set_aside_events";
+        assertThat(jdbc.queryForList(receipts, String.class)).containsExactly("first false");
+        assertThat(ownerOf(TOPIC, 7, "foreign", "2026-09-01T12:00:01Z")).as("a record of the new log").isEqualTo("foreign - -");
+        assertThat(ownerOf(TOPIC, 7, "foreign", null)).as("nothing proves that it is the same one").isEqualTo("foreign - -");
+        assertThat(jdbc.queryForList(receipts, String.class)).containsExactly("first false");
+        assertThat(ownerOf(TOPIC, 7, "foreign", sentAt)).as("one that the broker has kept").startsWith("first shop-first");
+        assertThat(jdbc.queryForList(receipts, String.class)).as("no second receipt").containsExactly("first true");
+        assertThat(ownerOf(TOPIC, 9, "foreign")).as("on record as lost").isEqualTo("- - -");
+        assertThat(interruptions()).isEmpty();
     }
 
     @Test
@@ -424,9 +525,9 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     @Test
     void anExpiryConcernsEverybodyOnlyIfItBeginsBeforeTheLedger() {
         byte[] first = source("first");
-        accept(first, TOPIC, "{5}");
-        accept(first, TOPIC, "{9}");
         accept(first, TOPIC, "{4}");
+        accept(first, TOPIC, "{9}");
+        accept(first, TOPIC, "{5}");
         accept(first, NEW_TOPIC, "{0}");
         progress(TOPIC, 3);
         assertThat(expired(4, "2026-09-01T12:00:00Z")).isEqualTo(4);
@@ -441,6 +542,15 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         accept(first, TOPIC, "{12}");
         assertThat(expired(10, "2026-09-09T12:00:00Z")).isEqualTo(10);
         assertThat(interruptions()).as("and it began again later").hasSize(3);
+    }
+
+    /** Else one customer's credential takes the notice of a loss away from all the others. */
+    @Test
+    void aClaimOfAnEarlierPositionDoesNotMakeTheLedgerOlder() {
+        accept(source("second"), TOPIC, "{100}");
+        accept(source("first"), TOPIC, "{0}");
+        assertThat(expired(50, "2026-09-01T12:00:00Z")).isEqualTo(50);
+        assertThat(interruptions()).containsExactly("RECORDS_EXPIRED 2026-09-02T00:00:00Z");
     }
 
     /** Else everybody learns when the oldest event that is left was accepted, and from how many partitions. */
@@ -663,6 +773,18 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         return worker.queryForObject("SELECT settled FROM settle_accepted_batches(?)", Integer.class, size);
     }
 
+    private String ownerOf(String topicId, long offset, String key) {
+        return ownerOf(topicId, offset, key, "2026-09-01T12:00:00Z");
+    }
+
+    /** Customer, source and day, as the worker finds them for a damaged record. */
+    private String ownerOf(String topicId, long offset, String key, String sentAt) {
+        return login("enrichment").queryForObject("""
+                SELECT concat_ws(' ', coalesce(customer_id, '-'), coalesce(source_id, '-'),
+                                 coalesce((occurred_at AT TIME ZONE 'UTC')::date::text, '-'))
+                FROM owner_of_damaged('audit-events', ?, 0, ?, ?, ?::timestamptz)""", String.class, topicId, offset, key, sentAt);
+    }
+
     private int setAside(String topicId, long offset, String customer, String event) {
         return login("enrichment").update("""
                 INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, customer_id, event_id, broker_at)
@@ -677,7 +799,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     private String outstanding(String customer, Instant from, Instant to) {
         return tenant.read(customer, (JdbcOperations scope) -> scope.queryForObject("""
                 SELECT pending || '/' || lost || ' ' || coalesce(extract(epoch FROM earliest - ?::timestamptz)::int::text, '-')
-                FROM outstanding_events(?::timestamptz, ?::timestamptz)""", String.class, T.toString(), from.toString(), to.toString()));
+                FROM outstanding_events(?, ?::timestamptz, ?::timestamptz)""", String.class, T.toString(), customer, from.toString(), to.toString()));
     }
 
     private List<Long> ledger() {
