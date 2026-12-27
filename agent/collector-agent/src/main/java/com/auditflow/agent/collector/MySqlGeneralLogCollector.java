@@ -65,8 +65,14 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      * regular expression would be shorter, but MySQL gives up on one in a long text, and the page could never be read.
      */
     private static final String DEFINES = contains("PROCEDURE", "FUNCTION", "TRIGGER", "EVENT") + " AND "
-            + contains(Stream.of("CREATE", "ALTER").flatMap(verb -> " \t\n\u000b\f\r\u00a0/*#-".chars()
-                    .mapToObj(next -> verb + (char) next)).toArray(String[]::new));
+            + contains(Stream.concat(ended("CREATE", ""), ended("ALTER", "")).toArray(String[]::new));
+    /**
+     * Whether it can set a time zone. Drivers ask for it when they connect, and the time zone tables have names that
+     * go on, so both words have to end. The first condition spares a long statement the others.
+     */
+    private static final String ZONED = "(" + contains("time|_zone") + " AND "
+            + contains(ended("time|_zone", "=:`\"").toArray(String[]::new)) + " AND "
+            + contains(ended("SET", "@`").toArray(String[]::new)) + ")";
     /** See {@link LogRow.Cut}. MySQL stops at the first case that applies, so only a long statement is searched. */
     private static final String ROWS = """
             SELECT event_time, UNIX_TIMESTAMP(event_time) AS written, user_host, thread_id, @@global.server_uuid AS instance_id,
@@ -74,11 +80,11 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                    CASE WHEN LENGTH(argument) < ? THEN 'NO'
                         WHEN LENGTH(argument) < """ + LONGEST_STATEMENT + " AND NOT " + NAMES + " THEN 'HARMLESS'"
             + " WHEN " + DEFINES + " THEN 'LASTING' WHEN LENGTH(argument) < " + LONGEST_STATEMENT
-            + " THEN 'SILENCING' ELSE 'UNKNOWN' END AS cut FROM mysql.general_log";
+            + " THEN 'SILENCING' ELSE 'UNKNOWN' END AS cut, " + ZONED + " AS zoned FROM mysql.general_log";
     private static final String READ = ROWS + " LIMIT ?, ?";
-    /** The rows that can be about leaving the log. */
+    /** The rows that can be about leaving the log or about a time zone. */
     private static final String SILENCING = ROWS + " WHERE command_type IN ('Query', 'Execute') AND (LENGTH(argument) >= "
-            + LONGEST_STATEMENT + " OR " + NAMES + ")";
+            + LONGEST_STATEMENT + " OR " + NAMES + " OR " + ZONED + ")";
     private static final String COUNT = "SELECT COUNT(*) FROM mysql.general_log";
     private static final String TIMES =
             "SELECT event_time, UNIX_TIMESTAMP(event_time) AS written FROM mysql.general_log";
@@ -106,11 +112,19 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private static final Duration ZONES = Duration.ofHours(28);
     /** Rows of busy sessions are a little out of order. Two time zones are at least a minute apart. */
     private static final Duration DISORDER = Duration.ofSeconds(30);
+    /** After a longer one, a row that is off by a minute is within the disorder that is allowed. */
+    private static final Duration SILENCE = Duration.ofMinutes(1).minus(DISORDER);
     /** The registry takes no claim that is further ahead of its own clock. */
     private static final Duration AHEAD = Duration.ofMinutes(5);
 
     private static String contains(String... words) {
-        return Stream.of(words).map(word -> WHOLE + " LIKE '%" + word + "%'").collect(Collectors.joining(" OR ", "(", ")"));
+        return Stream.of(words).map(word -> WHOLE + " LIKE '%" + word + "%' ESCAPE '|'")
+                .collect(Collectors.joining(" OR ", "(", ")"));
+    }
+
+    /** The word with each character that can end it in SQL. */
+    private static Stream<String> ended(String word, String others) {
+        return (" \t\n\u000b\f\r\u00a0/*#-" + others).chars().mapToObj(next -> word + (char) next);
     }
 
     private final DataSource database;
@@ -218,8 +232,9 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             Page page = new Page(from);
             page.readBy = settings.now();
             LogState state = new LogState(false, "mysql.general_log is unreadable", null, null,
-                    LogState.silentRun(from.log(), false, settings.startedAt()),
-                    from.log() == null ? null : from.log().lasting());
+                    LogState.run(silentRun(from), false, settings.startedAt()),
+                    from.log() == null ? null : from.log().lasting(),
+                    LogState.run(zonedRun(from), false, settings.startedAt()));
             pending = finish(page, settings, state, from, false);
             settled = from;
         }
@@ -228,7 +243,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
 
     private List<AuditEvent> collect(JdbcTemplate jdbc, LogSettings settings, Checkpoint from) {
         boolean examined = from.log() != null && from.log().lasting() != null;
-        Silence earlier = examined ? new Silence(null, from.log().lasting()) : silence(jdbc);
+        Silence earlier = examined ? new Silence(null, from.log().lasting(), null) : silence(jdbc);
         Page page = read(jdbc, from);
         boolean rotated = !page.matches;
         if (rotated) {
@@ -237,13 +252,13 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         }
         page.readBy = LogSettings.clock(jdbc);
         Silence silence = earlier.and(page.interpreter.silence());
-        Instant silentRun = LogState.silentRun(from.log(),
-                silence.latest() != null && thisRun(silence.latest(), settings), settings.startedAt());
+        Instant silentRun = LogState.run(silentRun(from), thisRun(silence.latest(), settings), settings.startedAt());
         LogState state = new LogState(settings.toTable() && !settings.silent() && settings.startedAt() != null
                 && silentRun == null && !silence.lasting(), settings.text()
                 + (silentRun == null ? "" : ", a statement tried to set sql_log_off")
                 + (silence.lasting() ? ", a routine, trigger or event can set sql_log_off" : ""),
-                settings.changedAt(), settings.startedAt(), silentRun, silence.lasting());
+                settings.changedAt(), settings.startedAt(), silentRun, silence.lasting(),
+                LogState.run(zonedRun(from), thisRun(silence.zoned(), settings), settings.startedAt()));
         List<AuditEvent> events = finish(page, settings, state, from, rotated);
         settled = from;
         return events;
@@ -262,9 +277,17 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         }, MAX_STATEMENT, MAX_STATEMENT);
     }
 
-    /** Whether a row can have been written since the server started. If in doubt, it was. */
+    private static Instant silentRun(Checkpoint from) {
+        return from.log() == null ? null : from.log().silentRun();
+    }
+
+    private static Instant zonedRun(Checkpoint from) {
+        return from.log() == null ? null : from.log().zonedRun();
+    }
+
+    /** Whether there is such a row and it can have been written since the server started. If in doubt, it was. */
     private static boolean thisRun(Instant written, LogSettings settings) {
-        return settings.startedAt() == null || written.isAfter(settings.startedAt().minus(ZONES));
+        return written != null && (settings.startedAt() == null || written.isAfter(settings.startedAt().minus(ZONES)));
     }
 
     /**
@@ -355,7 +378,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         boolean ours = rows.getBoolean("ours") && (!command.equals("Query") && !command.equals("Execute")
                 || OWN.contains(SqlRedactor.MYSQL.redact(text)));
         return new LogRow(id, LogSettings.instant(rows.getBigDecimal("written")),
-                rows.getString("user_host"), thread, ours, command, text, LogRow.Cut.valueOf(rows.getString("cut")));
+                rows.getString("user_host"), thread, ours, command, text, LogRow.Cut.valueOf(rows.getString("cut")),
+                rows.getBoolean("zoned"));
     }
 
     private final class Page {
@@ -375,18 +399,26 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             highest = at.highest();
         }
 
-        /** Whether a row was dated in another time zone. The clock of the server can also have jumped. */
-        boolean misdated() {
+        /**
+         * Whether a row was dated in another time zone. The clock of the server can also have jumped.
+         *
+         * @param zoned whether a session can have a time zone of its own. After a silence its rows look right
+         */
+        boolean misdated(boolean zoned) {
             boolean found = false;
             for (Instant time : times) {
                 if (time.isAfter(readBy.plus(DISORDER))) {
                     found = true; // and nothing to compare the next one with
                 } else {
-                    found |= highest != null && time.isBefore(highest.minus(DISORDER));
+                    found |= highest != null && time.isBefore(highest.minus(DISORDER)) || zoned && silentUntil(time);
                     highest = highest == null || time.isAfter(highest) ? time : highest;
                 }
             }
-            return found;
+            return found || zoned && !more && silentUntil(readBy);
+        }
+
+        private boolean silentUntil(Instant time) {
+            return highest != null && time.isAfter(highest.plus(SILENCE));
         }
     }
 
@@ -421,7 +453,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         }
         // Such a row was written after what was proven, whatever it says. The gap of a log that is off already
         // starts there, and the rows of a replay are from before
-        if (page.misdated() && opening == null && state.recording()) {
+        if (page.misdated(state.zonedRun() != null) && opening == null && state.recording()) {
             breaks.add(Reason.TIMES_UNCERTAIN);
         }
         Instant since;

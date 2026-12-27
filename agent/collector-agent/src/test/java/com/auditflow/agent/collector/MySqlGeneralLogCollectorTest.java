@@ -25,7 +25,7 @@ class MySqlGeneralLogCollectorTest {
 
     private static LogRow row(String command, String text) {
         return new LogRow(LogRow.id(NOW, 42, text), NOW, "springstudent[springstudent] @ localhost [127.0.0.1]",
-                42, false, command, text, Cut.NO);
+                42, false, command, text, Cut.NO, false);
     }
 
     @Test
@@ -122,11 +122,14 @@ class MySqlGeneralLogCollectorTest {
         for (String statement : List.of("CREATE   ", "create /* TABLE ", "ALTER /* x */ -- VIEW", "/* CREATE TABLE t */", "",
                 "/* padding", "SELECT 1; CREATE /* TABLE", "SELECT 1;  ", "SELECT 1; CREA", "CREATE DEFINER=user@localhost /*",
                 "CREATE DEFINER = `table`@`index` /*", "CREATE DEFINER=view /*", "CREATE AGGREGATE /*", "/*!50003 CREATE*/ /* TABLE",
-                "SELECT " + "a, ".repeat(2_000) + "b; CREATE /*", "CREATE TABLE t (a INT); ALTER /*")) {
+                "SELECT " + "a, ".repeat(2_000) + "b; CREATE /*", "CREATE TABLE t (a INT); ALTER /*",
+                // code for one version of the server, and a comment for another
+                "CREATE /*!99999 TABLE */ /* padding", "/*!99999 SELECT */ CREATE /* padding", "CREATE /*M! TABLE */ /* padding")) {
             var finding = StatementClassifier.classify(statement, Cut.UNKNOWN).orElseThrow();
             assertThat(finding.lasting() && finding.silence()).as(statement).isTrue();
         }
         for (String statement : List.of("INSERT INTO notes VALUES ('; CREATE ", "INSERT INTO notes VALUES (1) /* ; CREATE ",
+                "INSERT INTO notes VALUES ('/*!99999 a */', '/*M! ", "INSERT INTO `/*!` VALUES (1) -- /*! ",
                 "INSERT INTO notes VALUES ('it\\'s; CREATE ", "SELECT 1; SET @x = 1 ", "UPDATE created SET alter_at = ",
                 "CREATE TABLE t (a INT", "create temporary table t (", "CREATE UNIQUE INDEX i ON t (", "ALTER TABLE t ADD EVENT_ID",
                 "CREATE USER a IDENTIFIED BY '", "ALTER DATABASE d /*", "CREATE OR REPLACE VIEW v AS SELECT ",
@@ -139,7 +142,7 @@ class MySqlGeneralLogCollectorTest {
 
     private static LogRow login(String command, String userHost, String text, int second) {
         Instant time = NOW.plusSeconds(second);
-        return new LogRow(LogRow.id(time, 42, text), time, userHost, 42, false, command, text, Cut.NO);
+        return new LogRow(LogRow.id(time, 42, text), time, userHost, 42, false, command, text, Cut.NO, false);
     }
 
     /** A page can end after any row, and another one when the log is read again. */

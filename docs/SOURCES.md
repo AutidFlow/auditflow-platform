@@ -45,7 +45,7 @@ A claim continues the previous one from the saved checkpoint. These breaks leave
 | `LOG_REPLACED` | The last row read is no longer where it was. The new log is read from its start. | When that was noticed. |
 | `RECORDING_OFF` | The log was off or unreadable, or [a session may have left it](#sessions-outside-the-log). A logging setting that changed between two polls counts too, and so does every restart of the server, because the log can have been off in between. A restart clears the record of earlier changes. | When the log was first seen working again. Until then the gap shows as the last proven moment and nothing more is claimed. |
 | `EVENTS_REFUSED` | Ingestion permanently refused an event, which is now only in quarantine. | At the time of the event. Several on one page give one gap that encloses all of them. |
-| `TIMES_UNCERTAIN` | A row of the log is dated [with another time than when it was written](#rows-with-another-time). | When its page was read. It starts at the last confirmed time. |
+| `TIMES_UNCERTAIN` | A row of the log is dated [with another time than when it was written](#rows-with-another-time), or can be, after a silence in the log. | When its page was read. It starts at the last confirmed time. |
 
 Coverage starts at enrollment, once the first page is read. Events that `AGENT_STARTUP_LOOKBACK` finds from before are delivered, but that time stays unproven, and reports on it list the source. A first page with a refused event starts with `EVENTS_REFUSED` and can be followed by `LEDGER_BEHIND` up to the enrollment. `LEDGER_BEHIND` later on means that the registry has less than the collector confirmed, for example after restoring it from a backup. If the source was enrolled after that backup, its first span starts with this reason.
 
@@ -61,7 +61,14 @@ The rows are in the order in which they were written. The collector compares eac
 
 To end these gaps, find the account in the misdated events and the client that sets `time_zone`. Remove that setting, for example `forceConnectionTimeZoneToSession` or an initial statement of a connection pool. Set `default_time_zone = '+00:00'` on the server, and reconnect all clients including the collector. Gaps that are there already stay.
 
-**The order cannot show every shift.** A row looks right if nothing else was logged for as long as it is off. A running collector logs its own reading every 15 seconds. While it is stopped, on a server without other activity, a row can be misdated by up to the length of that pause and nobody notices.
+**The order alone cannot show every shift.** A row looks right if nothing else was logged for as long as it is off. While the collector reads, its own queries are in the log every 15 seconds, so there is no such silence. It reads nothing while it is stopped, and also while ingestion is unavailable or a delivery waits for its next attempt. After more than 30 seconds without any row, a session with a time zone of its own can have written one that looks right. The collector therefore remembers whether a statement that names `time_zone` and has the word `SET` was logged since the server started. MySQL searches the whole statement, and one that only looks like it, such as an `UPDATE` of a column with that name, counts too. Once there was one, each such silence becomes a `TIMES_UNCERTAIN` gap, whether or not a row was misdated. A quiet server on which nobody set a time zone gets no gap. An `agent.poll-ms` of 30 seconds or more makes every pause between two readings such a silence.
+
+A restart of the server ends this. It cannot be seen that a session has another time zone if
+
+- the statement is older than the oldest row that is still in the log at enrollment, or was lost with a replaced log or while the log was off
+- the session calls a routine that sets it, and the routine was created before the last restart of the server or puts the statement together from parts. MySQL logs the `CALL` and not what the routine does. Search `information_schema.routines` for `time_zone` and for `PREPARE`.
+
+MySQL 9 does log the statement that `init_connect` runs and the final text of a prepared one, and a `SET_VAR` hint does not change how rows are dated.
 
 If the clock was ahead and steps back, the period confirmed last can end up to five minutes in the future. A break found before that time has come gets a gap that also reaches back over those five minutes. A break found only after it cannot be told from one that happened later, so its gap starts where that period ended. Correct a clock gradually, and check the logging settings after any step.
 
@@ -75,7 +82,7 @@ If the clock was ahead and steps back, the period confirmed last can end up to f
 | A statement that can set it, although it failed. MySQL logs a refused attempt just like a successful one. Any account that can log in can therefore end coverage. | After a restart of the server |
 | A statement that is longer than the collector reads and names `sql_log_off` anywhere, also in its data. The collector reads a sixteenth of its memory at most. MySQL searches the rest, so other long statements, such as a large `INSERT`, end nothing. | After a restart of the server |
 | Any statement of 16 MB or more. The log itself cuts it there, so nobody can say what followed. | After a restart of the server |
-| Any statement of 16 MB or more that starts with `CREATE` or `ALTER` and does not show that it is about something else, such as a `TABLE`, or that is cut before it shows what it does. With `log_raw` the same goes for each statement in it. | Never for this enrollment, as below |
+| Any statement of 16 MB or more that starts with `CREATE` or `ALTER` and does not show that it is about something else, such as a `TABLE`, or that is cut before it shows what it does. One with a comment that only some servers run, `/*! ... */` or `/*M! ... */`, does not show it either. With `log_raw` the same goes for each statement in it. | Never for this enrollment, as below |
 | One of these long ones that also has the word `CREATE` or `ALTER`, and `PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT`. With `log_raw` a routine can stand behind a harmless first statement. | Never for this enrollment, as below |
 | `CREATE` or `ALTER` of a routine, trigger or event whose text names `sql_log_off`. What it does later is not logged, and a restart does not remove it. | Never for this enrollment. A server UUID has one enrollment for its lifetime, so it takes a new server with its own UUID, without that object. |
 

@@ -17,16 +17,20 @@ import java.time.Instant;
  *                  not known; null when none did. Only the end of that run is sure to end the session
  * @param lasting   whether a routine, trigger or event can take sessions out of the log. A restart does not remove it.
  *                  Null when nobody has looked at the rows before the first one that was read
+ * @param zonedRun  like {@code silentRun}, the run of the server on which a session can have set its time zone
  */
 record LogState(boolean recording, String settings, Instant changedAt, Instant startedAt, Instant silentRun,
-                Boolean lasting) {
+                Boolean lasting, Instant zonedRun) {
 
-    /** @param startedAt when the server started that is asked now, null when it does not say */
-    static Instant silentRun(LogState before, boolean silenced, Instant startedAt) {
-        if (silenced) {
+    /**
+     * @param known     the run that was saved, or null
+     * @param seen      whether it happened again, on this run
+     * @param startedAt when the server started that is asked now, null when it does not say
+     */
+    static Instant run(Instant known, boolean seen, Instant startedAt) {
+        if (seen) {
             return startedAt == null ? Instant.EPOCH : startedAt;
         }
-        Instant known = before == null ? null : before.silentRun;
         if (known == null || startedAt == null || known.equals(startedAt)) {
             return known;
         }

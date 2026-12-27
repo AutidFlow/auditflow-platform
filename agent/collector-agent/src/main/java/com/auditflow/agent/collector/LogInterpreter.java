@@ -57,22 +57,27 @@ final class LogInterpreter {
     }
 
     /**
-     * What can take sessions out of the log.
+     * What can take sessions out of the log, or date their rows in another time zone.
      *
      * @param latest  the latest time of a statement that can have done it to its own session, or null
      * @param lasting whether a routine, trigger or event can do it later
+     * @param zoned   the latest time of a statement that can have set a time zone, or null
      */
-    record Silence(Instant latest, boolean lasting) {
+    record Silence(Instant latest, boolean lasting, Instant zoned) {
 
-        static final Silence NONE = new Silence(null, false);
+        static final Silence NONE = new Silence(null, false, null);
 
         static Silence of(LogRow row, StatementClassifier.Finding found) {
-            return new Silence(found.silence() ? row.time() : null, found.lasting());
+            return new Silence(found.silence() ? row.time() : null, found.lasting(),
+                    row.zoned() ? row.time() : null);
         }
 
         Silence and(Silence other) {
-            return new Silence(latest == null || other.latest != null && other.latest.isAfter(latest) ? other.latest : latest,
-                    lasting || other.lasting);
+            return new Silence(later(latest, other.latest), lasting || other.lasting, later(zoned, other.zoned));
+        }
+
+        private static Instant later(Instant one, Instant other) {
+            return one == null || other != null && other.isAfter(one) ? other : one;
         }
     }
 

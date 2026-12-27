@@ -259,13 +259,21 @@ Normally nothing. Intake records whose event is at which position before it
 answers, so events that expire or were on a replaced topic are reported to the
 customers who sent them. Every other report stays the same byte for byte.
 
-One case remains: events from before this ledger, or that a restored ledger has
-forgotten. Any customer can have lost one, so every customer is told that some
-accepted records are missing. Otherwise a report would say complete without
-proof. The entry names nobody: it has a reason and the end of a UTC day, and no
+The exception is a loss that the ledger cannot rule out for anybody. Then every
+customer is told that some accepted records are missing, and no report on an
+earlier period is complete. Otherwise one would say complete without proof. This
+happens in two cases:
+
+- Events from before this ledger, or that a restored ledger has forgotten, have
+  expired or were on a replaced topic.
+- A topic is [replaced](PUBLICATION.md#a-recreated-raw-topic) and one of its partitions never got an accepted event.
+  Nothing shows since when the ledger covers that partition, so this also
+  happens **without any loss**. It is likely with few customers.
+
+The entry names nobody: it has a reason and the end of a UTC day, and no
 customer, count, position or time of arrival. Losses for the same reason on one
-day are one entry. A customer learns that the deployment lost something by that
-day, and not whose it was, or how much.
+day are one entry. A customer learns that the deployment may have lost something
+by that day, and not whose it was, or how much.
 
 ### Partitions
 

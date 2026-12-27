@@ -104,7 +104,7 @@ describe('reports', () => {
     expect(gap).toHaveTextContent(/^orders-dbSep 2, 2026, 06:30:00 AM UTCSep 3, 2026, 06:45:00 PM UTCThe collector lost its place$/);
     expect(restarted).toHaveTextContent(/The database restarted, or its log was off or could not be checked$/);
     expect(unconfirmed).toHaveTextContent(/The collector’s confirmation is missing here, for example after a backup was restored$/);
-    expect(misdated).toHaveTextContent(/Some activity was recorded with another time than when it happened, and may be listed in another period$/);
+    expect(misdated).toHaveTextContent(/Some activity may have been recorded with another time than when it happened, and be listed in another period$/);
     expect(coverage).toHaveTextContent('20 more gaps are not listed');
     const sources = within(coverage).getByRole('table', { name: 'Sources' });
     expect(within(sources).getByRole('row', { name: /billing-api/ })).toHaveTextContent('billing-apiAPIUnverifiedNo part of this period');

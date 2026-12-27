@@ -15,7 +15,7 @@ const REASONS: Record<GapReason | InterruptionReason, string> = {
   RECORDING_OFF: 'The database restarted, or its log was off or could not be checked',
   EVENTS_REFUSED: 'Events were refused',
   LEDGER_BEHIND: 'The collector’s confirmation is missing here, for example after a backup was restored',
-  TIMES_UNCERTAIN: 'Some activity was recorded with another time than when it happened, and may be listed in another period',
+  TIMES_UNCERTAIN: 'Some activity may have been recorded with another time than when it happened, and be listed in another period',
   RECORDS_EXPIRED: 'accepted records expired before they were stored',
   TOPIC_REPLACED: 'the queue of accepted records was replaced, perhaps before all of them were stored',
 };

@@ -17,7 +17,8 @@ import java.time.Instant;
  *                 while the log is off
  * @param log      what was last reported about the log itself; null when nothing was
  * @param highest  the latest time that a row of this log had. A row after it with an earlier one is misdated, or
- *                 it was itself. Null when no row was read
+ *                 it was itself. The query that read the log is a row too, so what comes after a page that left
+ *                 nothing waiting is also compared with the time of that reading. Null when no row was read
  */
 record Checkpoint(long position, String lastRow, Instant since, LogState log, Instant highest) {
 }

@@ -467,6 +467,15 @@ class CoverageTest {
             return delivered.stream().filter(event -> event.customer.equals(customer) && event.query.endsWith(alias)).toList();
         }
 
+        /** As if no row was written for an hour. */
+        void afterAnHourOfSilence() throws IOException {
+            String before = saved();
+            Files.writeString(checkpoint, before.replaceAll("\"highest\":\"[^\"]+\"",
+                    "\"highest\":\"" + now().minus(Duration.ofHours(1)) + "\""));
+            assertThat(saved()).isNotEqualTo(before);
+            restart();
+        }
+
         String saved() throws IOException {
             return Files.exists(checkpoint) ? Files.readString(checkpoint) : null;
         }
@@ -826,6 +835,118 @@ class CoverageTest {
         acme.poll();
         assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "TIMES_UNCERTAIN");
         assertGap(acme.spans(), 1, "TIMES_UNCERTAIN", written, written);
+    }
+
+    /** What others logged last is two hours old, and the row an hour. The collector was there in between. */
+    @Test
+    void aMisdatedRowOnAQuietServerIsComparedWithTheLastReading() {
+        acme.logWith("NOW(6) - INTERVAL 2 HOUR", "SELECT 1 AS last_marker");
+        var elsewhere = connection(ACME_SERVER, "root", "test");
+        try {
+            new JdbcTemplate(elsewhere).execute("SET time_zone = '-01:00'");
+            acme.poll();
+            acme.poll();
+            assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT");
+            new JdbcTemplate(elsewhere).execute("SELECT 1 AS elsewhere_marker");
+            Instant written = acme.now();
+            acme.poll();
+            assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "TIMES_UNCERTAIN");
+            assertGap(acme.spans(), 1, "TIMES_UNCERTAIN", written, written);
+        } finally {
+            elsewhere.destroy();
+        }
+    }
+
+    /** The row is dated less than 30 seconds before the last one, so the order shows nothing. */
+    @ParameterizedTest
+    @ValueSource(strings = {"stopped", "intake is down"})
+    void aSilenceThatNobodyWatchedCanHideAMisdatedRow(String collector) throws Exception {
+        var elsewhere = connection(ACME_SERVER, "root", "test");
+        var ordinary = connection(BETA_SERVER, "root", "test");
+        try {
+            new JdbcTemplate(elsewhere).execute("SET time_zone = '-00:01'");
+            new JdbcTemplate(ordinary).execute("SELECT 1");
+            acme.poll();
+            beta.poll();
+            Instant proven = acme.spans().get(0).to;
+            if (collector.equals("stopped")) {
+                Thread.sleep(35_000);
+                acme.restart();
+                beta.restart();
+            } else {
+                verifyStatus = 503;
+                for (int i = 0; i < 7; i++) {
+                    Thread.sleep(5_000);
+                    acme.poll();
+                    beta.poll();
+                }
+                verifyStatus = 0;
+            }
+            new JdbcTemplate(elsewhere).execute("SELECT 1 AS elsewhere_marker");
+            new JdbcTemplate(ordinary).execute("SELECT 1 AS ordinary_marker");
+            Instant written = acme.now();
+            acme.poll();
+            acme.poll();
+            beta.poll();
+            assertThat(acme.received("elsewhere_marker").get(0).at).isAfter(proven.minusSeconds(30));
+            assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "TIMES_UNCERTAIN");
+            assertGap(acme.spans(), 1, "TIMES_UNCERTAIN", proven, written);
+            assertThat(beta.received("ordinary_marker")).hasSize(1);
+            assertThat(beta.reasons()).as("nobody there set a time zone").containsExactly("FIRST_ENROLLMENT");
+        } finally {
+            elsewhere.destroy();
+            ordinary.destroy();
+        }
+    }
+
+    /** MySQL looks at the whole statement. What drivers ask for and what fills the time zone tables sets nothing. */
+    @ParameterizedTest
+    @CsvSource(delimiter = '|', quoteCharacter = '"', value = {
+            "true  | set @@Session.Time_Zone := '-03:00'",
+            "true  | SET @a = 1,\ttime_zone='-03:00'",
+            "true  | SET @padding = '%s', time_zone = '-03:00'",
+            "true  | /*!40103 SET TIME_ZONE='-03:00' */",
+            "true  | SET GLOBAL time_zone = 'SYSTEM'",
+            "true  | SET @s = CONCAT('SET time_', 'zone = ''-03:00'''); PREPARE s FROM @s; EXECUTE s",
+            "true  | CREATE PROCEDURE shop.elsewhere() SET time_zone = '-03:00'",
+            "false | SELECT @@time_zone AS time_zone, @@character_set_client AS character_set_client",
+            "false | SET @time_zone_id = 1"})
+    void aSilenceCountsOnlyOnceSomebodyCanHaveSetATimeZone(boolean counts, String statement) throws Exception {
+        acme.poll();
+        var session = connection(ACME_SERVER, "root", "test");
+        try {
+            for (String part : statement.split("; ")) {
+                new JdbcTemplate(session).execute(part.replace("%s", "x".repeat(15 << 20)));
+            }
+            acme.poll();
+            acme.afterAnHourOfSilence();
+            acme.poll();
+            acme.poll();
+            assertThat(acme.reasons()).isEqualTo(counts ? List.of("FIRST_ENROLLMENT", "TIMES_UNCERTAIN") : List.of("FIRST_ENROLLMENT"));
+        } finally {
+            session.destroy();
+            acme.db.execute("DROP PROCEDURE IF EXISTS shop.elsewhere");
+        }
+    }
+
+    /** It ends every session, and a time zone that was set for the server is then that of all. */
+    @Test
+    void aTimeZoneIsRememberedUntilTheServerRestarts() throws Exception {
+        acme.runIn("+00:00", "marker");
+        acme.poll();
+        acme.db.execute("TRUNCATE TABLE mysql.general_log");
+        acme.poll();
+        acme.afterAnHourOfSilence();
+        acme.poll();
+        assertThat(acme.reasons()).containsExactly("FIRST_ENROLLMENT", "LOG_REPLACED", "TIMES_UNCERTAIN");
+
+        acme.restartServer();
+        acme.db.execute("TRUNCATE TABLE mysql.general_log");
+        acme.poll();
+        List<Span> before = acme.spans();
+        acme.afterAnHourOfSilence();
+        acme.poll();
+        assertThat(acme.spans()).hasSameSizeAs(before);
     }
 
     @Test
@@ -1302,6 +1423,7 @@ class CoverageTest {
             "15 | false | SET @padding = '%s', SESSION SQL_Log_Off = 1",
             "15 | true  | create /* TABLE %s */ Procedure shop.leave() SET Sql_Log_Off = 1",
             "16 | true  | CREATE /* TABLE %s */ PROCEDURE shop.leave() SET sql_log_off = 1",
+            "16 | true  | CREATE /*M! TABLE */ /* %s */ PROCEDURE shop.leave() SET sql_log_off = 1",
             "16 | true  | /* %s */ CREATE PROCEDURE shop.leave() SET sql_log_off = 1",
             "16 | false | CREATE TABLE shop.wide (a INT COMMENT '%s')",
             "16 | false | INSERT INTO shop.notes (created_at, event_id) VALUES ('%s')",

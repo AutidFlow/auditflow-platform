@@ -153,7 +153,9 @@ says which account it was. If none does, a statement was too long for the log
 or for the collector, and its event has its own verb.
 
 `TIMES_UNCERTAIN` is no loss. Some rows are dated with another time than when
-they were written, so their events are listed in another period.
+they were written, so their events are listed in another period. Or a session has
+set a time zone and nobody read the log for a while, so nothing shows whether that
+happened. Expect one after each stop of such a source's collector or of intake.
 [Give the server and its sessions one time zone](SOURCES.md#rows-with-another-time).
 The steps below do not apply to it.
 

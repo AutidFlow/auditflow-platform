@@ -158,7 +158,8 @@ final class StatementClassifier {
         boolean lasting = cut == LogRow.Cut.LASTING;
         boolean silence = !whole && cut != LogRow.Cut.HARMLESS;
         if (cut == LogRow.Cut.UNKNOWN) {
-            lasting = SqlRedactor.MYSQL.anyStatement(statement, StatementClassifier::canActLater);
+            // What such a comment says can be no part of the statement, and hide what is
+            lasting = redaction.executableComment() || SqlRedactor.MYSQL.anyStatement(statement, StatementClassifier::canActLater);
         }
         if (whole && SILENCE.matcher(statement).find()) {
             // A routine can keep the statement in a string and run it from there, and that is not logged

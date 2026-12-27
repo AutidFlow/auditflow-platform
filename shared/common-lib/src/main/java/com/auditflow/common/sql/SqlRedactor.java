@@ -59,15 +59,19 @@ public enum SqlRedactor {
         return inspect(sql).query();
     }
 
-    /** The collector needs to know when a quote could have hidden an entire clause. */
-    public record Redaction(String query, boolean ambiguousQuote) {}
+    /**
+     * The collector needs to know when a quote could have hidden an entire clause, and when there is a comment that
+     * some servers run. {@link #MYSQL} keeps what is in it as code, but the version of the server decides.
+     */
+    public record Redaction(String query, boolean ambiguousQuote, boolean executableComment) {}
 
     public Redaction inspect(String sql) {
         if (sql == null) {
-            return new Redaction(null, false);
+            return new Redaction(null, false, false);
         }
         Reading reading = read(sql);
-        return new Redaction(render(sql, reading.kinds, 0, sql.length()), reading.ambiguousQuote);
+        return new Redaction(render(sql, reading.kinds, 0, sql.length()), reading.ambiguousQuote,
+                reading.executableComment);
     }
 
     private Reading read(String sql) {
@@ -134,6 +138,7 @@ public enum SqlRedactor {
         private final boolean postgresBoundaries;
         private final byte[] kinds;
         private boolean ambiguousQuote;
+        private boolean executableComment;
         private boolean inExecutableComment;
 
         Reading(String sql, boolean postgresBoundaries) {
@@ -243,6 +248,7 @@ public enum SqlRedactor {
 
         private int blockComment(int open) {
             int executable = sql.startsWith("/*!", open) ? open + 3 : sql.startsWith("/*M!", open) ? open + 4 : -1;
+            executableComment |= executable > 0;
             if (executable > 0 && SqlRedactor.this == ANY) {
                 // A comment terminator in PostgreSQL can be inside a quoted
                 // MySQL value. Neither reading can certify the suffix alone.
