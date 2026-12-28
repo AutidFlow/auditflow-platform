@@ -173,7 +173,8 @@ Create an alarm for it. Intake goes on, and its events stay pending.
    new log begins. Disputed claims on records of the old log are marked as lost,
    for everybody who made one. A repetition changes nothing.
    Then [save what is on record now](RECOVERY.md#5-database-lost-restore-from-a-backup),
-   with the time you gave. A backup from before does not know these losses.
+   with the time you gave, also if it returned 0. A backup from before does not know these losses,
+   and after a restore enrichment may not find this one again.
 4. Ask the sources of the lost events to submit them again.
 5. Wait until `processing_confirmed.through` passes the current time. If another
    partition is found damaged meanwhile, repeat step 3. Take a later time if the
@@ -224,7 +225,7 @@ is often no row left to mark as lost, and the report of that customer reads comp
    ```
 
 5. **[Save what is on record now](RECOVERY.md#5-database-lost-restore-from-a-backup)**, apart from the database, with
-   the reason. After a restore from an older backup these reports read complete again
+   the reason. In the middle of a restore, wait until its runbook says so. After a restore from an older backup these reports read complete again
    unless somebody repeats this.
 
 Never delete a position or lower one to silence the error alone.
@@ -244,8 +245,7 @@ does not carry. These are the steps that concern publication:
    know what was accepted after the backup, so it must not claim to. Everybody then
    hears of a record from before the next entry of intake that expired, or that
    has no entry and cannot be read, and of a damaged one that was set aside shortly
-   before the backup, because an entry for it may be missing. [Nobody is named](RECOVERY.md#damaged-records). Do the same
-   after a failover to a replica that lacked the last commits, and step 5 too.
+   before the backup, because an entry for it may be missing. [Nobody is named](RECOVERY.md#damaged-records).
 4. List the evidence objects written after the backup. Their upload receipts
    are gone. Verify each object as described above and record its receipt
    before starting enrichment. Without one, the worker cannot write the same
@@ -261,7 +261,9 @@ does not carry. These are the steps that concern publication:
    was enrolled is left out, and the report on that time can say complete without proof.
 6. With the gateway still closed, put every loss on record again that somebody recorded
    after the backup: lost events, interruptions, and what `accept_lost_log`,
-   `accept_replaced_topic` and `give_disputed_record` found. Then compare what the senders
+   `accept_replaced_topic` and `give_disputed_record` found. Note an interruption for every
+   time that the topic lost its log after the backup, because enrichment may not find that
+   again. Then compare what the senders
    were told is accepted with what is stored, and [record what is
    missing](#events-that-are-found-missing-later). Steps 11 and 12 of
    [the runbook](RECOVERY.md#5-database-lost-restore-from-a-backup) say how.
@@ -269,6 +271,22 @@ does not carry. These are the steps that concern publication:
 8. Check `processing_interruptions` for records that had expired, and
    `set_aside_events` for what is left. Record the missing receipts and replay
    each affected customer.
+
+**After a failover to a replica that lacked the last commits** the same is missing as after a
+restore, only less of it. Close the gateway and intake at once. Enrichment has usually gone on
+in the meantime, and what `forget_ledger()` looks for lies in the hour before the last
+confirmation, which has moved on. So run this as the owner, with the time at which
+the new primary took over:
+
+```sql
+SELECT forget_ledger();
+SELECT note_interruption('<time of the failover>', 'OWNER_UNKNOWN');
+```
+
+No report on a period that begins no later than the end of that UTC day is complete then, for
+any customer. Before you open either, do steps 5 and 6 above, and repeat the withdrawals,
+enrollments and refusals that the new primary lacks, as in steps 5 to 7 of
+[the runbook](RECOVERY.md#5-database-lost-restore-from-a-backup). Do steps 7 and 8 above too.
 
 Alerting does not compare its position with the database. Its consumer group
 is past every event it handled after the backup, but those alerts and

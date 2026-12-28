@@ -23,7 +23,8 @@ the key of a customer whose record it is not, and then the queue drops an
 accepted event of one customer. Last, a session dates its activity in another
 time zone. A damaged record from shortly before the backup, or from between it and
 the loss, is not in it, because no later report of that day could be complete.
-`ProcessingRecoveryIntegrationTest` and `ReportCoverageTest` have that case. It prints
+`ProcessingRecoveryIntegrationTest` and `ReportCoverageTest` have that case. For the same
+reason a log that was lost between the backup and the restore is only in `AcceptedEventsTest`. The drill prints
 recovery seconds and measured loss per drill and fails on any difference it
 cannot explain.
 
@@ -246,11 +247,15 @@ Keep the Kafka topics and the evidence bucket untouched throughout. Together
 with the backup they hold everything that was accepted, as long as the backup
 is younger than the retention of the topics.
 
-**With every backup**, record its time, the lag of the `alerting-service`
-group on `audit-events-enriched`, and the list of source, credential, grant
-and approval changes made since the previous one. For a source, keep the exact
-`enrolled_at` or `retired_at`. **Save each collector's
+**With every backup**, record its time and the lag of the `alerting-service`
+group on `audit-events-enriched`. **Save each collector's
 `<checkpoint>.quarantine.jsonl` too.** Refused events exist nowhere else.
+
+**Right after every change** of a source, credential, grant or approval, add it to a
+list of changes that is kept apart from the database. A list from the last backup lacks
+just the changes that a restore forgets. For a source, note its ID, customer, kind,
+instance, approval reference and the exact `enrolled_at` or `retired_at`. With every
+backup, check that the list is complete.
 
 **Losses that somebody put on record exist nowhere else either.** Without them a
 restored database calls the period complete. So save them right after every act that
@@ -258,20 +263,23 @@ restored database calls the period complete. So save them right after every act 
 the act, the reason and the time, all apart from the database. With `psql` as the owner:
 
 ```sql
-\copy (SELECT topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at FROM accepted_batches WHERE lost) TO 'lost.csv' CSV
-\copy (TABLE processing_interruptions) TO 'interruptions.csv' CSV
+\copy (SELECT topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at FROM accepted_batches WHERE lost) TO 'lost-<time>.csv' CSV
+\copy (TABLE processing_interruptions) TO 'interruptions-<time>.csv' CSV
 ```
 
-Each file is the whole list, so the newest replaces the one before, but never save
-over them between a restore and step 11. They name customers,
-their sources and the times of events, and nothing of what an event says. Keep them, the
+Put the current time in UTC into both names, such as `lost-20260901T120000Z.csv`, and never
+overwrite a file. Each pair is the whole list. If a command fails, delete what it left and repeat both.
+**Never save between a restore and the end of step 12**, whatever a linked procedure
+says. Until then the database lacks the losses that you are about to read back.
+The files name customers, their sources and the times of events, and nothing of what an event says. Keep them, the
 list of changes and the quarantine files where the backups are, encrypted and for the same few
 people. Never put them in a ticket, a chat or this repository, and never
 show one customer the line of another.
 
 1. Stop enrichment, alerting, ingestion and the gateway. Collectors can stay
    up. They hold their position while intake refuses them. API senders must
-   retry what was not acknowledged.
+   retry what was not acknowledged. Copy the newest pair of files with losses
+   from before the database was lost, and the list of changes. Steps 5, 6 and 11 need them.
 2. Create the new cluster. **Roles belong to the cluster and are not in a
    `pg_dump` backup.** Without them the restore fails. The migrations
    create the capability roles, so run the schema job once against an empty
@@ -365,7 +373,7 @@ show one customer the line of another.
 
     If enrichment finds the topic replaced or its log lost, repeat
     [`accept_replaced_topic`](PUBLICATION.md#a-recreated-raw-topic) or
-    [`accept_lost_log`](PUBLICATION.md#a-raw-topic-that-lost-its-log) with the time that you wrote down.
+    [`accept_lost_log`](PUBLICATION.md#a-raw-topic-that-lost-its-log) with the time that you wrote down. Both say to save what is on record. Do not do that yet.
 
     Then run `SELECT refresh_earliest_events();` as the owner. It finds out again
     which sources sent events from before they were enrolled. It also looks at
@@ -376,27 +384,42 @@ show one customer the line of another.
       `accepted_batches`. If the row is not there, the claim was newer than the backup. Then add
       a lost event for the customer who was given the record,
       [as for one that is found missing](PUBLICATION.md#events-that-are-found-missing-later).
-    - Read the two files back, with `psql` as the owner. What is there already stays as it is:
+      Both procedures end with saving what is on record. **Do not do that yet.**
+    - Read the pair of files from step 1 back, with `psql` as the owner. What is there already
+      stays as it is:
 
       ```sql
       CREATE TEMP TABLE noted AS SELECT topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at
         FROM accepted_batches WHERE false;
       CREATE TEMP TABLE noted_interruptions AS TABLE processing_interruptions WITH NO DATA;
-      \copy noted FROM 'lost.csv' CSV
-      \copy noted_interruptions FROM 'interruptions.csv' CSV
+      \copy noted FROM 'lost-<time>.csv' CSV
+      \copy noted_interruptions FROM 'interruptions-<time>.csv' CSV
       INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at, lost)
         SELECT n.*, true FROM (TABLE noted EXCEPT SELECT topic, topic_id, partition, offsets, customer_id, source_id,
                                                          earliest, latest, accepted_at FROM accepted_batches WHERE lost) n;
       INSERT INTO processing_interruptions TABLE noted_interruptions ON CONFLICT DO NOTHING;
       ```
 
+    - **For every time that the raw topic lost its log after the backup**, whether
+      enrichment has found that again or not, run this with the time that you gave to
+      `accept_lost_log`. If you had not accepted the loss yet, take the time of the restore:
+
+      ```sql
+      SELECT note_interruption('<time>', 'RECORDS_EXPIRED');
+      ```
+
+      Enrichment finds the loss again only if its older position is affected. Otherwise what was
+      stored from the old log, after the backup and before the loss, is neither in the database
+      nor on the topic. Its entry in the restored ledger goes away as soon as the new log
+      passes its position. Neither file has it, because it was not lost then. No report on
+      a period that begins no later than the end of that UTC day is complete then, for any customer.
     - A claim or a lost row that you had deleted because intake never accepted the event is
       back, if the backup has it. Delete it again, with the same proof.
 12. **Compare the acknowledged events of the senders with stored rows, conflicts
     and `set_aside_events`.** The database alone cannot show what it lost.
     `docker/security/reconcile.mjs` has the comparison that the drill uses.
     [Put on record what is missing](PUBLICATION.md#events-that-are-found-missing-later),
-    unless step 11 has done so. Then save both files again.
+    unless step 11 has done so. Then save what is on record, in two new files.
 13. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
    to before the backup, minus its lag then. Check the offsets of the dry run,
    then use `--execute`. `Falling back to latest known offset` is expected for
@@ -412,7 +435,7 @@ would do to that report if nobody repeated it.
 | --- | --- | --- |
 | Mark or add a lost event by hand | yes | **reads complete**, step 11 |
 | `note_interruption` | yes | **reads complete** for everybody, step 11 |
-| `accept_lost_log`, `accept_replaced_topic` | yes, with the time you gave | **can read complete**: the events are gone from the topic, and the worker finds the loss again only if its older position is affected. Steps 10 and 11 |
+| `accept_lost_log`, `accept_replaced_topic` | yes, with the time you gave | **can read complete**: the events are gone from the topic. The worker always finds a replaced topic again, step 10, but a lost log only if its older position is affected. So note an interruption for each lost log, step 11 |
 | `give_disputed_record` | yes, with the row's customer, source, position and event time | **can read complete** for the customer who was given the record, if their claim is newer than the backup. Step 11 |
 | `forget_ledger` | yes | its notices are gone, and this restore needs its own. Steps 9 and 11 |
 | Delete a claim or a lost row that is proven false | yes, with the proof | incomplete, step 11 |

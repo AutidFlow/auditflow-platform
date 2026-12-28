@@ -833,6 +833,24 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(report("third")).isEqualTo("INCOMPLETE setAside=1 interruption=1");
     }
 
+    /** Under a worker that went on, the last confirmation says nothing about when the claim got lost. */
+    @Test
+    void aDisputeThatAFailoverForgotConcernsEverybodyHoweverLateTheOwnerIs() throws Exception {
+        theLedgerIsKept();
+        accept(covered("third"), TOPIC, "{5}");
+        setAsideDamaged(5);
+        progress(TOPIC, 6);
+        assertThat(sweep()).isOne();
+        jdbc.update("UPDATE set_aside_events SET recorded_at = now() - interval '2 hours'");
+        jdbc.queryForObject("SELECT confirm_processing(clock_timestamp())", Timestamp.class);
+        jdbc.execute("SELECT forget_ledger()");
+        reports("COMPLETE", "COMPLETE"); // but the first customer had claimed that record too
+
+        // As in PUBLICATION.md
+        jdbc.execute("SELECT note_interruption(clock_timestamp() - interval '2 hours', 'OWNER_UNKNOWN')");
+        reports("INCOMPLETE interruption=1", "INCOMPLETE interruption=1");
+    }
+
     /**
      * The broker lost a record that nobody had read and gave its position to
      * another customer's. Both claims are honest, and the dispute is the only sign.
@@ -998,6 +1016,38 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         jdbc.update("INSERT INTO processing_interruptions TABLE noted ON CONFLICT DO NOTHING");
         jdbc.execute("DROP TABLE noted");
         reports(before, before);
+    }
+
+    /**
+     * The event was stored before the log was cut behind the backup's position, so nothing was lost then and nobody noted
+     * anything. The restored worker finds its last record where it was, and the new log passes the position of the event.
+     */
+    @Test
+    void aLostLogThatIsNotFoundAgainAfterTheRestoreConcernsEverybody() throws Exception {
+        accept(theLedgerIsKept(), TOPIC, "{5}");
+        jdbc.execute("CREATE TABLE backup_batches AS SELECT " + NOTED + " FROM accepted_batches");
+        jdbc.execute("CREATE TABLE backup_progress AS TABLE processing_progress");
+        progress(TOPIC, 10);
+        assertThat(sweep()).isOne();
+        check(10, "clock_timestamp()", 3);
+        assertThat(jdbc.queryForObject("SELECT accept_lost_log('audit-events', clock_timestamp())", Long.class)).isZero();
+        assertThat(interruptions()).isEmpty();
+        reports("COMPLETE", "COMPLETE");
+
+        jdbc.update("DELETE FROM accepted_batches");
+        jdbc.update("DELETE FROM processing_progress");
+        jdbc.update("INSERT INTO accepted_batches (" + NOTED + ") TABLE backup_batches");
+        jdbc.update("INSERT INTO processing_progress TABLE backup_progress");
+        jdbc.execute("DROP TABLE backup_batches, backup_progress");
+        jdbc.execute("SELECT forget_ledger()");
+        reports("UNVERIFIED pending=1", "COMPLETE");
+        progress(TOPIC, 12);
+        assertThat(sweep()).isOne();
+        reports("COMPLETE", "COMPLETE"); // but nobody has the event
+
+        // As in RECOVERY.md
+        jdbc.execute("SELECT note_interruption(clock_timestamp(), 'RECORDS_EXPIRED')");
+        reports("INCOMPLETE interruption=1", "INCOMPLETE interruption=1");
     }
 
     private static final String NOTED = "topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at";
