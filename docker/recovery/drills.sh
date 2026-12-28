@@ -301,7 +301,8 @@ SQL
 
 drill_restore() {
   local from at to back started downloads withdrawn records missing offsets moved repeated again
-  local old_from old_to down withdrawals enrollments
+  local old_from old_to down withdrawals enrollments noted
+  local columns='topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at'
   echo 'Drill 5. The database is lost and restored from a backup.'
   from=$(moment)
   open_sources before load-01 load-02 load-03
@@ -341,7 +342,19 @@ drill_restore() {
   to=$(moment)
   loader drill.mjs pairs before-loss "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED,TIMES_UNCERTAIN:conflicts=2 \
     load-02=INCOMPLETE:conflicts=2 load-03=INCOMPLETE:conflicts=2
-  loader drill.mjs wait "$quiet_from" "$quiet_to" load-02=UNVERIFIED
+  loader drill.mjs wait "$quiet_from" "$quiet_to" load-02=UNVERIFIED load-03=UNVERIFIED
+  # An event that its owner finds missing long after storage has passed it. Only this row says so
+  [[ $(db -qtA -v at="$quiet_at" <<'SQL'
+WITH noted AS (
+    INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, lost)
+    SELECT p.topic, p.topic_id, p.partition, '{0}', s.customer_id, s.source_id, :'at', :'at', true
+      FROM ingestion_sources s, processing_progress p
+     WHERE s.source_id = 'api-checkpoint-load-03' AND p.topic = 'audit-events' AND p.partition = 0 RETURNING 1)
+SELECT count(*) FROM noted
+SQL
+  ) == 1 ]]
+  loader drill.mjs wait "$quiet_from" "$quiet_to" load-02=UNVERIFIED load-03=INCOMPLETE:lost=1
+  noted=$(db -q -c "COPY (SELECT $columns FROM accepted_batches WHERE lost) TO STDOUT CSV")
   # The list of changes that the runbook asks for
   withdrawals=$(db -qtA -c "SELECT format('UPDATE ingestion_sources SET retired_at=%L WHERE source_id=%L;', retired_at, source_id)
     FROM ingestion_sources WHERE retired_at > '${back}Z'")
@@ -393,6 +406,13 @@ drill_restore() {
   db -q -c 'DO $$ BEGIN PERFORM refresh_earliest_events(); END $$'
   [[ $(scalar "earliest_event_at = '$quiet_at' FROM ingestion_sources WHERE source_id='api-before-load-02'") == t ]]
   [[ $(scalar 'count(*) FROM ledger_starts') == 0 ]] # Until intake opens
+  # Nor which losses somebody has put on record since. Before anybody reads a report
+  [[ $(scalar 'count(*) FROM accepted_batches') == 0 ]]
+  db -q -c "CREATE TABLE noted AS SELECT $columns FROM accepted_batches WHERE false"
+  db -q -c 'COPY noted FROM STDIN CSV' <<< "$noted"
+  db -q -c "INSERT INTO accepted_batches ($columns, lost)
+    SELECT n.*, true FROM (TABLE noted EXCEPT SELECT $columns FROM accepted_batches WHERE lost) n; DROP TABLE noted"
+  [[ $(scalar "string_agg(customer_id, ' ') FROM accepted_batches WHERE lost") == load-03 ]]
   compose stop enrichment-service # Hold still for one comparison
   observe
   missing=$(loader drill.mjs alerts-missing)
@@ -415,12 +435,12 @@ drill_restore() {
   again=$(loader drill.mjs alerts-again "$missing")
   # The refusal is known again, and so is the source that was enrolled after the backup
   loader drill.mjs wait "$old_from" "$old_to" load-01=INCOMPLETE:EVENTS_REFUSED load-02=UNVERIFIED load-03=UNVERIFIED
-  loader drill.mjs wait "$quiet_from" "$quiet_to" load-02=UNVERIFIED
+  loader drill.mjs wait "$quiet_from" "$quiet_to" load-02=UNVERIFIED load-03=INCOMPLETE:lost=1
   loader drill.mjs wait "$down" "$to" load-01=INCOMPLETE:TIMES_UNCERTAIN load-02=UNVERIFIED load-03=UNVERIFIED
   repeated=$(compose exec -T loader node -p 'JSON.parse(fs.readFileSync("/tmp/counts.json")).repeatedNotifications')
   ((repeated > 0))
   loader drill.mjs measured restore $((SECONDS-started)) "$again alerts recorded again" "$repeated notifications repeated" \
-    "$downloads access receipts lost" "$withdrawn withdrawals, 1 enrollment and 1 refusal repeated by hand" "$records object receipts recorded by hand"
+    "$downloads access receipts lost" "$withdrawn withdrawals, 1 enrollment, 1 refusal and 1 lost event repeated by hand" "$records object receipts recorded by hand"
   loader drill.mjs pairs restore "$from" "$to" load-01=INCOMPLETE:EVENTS_REFUSED,LEDGER_BEHIND,TIMES_UNCERTAIN:conflicts=2 \
     load-02=INCOMPLETE:LEDGER_BEHIND:conflicts=2 load-03=INCOMPLETE:conflicts=2
 

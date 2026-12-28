@@ -5,11 +5,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.PGConnection;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
+import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.jdbc.core.JdbcTemplate;
 
+import java.io.IOException;
+import java.io.StringReader;
+import java.io.StringWriter;
+import java.io.UncheckedIOException;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Duration;
@@ -947,16 +953,80 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(jdbc.update("UPDATE accepted_batches SET lost = true WHERE customer_id = 'first'")).as("nothing is left to mark").isZero();
         reports("COMPLETE", "COMPLETE");
 
-        // As in PUBLICATION.md
-        assertThat(jdbc.update("""
-                INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, lost)
-                SELECT p.topic, p.topic_id, p.partition, '{0}', s.customer_id, s.source_id, ?::timestamptz, ?::timestamptz, true
-                  FROM ingestion_sources s, processing_progress p
-                 WHERE s.source_id = ? AND p.topic = 'audit-events' AND p.partition = ?""", T.toString(), T.toString(), "db-first", 0)).isOne();
+        putOnRecordAsLost("db-first");
         for (int sweep = 0; sweep < 2; sweep++) {
             reports("INCOMPLETE lost=1", "COMPLETE");
             sweep();
         }
+    }
+
+    /** The backup knows nothing of it. As in RECOVERY.md */
+    @Test
+    void aLossThatWasPutOnRecordAfterTheBackupIsPutOnRecordAgainAfterTheRestore() throws Exception {
+        theLedgerIsKept();
+        putOnRecordAsLost("db-first");
+        reports("INCOMPLETE lost=1", "COMPLETE");
+        String lost = copy("COPY (SELECT " + NOTED + " FROM accepted_batches WHERE lost) TO STDOUT CSV", null);
+
+        jdbc.update("DELETE FROM accepted_batches");
+        jdbc.execute("SELECT forget_ledger()");
+        reports("COMPLETE", "COMPLETE");
+
+        for (int time = 0; time < 2; time++) {
+            jdbc.execute("CREATE TABLE noted AS SELECT " + NOTED + " FROM accepted_batches WHERE false");
+            copy("COPY noted FROM STDIN CSV", lost);
+            jdbc.update("INSERT INTO accepted_batches (" + NOTED + ", lost) SELECT n.*, true FROM (TABLE noted EXCEPT SELECT "
+                    + NOTED + " FROM accepted_batches WHERE lost) n");
+            jdbc.execute("DROP TABLE noted");
+            reports("INCOMPLETE lost=1", "COMPLETE");
+        }
+    }
+
+    @Test
+    void anInterruptionThatWasNotedAfterTheBackupIsNotedAgainAfterTheRestore() throws Exception {
+        theLedgerIsKept();
+        jdbc.execute("SELECT note_interruption('" + T + "', 'RECORDS_EXPIRED')");
+        String before = report("first");
+        assertThat(before).endsWith("interruption=1").doesNotStartWith("COMPLETE");
+        String interruptions = copy("COPY (TABLE processing_interruptions) TO STDOUT CSV", null);
+
+        jdbc.update("DELETE FROM processing_interruptions");
+        reports("COMPLETE", "COMPLETE");
+
+        jdbc.execute("CREATE TABLE noted AS TABLE processing_interruptions WITH NO DATA");
+        copy("COPY noted FROM STDIN CSV", interruptions);
+        jdbc.update("INSERT INTO processing_interruptions TABLE noted ON CONFLICT DO NOTHING");
+        jdbc.execute("DROP TABLE noted");
+        reports(before, before);
+    }
+
+    private static final String NOTED = "topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at";
+
+    /** What psql does with a file. */
+    private String copy(String sql, String in) {
+        return jdbc.execute((ConnectionCallback<String>) connection -> {
+            var copies = connection.unwrap(PGConnection.class).getCopyAPI();
+            var out = new StringWriter();
+            try {
+                if (in == null) {
+                    copies.copyOut(sql, out);
+                } else {
+                    copies.copyIn(sql, new StringReader(in));
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+            return out.toString();
+        });
+    }
+
+    /** As in PUBLICATION.md */
+    private void putOnRecordAsLost(String source) {
+        assertThat(jdbc.update("""
+                INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, lost)
+                SELECT p.topic, p.topic_id, p.partition, '{0}', s.customer_id, s.source_id, ?::timestamptz, ?::timestamptz, true
+                  FROM ingestion_sources s, processing_progress p
+                 WHERE s.source_id = ? AND p.topic = 'audit-events' AND p.partition = ?""", T.toString(), T.toString(), source, 0)).isOne();
     }
 
     /** The entries of what was stored are settled, so the ledger no longer says whose the records are that are read again. */

@@ -122,7 +122,8 @@ say which topic has those events. The source sends them again.
    Events accepted in the last second before the replacement count as lost even if
    they were stored, because nobody verified them.
 4. Run the same command again ten seconds later. It resets nothing. It only
-   settles what an instance recorded late under the old ID.
+   settles what an instance recorded late under the old ID. Then [save what is on record now](RECOVERY.md#5-database-lost-restore-from-a-backup),
+   with the time you gave. A backup from before does not know these losses.
 5. Wait until `processing_confirmed.through` passes the current time.
 
 ### A raw topic that lost its log
@@ -171,6 +172,8 @@ Create an alarm for it. Intake goes on, and its events stay pending.
    that UTC day is complete, for any customer. Otherwise the ledger now reaches back to where the
    new log begins. Disputed claims on records of the old log are marked as lost,
    for everybody who made one. A repetition changes nothing.
+   Then [save what is on record now](RECOVERY.md#5-database-lost-restore-from-a-backup),
+   with the time you gave. A backup from before does not know these losses.
 4. Ask the sources of the lost events to submit them again.
 5. Wait until `processing_confirmed.through` passes the current time. If another
    partition is found damaged meanwhile, repeat step 3. Take a later time if the
@@ -220,13 +223,17 @@ is often no row left to mark as lost, and the report of that customer reads comp
    SELECT note_interruption('<latest possible time of the loss>', 'RECORDS_EXPIRED');
    ```
 
+5. **[Save what is on record now](RECOVERY.md#5-database-lost-restore-from-a-backup)**, apart from the database, with
+   the reason. After a restore from an older backup these reports read complete again
+   unless somebody repeats this.
+
 Never delete a position or lower one to silence the error alone.
 
 ### After restoring a database
 
 [The recovery runbook](RECOVERY.md#5-database-lost-restore-from-a-backup) has the
-complete order, with the roles, logins and withdrawals that a backup does not
-carry. These are the steps that concern publication:
+complete order, with the roles, logins, withdrawals and losses put on record that a backup
+does not carry. These are the steps that concern publication:
 
 1. Stop enrichment, alerting and intake before the restore. Keep the topics and the
    evidence bucket as they are. Leave the consumer group of enrichment alone.
@@ -252,8 +259,14 @@ carry. These are the steps that concern publication:
    was accepted after the backup. Then run `SELECT refresh_earliest_events();` as the
    owner, before any report is read. Otherwise a source that sent events from before it
    was enrolled is left out, and the report on that time can say complete without proof.
-6. Move alerting back before starting it, as described below.
-7. Check `processing_interruptions` for records that had expired, and
+6. With the gateway still closed, put every loss on record again that somebody recorded
+   after the backup: lost events, interruptions, and what `accept_lost_log`,
+   `accept_replaced_topic` and `give_disputed_record` found. Then compare what the senders
+   were told is accepted with what is stored, and [record what is
+   missing](#events-that-are-found-missing-later). Steps 11 and 12 of
+   [the runbook](RECOVERY.md#5-database-lost-restore-from-a-backup) say how.
+7. Move alerting back before starting it, as described below.
+8. Check `processing_interruptions` for records that had expired, and
    `set_aside_events` for what is left. Record the missing receipts and replay
    each affected customer.
 

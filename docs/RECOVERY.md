@@ -252,6 +252,23 @@ and approval changes made since the previous one. For a source, keep the exact
 `enrolled_at` or `retired_at`. **Save each collector's
 `<checkpoint>.quarantine.jsonl` too.** Refused events exist nowhere else.
 
+**Losses that somebody put on record exist nowhere else either.** Without them a
+restored database calls the period complete. So save them right after every act that
+[the table below](#what-an-owner-puts-on-record) says to save, and write down
+the act, the reason and the time, all apart from the database. With `psql` as the owner:
+
+```sql
+\copy (SELECT topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at FROM accepted_batches WHERE lost) TO 'lost.csv' CSV
+\copy (TABLE processing_interruptions) TO 'interruptions.csv' CSV
+```
+
+Each file is the whole list, so the newest replaces the one before, but never save
+over them between a restore and step 11. They name customers,
+their sources and the times of events, and nothing of what an event says. Keep them, the
+list of changes and the quarantine files where the backups are, encrypted and for the same few
+people. Never put them in a ticket, a chat or this repository, and never
+show one customer the line of another.
+
 1. Stop enrichment, alerting, ingestion and the gateway. Collectors can stay
    up. They hold their position while intake refuses them. API senders must
    retry what was not acknowledged.
@@ -346,22 +363,72 @@ and approval changes made since the previous one. For a source, keep the exact
     - `accepted_batches` has no rows, except those with `lost` or `disputed`.
     - No publication is pending.
 
+    If enrichment finds the topic replaced or its log lost, repeat
+    [`accept_replaced_topic`](PUBLICATION.md#a-recreated-raw-topic) or
+    [`accept_lost_log`](PUBLICATION.md#a-raw-topic-that-lost-its-log) with the time that you wrote down.
+
     Then run `SELECT refresh_earliest_events();` as the owner. It finds out again
     which sources sent events from before they were enrolled. It also looks at
     what was set aside, so a later replay does not need it again.
-11. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
+11. **Put every loss on record again that the backup does not know**, before anybody
+    reads a report.
+    - Run `give_disputed_record` again for each one after the backup whose row is still in
+      `accepted_batches`. If the row is not there, the claim was newer than the backup. Then add
+      a lost event for the customer who was given the record,
+      [as for one that is found missing](PUBLICATION.md#events-that-are-found-missing-later).
+    - Read the two files back, with `psql` as the owner. What is there already stays as it is:
+
+      ```sql
+      CREATE TEMP TABLE noted AS SELECT topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at
+        FROM accepted_batches WHERE false;
+      CREATE TEMP TABLE noted_interruptions AS TABLE processing_interruptions WITH NO DATA;
+      \copy noted FROM 'lost.csv' CSV
+      \copy noted_interruptions FROM 'interruptions.csv' CSV
+      INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at, lost)
+        SELECT n.*, true FROM (TABLE noted EXCEPT SELECT topic, topic_id, partition, offsets, customer_id, source_id,
+                                                         earliest, latest, accepted_at FROM accepted_batches WHERE lost) n;
+      INSERT INTO processing_interruptions TABLE noted_interruptions ON CONFLICT DO NOTHING;
+      ```
+
+    - A claim or a lost row that you had deleted because intake never accepted the event is
+      back, if the backup has it. Delete it again, with the same proof.
+12. **Compare the acknowledged events of the senders with stored rows, conflicts
+    and `set_aside_events`.** The database alone cannot show what it lost.
+    `docker/security/reconcile.mjs` has the comparison that the drill uses.
+    [Put on record what is missing](PUBLICATION.md#events-that-are-found-missing-later),
+    unless step 11 has done so. Then save both files again.
+13. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
    to before the backup, minus its lag then. Check the offsets of the dry run,
    then use `--execute`. `Falling back to latest known offset` is expected for
    a partition that got nothing after that time.
-12. Start alerting, ingestion and the gateway.
-13. Compare the acknowledged events of the senders with stored rows, conflicts
-    and `set_aside_events`. The database alone cannot show what it lost.
-    `docker/security/reconcile.mjs` has the comparison that the drill uses.
+14. Start alerting, ingestion and the gateway.
+
+### What an owner puts on record
+
+These acts change what a report says. The third column is what a restore to before the act
+would do to that report if nobody repeated it.
+
+| Act | Save | After a restore to before it |
+| --- | --- | --- |
+| Mark or add a lost event by hand | yes | **reads complete**, step 11 |
+| `note_interruption` | yes | **reads complete** for everybody, step 11 |
+| `accept_lost_log`, `accept_replaced_topic` | yes, with the time you gave | **can read complete**: the events are gone from the topic, and the worker finds the loss again only if its older position is affected. Steps 10 and 11 |
+| `give_disputed_record` | yes, with the row's customer, source, position and event time | **can read complete** for the customer who was given the record, if their claim is newer than the backup. Step 11 |
+| `forget_ledger` | yes | its notices are gone, and this restore needs its own. Steps 9 and 11 |
+| Delete a claim or a lost row that is proven false | yes, with the proof | incomplete, step 11 |
+| Enroll a source | list of changes | **reads complete** without it, step 6 |
+| Withdraw a source or credential | list of changes | incomplete or unproven, and the source is let in again, step 5 |
+| Record a refusal | quarantine file | **reads complete**, step 7 |
+| Record an object receipt | no | the events of that object are set aside, so incomplete, step 8 |
+| `refresh_earliest_events` | no | **can read complete**, step 10 |
+| Replay a customer | no | incomplete until enrichment has read the topic again. What expired there concerns everybody |
+| Set `log_lost_at` on receipts of alerting | no | no report changes. Alerting stops at the position, so do it again |
+| The purge of expired events | no | the next one deletes them again |
 
 **What customers notice.**
 
 - Alerts recorded after the backup are recorded again under the same alert ID.
-  **Their notifications go out a second time.** Warn customers before step 12.
+  **Their notifications go out a second time.** Warn customers before step 14.
 - Reports show a `LEDGER_BEHIND` gap for each database source from the backup
   to its next confirmation, even if every event came back. Later periods can be
   complete again.
@@ -371,12 +438,15 @@ and approval changes made since the previous one. For a source, keep the exact
   second is referenced.
 
 **Alerting does not know its position.** Unlike enrichment, it cannot tell that
-the database is behind. If step 11 is skipped, the alerts between the backup
+the database is behind. If step 13 is skipped, the alerts between the backup
 and the loss are missing and nothing reports it. The drill measures
 exactly that before it moves the group back.
 
 **Loss.** Access receipts, rule changes, approvals and grants written after the
 backup, except for what you repeated from the list. They exist nowhere else.
+**So do losses that were put on record after the backup and not saved.** The report of that
+customer, or of all of them, then says complete where it did not. Only the comparison in
+step 12 can still find those events, and only while the senders know what was acknowledged.
 A refusal is lost too if the collector's quarantine file is gone. Record the period in the incident, because
 the access log cannot show who read or exported data in it.
 
@@ -479,6 +549,8 @@ counts as lost for everybody who claimed it, and the rows are not disputed any m
    time, that row concerns every period up to its arrival.
    If the record is from the customer who has the receipt already, and they have no disputed
    row for it, change nothing here.
+   First write down the customer, source, position and time of the claim, because the row
+   can be gone afterwards.
 4. **Never delete a claim whose event is neither stored nor on the topic.** Nothing else
    tells its customer, and the report would read complete. Mark it as lost:
 
@@ -493,6 +565,8 @@ counts as lost for everybody who claimed it, and the rows are not disputed any m
    accepted such an event.
    Then somebody else used the login of ingestion. Replace that login and every instance,
    and distrust all that the ledger got since. No customer's source is to blame.
+6. After step 3, 4 or 5, [save what is on record now](#5-database-lost-restore-from-a-backup),
+   apart from the database. A restore forgets it.
 
 ## What cannot be recovered
 
@@ -501,5 +575,6 @@ counts as lost for everybody who claimed it, and the rows are not disputed any m
 - Set-aside events after the dead-letter topic expired
 - Alerts for events older than the retention of the enriched topic
 - Access receipts and administrative changes after the last backup
+- Losses that were put on record after the last backup and not saved apart from it
 - The proof of a period with a gap. Replayed events are stored, and the gap stays.
 - Anything after the loss of the evidence bucket and the raw topic together
