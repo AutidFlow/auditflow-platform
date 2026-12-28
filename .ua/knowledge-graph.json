@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-28T04:07:37.000Z",
-    "gitCommitHash": "b4ea472d2b876bb9990752b2e92f29456f926819"
+    "analyzedAt": "2026-12-28T05:03:24.000Z",
+    "gitCommitHash": "99541d349811b24540389994d0b352478c2ddd60"
   },
   "nodes": [
     {
@@ -161,7 +161,7 @@
       "type": "file",
       "name": "RateLimitFilter.java",
       "filePath": "shared/common-lib/src/main/java/com/auditflow/common/ratelimit/RateLimitFilter.java",
-      "summary": "Rejects requests over the configured rate before they consume application capacity.",
+      "summary": "Rejects API requests over the rate of their address, before their credential is looked up.",
       "tags": [
         "common",
         "http",
@@ -317,7 +317,7 @@
       "type": "file",
       "name": "IngestTokenFilter.java",
       "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/security/IngestTokenFilter.java",
-      "summary": "Resolves the credential, checks customer, source and instance headers against the enrollment and passes the verified source to intake.",
+      "summary": "Resolves the credential of an API request, checks customer, source and instance headers against the enrollment and passes the verified source to intake. Looks no credential up on any other path.",
       "tags": [
         "ingestion",
         "security",
@@ -892,7 +892,7 @@
       "type": "file",
       "name": "SecurityConfig.java",
       "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/security/SecurityConfig.java",
-      "summary": "Enforces signed ID tokens by default. Installs a filter that checks the current grant on the primary for every authenticated request. Restricts operator APIs separately.",
+      "summary": "Enforces signed ID tokens by default. Installs a filter that checks the current grant on the primary for every authenticated request. Reads tokens on API paths only, where the request limit counts them, and bounds the wait for signing keys. Restricts operator APIs separately.",
       "tags": [
         "gateway",
         "security",
