@@ -86,6 +86,7 @@ docker compose -p auditflow-demo --profile demo down
 ## Boundaries to keep intact
 
 1. **Intake, port 8081.** `IngestTokenFilter` binds `X-Audit-Token` to a tenant and source.
+   `RequestThreads` keeps slow clients from taking the threads of other customers, also in the gateway.
    `EventReader` bounds request size, `InFlight` bounds memory and
    `EventIntake` validates timestamps, checks identity and redacts SQL.
    `EventPublisher` waits for Kafka acknowledgements on `audit-events`

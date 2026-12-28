@@ -1,5 +1,6 @@
 package com.auditflow.gateway.security;
 
+import com.auditflow.gateway.security.RateLimitConfig.GatewayRateLimitProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -60,7 +61,7 @@ import java.util.Arrays;
 @Configuration
 @EnableWebSecurity
 @EnableMethodSecurity
-@EnableConfigurationProperties(AuthProperties.class)
+@EnableConfigurationProperties({AuthProperties.class, GatewayRateLimitProperties.class})
 public class SecurityConfig {
 
     private static final Logger log = LoggerFactory.getLogger(SecurityConfig.class);
@@ -158,7 +159,8 @@ public class SecurityConfig {
         }
 
         @Bean
-        SecurityFilterChain enforcedChain(HttpSecurity http, AuthProperties props, IdentityGrants grants) throws Exception {
+        SecurityFilterChain enforcedChain(HttpSecurity http, AuthProperties props, IdentityGrants grants,
+                                                 GatewayRateLimitProperties limits) throws Exception {
             log.info("Gateway auth ENFORCED: Cognito ID tokens from {} for client {}",
                     props.issuerUri(), props.clientId());
             JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
@@ -167,6 +169,7 @@ public class SecurityConfig {
                     .headers(SecurityConfig::alwaysHttps)
                     .addFilterBefore(new BearerBoundary(), BearerTokenAuthenticationFilter.class)
                     .addFilterBefore(new GrantFilter(grants), AnonymousAuthenticationFilter.class)
+                    .addFilterBefore(new ClientFilter(limits), AnonymousAuthenticationFilter.class)
                     .authorizeHttpRequests(auth -> authorize(auth, true))
                     .oauth2ResourceServer(rs -> rs
                             .jwt(jwt -> jwt.jwtAuthenticationConverter(converter))
@@ -184,11 +187,13 @@ public class SecurityConfig {
     static class Open {
 
         @Bean
-        SecurityFilterChain openChain(HttpSecurity http, AuthProperties props, Environment environment) throws Exception {
+        SecurityFilterChain openChain(HttpSecurity http, AuthProperties props, Environment environment,
+                                             GatewayRateLimitProperties limits) throws Exception {
             if (environment.matchesProfiles("guest")) {
                 log.warn("Synthetic guest snapshot only. Keep this gateway behind the password gate.");
                 return shared(http, props)
                         .addFilterBefore(new GuestAuthenticationFilter(), AnonymousAuthenticationFilter.class)
+                        .addFilterBefore(new ClientFilter(limits), AnonymousAuthenticationFilter.class)
                         .authorizeHttpRequests(auth -> authorize(auth, true))
                         .exceptionHandling(e -> e
                                 .authenticationEntryPoint(JsonAuthErrors.guestEntryPoint())
@@ -199,6 +204,7 @@ public class SecurityConfig {
                     + "customer is taken from the X-Customer-Id header. Local development only.");
             return shared(http, props)
                     .addFilterBefore(new DevHeaderAuthenticationFilter(), AnonymousAuthenticationFilter.class)
+                    .addFilterBefore(new ClientFilter(limits), AnonymousAuthenticationFilter.class)
                     .authorizeHttpRequests(auth -> authorize(auth, false))
                     .exceptionHandling(e -> e
                             .authenticationEntryPoint(JsonAuthErrors.devEntryPoint())

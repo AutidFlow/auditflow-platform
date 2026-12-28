@@ -14,7 +14,8 @@ before connecting customer systems.
 Open [the ingestion filters](../services/ingestion-service/src/main/java/com/auditflow/ingestion/security)
 and follow a `POST /api/v1/events`.
 
-1. `SecurityConfig` installs the shared IP rate limiter ahead of `IngestTokenFilter`.
+1. `RequestThreads` limits how many threads one customer and refused bodies can keep.
+   `SecurityConfig` installs the shared IP rate limiter ahead of `IngestTokenFilter`.
    `EnrollmentRegistry` checks the primary for a current customer and source
    binding. Only an explicit synthetic local profile uses `TenantTokens`.
 2. [EventIngestionController](../services/ingestion-service/src/main/java/com/auditflow/ingestion/api/EventIngestionController.java)

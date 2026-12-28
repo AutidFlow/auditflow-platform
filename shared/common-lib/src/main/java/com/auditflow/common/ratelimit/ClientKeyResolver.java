@@ -1,5 +1,7 @@
 package com.auditflow.common.ratelimit;
 
+import jakarta.servlet.http.HttpServletRequest;
+
 /**
  * Decides which string a rate limiter should count against: the socket's
  * address, or an address a trusted proxy told us about.
@@ -29,6 +31,10 @@ public final class ClientKeyResolver {
     /** The header to read, or null when only the socket address is trusted. */
     public String trustedHeader() {
         return trustedHeader;
+    }
+
+    public String resolve(HttpServletRequest request) {
+        return resolve(trustedHeader == null ? null : request.getHeader(trustedHeader), request.getRemoteAddr());
     }
 
     /**

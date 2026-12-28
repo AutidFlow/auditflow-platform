@@ -376,10 +376,40 @@ can make the measured lag exceed the target.
 
 A body has 20 seconds to arrive (`audit.ingestion.body-timeout`), and ten
 between two pieces of it. An event request that takes longer gets 503. The
-rest of a refused body is still read, so that its sender sees the answer, but
-that never takes the last tenth of the threads. Beyond it, after 8 MB more, or
-after the same 20 seconds, the connection is closed. Nothing limits how many connections one
-address opens. Do that at the load balancer.
+rest of a refused body is still read, so that its sender sees the answer, up to
+8 MB more and for the same 20 seconds.
+
+**A slow client keeps a thread that all customers need.** It can send a body that never
+ends, or not read its answer. `RequestThreads` shares the threads out, in ingestion and
+in the gateway alike. A request counts until its answer has left.
+
+| Threads | Ingestion, 250 | Gateway, 200 |
+| --- | --- | --- |
+| One customer, with all its sources, users and tabs | 125, then 503 | 50, then 429 |
+| One address without an identity, also for the files of the console | not let in | 50, then 429 |
+| All refused bodies that are still arriving, with or without a token | 50, then the connection is closed | 40, then the connection is closed |
+| All customers and addresses together | 175, then 503 | 140, then 429 |
+| Free of all of these, for look-ups, short answers and the health probes | 25 | 20 |
+
+So one customer who takes all that it can get leaves the others 50 threads in ingestion and 90
+in the gateway, and refused bodies cannot take any of them. `InFlight` is stricter for events:
+150 for everybody and 112 for one customer, counted in pieces of 64 KB. A service whose
+settings leave the others nothing does not start.
+
+What else can wait in a thread:
+
+- A look-up of a credential or a grant, and a readiness probe, wait seconds at most, for the
+  database or for Kafka. A client cannot make them longer.
+- A coverage claim counts for its customer. One source has one at a time, so many
+  sources can only fill the share of their customer.
+- A small answer never waits. The connection holds all that it can ask for in one go.
+- Reports, summaries and dry runs have stricter limits of their own, `audit.database.heavy-requests`.
+
+`SlowClientsTest` and `AcceptedLedgerTest` hold these threads through the real services.
+
+**This is left to the load balancer:** how many connections one address opens, and clients
+with many addresses or many customers together. They can fill the 175 or 140
+threads. Then others are refused until the slow requests end, and the task stays alive.
 
 If no sample is available, or the last one is over ten seconds old, intake
 returns 429 for otherwise valid events. Check broker connectivity, group

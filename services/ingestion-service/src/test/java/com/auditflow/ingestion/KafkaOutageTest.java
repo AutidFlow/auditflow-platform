@@ -20,6 +20,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -151,13 +152,14 @@ class KafkaOutageTest {
         long start = System.nanoTime();
 
         List<CompletableFuture<HttpResponse<String>>> flood = IntStream.range(0, 200)
-                .mapToObj(i -> acme.postLater("/api/v1/events/batch", batch)).toList();
+                // Only 50 refused bodies are read to their end. Who sends another one is cut off
+                .mapToObj(i -> acme.postLater("/api/v1/events/batch", batch).exceptionally(cutOff -> null)).toList();
         CompletableFuture.anyOf(flood.toArray(CompletableFuture[]::new)).join();
 
         // what one source may take leaves room for another
         assertRefused(globex.post("/api/v1/events", json(event("evt-1", "globex"))), NOT_STORED);
-        List<HttpResponse<String>> answers = flood.stream().map(CompletableFuture::join).toList();
-        assertThat(answers).allSatisfy(answer -> assertThat(answer.statusCode()).isEqualTo(503));
+        List<HttpResponse<String>> answers = flood.stream().map(CompletableFuture::join).filter(Objects::nonNull).toList();
+        assertThat(answers).hasSizeGreaterThanOrEqualTo(50).allSatisfy(answer -> assertThat(answer.statusCode()).isEqualTo(503));
         // One source has room for one of these, and whichever gets it keeps it for four seconds.
         assertThat(answers).filteredOn(answer -> answer.body().equals(NOT_STORED))
                 .hasSizeLessThanOrEqualTo(1 + (int) elapsed(start).toSeconds() / 4);

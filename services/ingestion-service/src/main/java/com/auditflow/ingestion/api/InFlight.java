@@ -39,6 +39,7 @@ import java.util.concurrent.Semaphore;
 class InFlight {
 
     static final int PERMIT_BYTES = 64 * 1024;
+    static final String TOO_MANY_WAITING = "too many requests are waiting to be stored; send this one again";
 
     private final Semaphore permits;
     private final int perSource;
@@ -123,7 +124,7 @@ class InFlight {
             boolean mayHoldMore = heldBySource.merge(source.tenant(), 1, Integer::sum) <= perSource;
             if (!mayHoldMore || !permits.tryAcquire()) {
                 giveBack(1);
-                throw RefusedException.notStored(1, "too many requests are waiting to be stored; send this one again");
+                throw RefusedException.notStored(1, TOO_MANY_WAITING);
             }
             held++;
         }

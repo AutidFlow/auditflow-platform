@@ -1,5 +1,12 @@
 server:
   port: 8080
+  tomcat:
+    # Whoever makes one of them wait, with a body that never ends or an answer that
+    # nobody reads, gets only a part (RequestThreads): one customer 50, one address
+    # without an identity 50, and refused bodies that are still arriving 40. All
+    # customers and addresses together get 140, so 20 are always free.
+    threads:
+      max: 200
   # Lists of events shrink to about a tenth. Compressing a response is only
   # dangerous when another site can make a signed-in browser request it, and
   # here it cannot: the token travels in a header, not in a cookie.
@@ -11,6 +18,11 @@ server:
 spring:
   application:
     name: api-gateway-service
+  # It reads a form, for as long as that takes, before anybody has judged the request.
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
   datasource:
     # Read side of the same Aurora the pipeline writes to. Every query is
     # scoped by the customer id the security layer established.

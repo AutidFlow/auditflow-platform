@@ -70,6 +70,19 @@
       <artifactId>jakarta.servlet-api</artifactId>
       <scope>provided</scope>
     </dependency>
+    <!-- RequestThreads is a Tomcat valve. provided: the services that use it run in Tomcat. -->
+    <dependency>
+      <groupId>org.apache.tomcat.embed</groupId>
+      <artifactId>tomcat-embed-core</artifactId>
+      <scope>provided</scope>
+      <!-- As spring-boot-starter-tomcat does -->
+      <exclusions>
+        <exclusion>
+          <groupId>org.apache.tomcat</groupId>
+          <artifactId>tomcat-annotations-api</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
     <!-- The Kafka health indicators in com.auditflow.common.health implement
          actuator's HealthIndicator; the listener one reads spring-kafka's
          container registry. provided: a service that wires them already

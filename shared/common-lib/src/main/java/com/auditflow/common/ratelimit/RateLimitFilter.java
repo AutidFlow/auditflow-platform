@@ -62,8 +62,6 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     /** Package-private for the test; the resolver's rule is the interesting part. */
     String clientKey(HttpServletRequest request) {
-        String header = keyResolver.trustedHeader();
-        return keyResolver.resolve(header == null ? null : request.getHeader(header),
-                request.getRemoteAddr());
+        return keyResolver.resolve(request);
     }
 }

@@ -1,7 +1,10 @@
 server:
   port: 8081
   tomcat:
-    # A tenth of them stays free of refused bodies that are still arriving.
+    # Whoever makes one of them wait gets only a part (RequestThreads): one customer 125,
+    # which is half, and refused bodies that are still arriving 50, which is 250 less
+    # max-in-flight and two tenths. All customers together get 175, so 25 are always
+    # free. The start fails if these settings leave the other customers nothing.
     threads:
       max: 250
     # The longest wait for the next byte of a body
@@ -64,8 +67,9 @@ audit:
     # How much is taken on at once: one permit for every 64 KB of a request's
     # body, at least one per request. What does not fit is a 503 at once.
     # Each such request holds a Tomcat thread while it waits for Kafka, so
-    # this has to stay below server.tomcat.threads.max: the difference is
-    # what answers the health probes while a broker is down.
+    # this has to stay below eight tenths of server.tomcat.threads.max: the
+    # rest reads refused bodies, looks up credentials and answers the
+    # health probes while a broker is down.
     max-in-flight: 150
     # For all of a body. By then, events that are not complete are a 503 and a
     # coverage claim is a 408. Both are sent again.

@@ -14,6 +14,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.context.ConfigurableApplicationContext;
@@ -22,6 +23,8 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
+import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -39,10 +42,12 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.auditflow.ingestion.TestEvents.event;
 import static com.auditflow.ingestion.TestEvents.json;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.awaitility.Awaitility.await;
 
 /**
@@ -75,17 +80,25 @@ class AcceptedLedgerTest {
         Flyway.configure().dataSource(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword())
                 .locations("classpath:db/migration").load().migrate();
         sql("CREATE ROLE source_reader LOGIN PASSWORD 'synthetic' IN ROLE auditflow_ingestion");
-        app = SpringApplication.run(IngestionServiceApplication.class,
+        app = run();
+        port = port(app);
+        kafka = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers()));
+        await().until(AcceptedLedgerTest::ready);
+    }
+
+    private static ConfigurableApplicationContext run(String... more) {
+        return SpringApplication.run(IngestionServiceApplication.class, Stream.concat(Stream.of(
                 "--server.port=0", "--spring.kafka.bootstrap-servers=" + KAFKA.getBootstrapServers(),
                 "--spring.datasource.url=" + POSTGRES.getJdbcUrl(),
                 "--spring.datasource.username=source_reader", "--spring.datasource.password=synthetic",
                 // every source here is one address
                 "--audit.ingestion.rate-limit.enabled=false",
                 "--audit.ingestion.coverage-rate-limit.burst=5",
-                "--audit.ingestion.coverage-rate-limit.requests-per-second=0.001");
-        port = ((WebServerApplicationContext) app).getWebServer().getPort();
-        kafka = Admin.create(Map.of(AdminClientConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers()));
-        await().until(AcceptedLedgerTest::ready);
+                "--audit.ingestion.coverage-rate-limit.requests-per-second=0.001"), Stream.of(more)).toArray(String[]::new));
+    }
+
+    private static int port(ConfigurableApplicationContext running) {
+        return ((WebServerApplicationContext) running).getWebServer().getPort();
     }
 
     @AfterAll
@@ -189,29 +202,122 @@ class AcceptedLedgerTest {
             "files, POST, /api/v1/events, multipart/form-data; boundary=b"})
     void bodiesThatNeverEndDoNotKeepAnotherCustomerFromBeingServed(String who, String method, String path, String type)
             throws Exception {
-        HttpSource beta = api("served-" + who, "beta");
-        Collector other = collector("claims-" + who, "beta");
         Collector slow = collector("slow-" + who, "acme");
-        String identity = who.equals("nobody") ? "" : "X-Audit-Token: " + slow.http.token() + "\r\nX-Audit-Instance: " + slow.instance
-                + "\r\nX-Audit-Source: " + slow.source + "\r\nX-Audit-Customer: acme\r\n";
+        String identity = who.equals("nobody") ? "" : slow.headers();
         List<Socket> open = new ArrayList<>();
         try {
-            for (int i = 0; i < 300; i++) {
-                Socket socket = new Socket("localhost", port);
+            send(open, 300, port, unfinished(method, path, type, identity));
+            assertAnotherCustomerIsServed(who);
+        } finally {
+            close(open);
+        }
+    }
+
+    /** Refused bodies and accepted ones wait on the same threads. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void refusedAndAcceptedBodiesTogetherDoNotKeepAnotherCustomerFromBeingServed(boolean refusedFirst) throws Exception {
+        String who = "mixed-" + refusedFirst;
+        String refused = unfinished("POST", EVENTS, "application/json", "");
+        String accepted = unfinished("POST", EVENTS, "application/json", "X-Audit-Token: " + api("slow-" + who, "acme").token() + "\r\n");
+        List<Socket> open = new ArrayList<>();
+        try {
+            send(open, refusedFirst ? 225 : 75, port, refusedFirst ? refused : accepted);
+            Thread.sleep(1_000);
+            send(open, refusedFirst ? 75 : 225, port, refusedFirst ? accepted : refused);
+            assertAnotherCustomerIsServed(who);
+        } finally {
+            close(open);
+        }
+    }
+
+    @Test
+    void claimsOfManySourcesDoNotKeepAnotherCustomerFromBeingServed() throws Exception {
+        List<String> claims = new ArrayList<>();
+        for (int i = 0; i < 300; i++) {
+            claims.add(unfinished("POST", COVERAGE, "application/json", collector("many-" + i, "acme").headers()));
+        }
+        List<Socket> open = new ArrayList<>();
+        try {
+            for (String claim : claims) {
+                send(open, 1, port, claim);
+            }
+            assertAnotherCustomerIsServed("many");
+        } finally {
+            close(open);
+        }
+    }
+
+    /** An answer that nobody reads stays here as soon as it is more than the connection holds. */
+    @Test
+    void answersThatNobodyReadsDoNotKeepAnotherCustomerFromBeingServed() throws Exception {
+        String token = api("reads-nothing", "acme").token();
+        HttpSource other = api("reads-everything", "beta");
+        String nothingValid = "[" + "{},".repeat(499) + "{}]";
+        String batch = "POST " + EVENTS + "/batch HTTP/1.1\r\nHost: localhost\r\nX-Audit-Token: " + token
+                + "\r\nContent-Type: application/json\r\nContent-Length: " + nothingValid.length() + "\r\n\r\n" + nothingValid;
+        List<Socket> open = new ArrayList<>();
+        try (var small = run("--server.tomcat.threads.max=20", "--audit.ingestion.max-in-flight=12",
+                "--audit.ingestion.rate-limit.burst=100000", "--audit.ingestion.tenant-rate-limit.burst=10000000")) {
+            int here = port(small);
+            HttpSource beta = new HttpSource(here, other.token());
+            await().until(() -> beta.get(READY).statusCode() == 200);
+            assertThat(beta.post(EVENTS + "/batch", nothingValid).body()).hasSizeGreaterThan(60_000);
+            for (int i = 0; i < 45; i++) {
+                if (i % 9 == 0) {
+                    Thread.sleep(500); // so many are read at once. The others would get short answers
+                }
+                Socket socket = new Socket();
                 open.add(socket);
-                socket.getOutputStream().write((method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" + identity
-                        + "Content-Type: " + type + "\r\nContent-Length: 500\r\n\r\n{").getBytes(StandardCharsets.US_ASCII));
+                socket.setReceiveBufferSize(4 * 1024);
+                socket.setSendBufferSize(256 * 1024);
+                socket.connect(new InetSocketAddress("localhost", here));
+                socket.getOutputStream().write(batch.repeat(60).getBytes(StandardCharsets.US_ASCII));
             }
             Thread.sleep(1_000);
-            for (int i = 0; i < 5; i++) {
-                assertThat(beta.send(beta.request(EVENTS).timeout(Duration.ofSeconds(3)).POST(HttpRequest.BodyPublishers.ofString(
-                        json(event("s-" + who + i, "beta"))))).join().statusCode()).isEqualTo(202);
-            }
-            assertThat(other.claim().get(3, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+            assertServed(beta, "unread");
         } finally {
-            for (Socket socket : open) {
-                socket.close();
-            }
+            close(open);
+        }
+    }
+
+    @Test
+    void settingsThatLeaveNoThreadsForOthersPreventTheStart() {
+        assertThatThrownBy(() -> run("--server.tomcat.threads.max=170").close())
+                .rootCause().hasMessageStartingWith("server.tomcat.threads.max is 170: that leaves no threads");
+    }
+
+    private static void assertAnotherCustomerIsServed(String who) throws Exception {
+        HttpSource beta = api("served-" + who, "beta");
+        Collector other = collector("claims-" + who, "beta");
+        Thread.sleep(1_000);
+        assertServed(beta, who);
+        assertThat(other.claim().get(3, TimeUnit.SECONDS).statusCode()).isEqualTo(200);
+    }
+
+    private static void assertServed(HttpSource beta, String who) {
+        for (int i = 0; i < 5; i++) {
+            assertThat(beta.send(beta.request(EVENTS).timeout(Duration.ofSeconds(3)).POST(HttpRequest.BodyPublishers.ofString(
+                    json(event("s-" + who + i, "beta"))))).join().statusCode()).isEqualTo(202);
+        }
+    }
+
+    private static String unfinished(String method, String path, String type, String identity) {
+        return method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" + identity
+                + "Content-Type: " + type + "\r\nContent-Length: 500\r\n\r\n{";
+    }
+
+    private static void send(List<Socket> open, int count, int to, String request) throws IOException {
+        for (int i = 0; i < count; i++) {
+            Socket socket = new Socket("localhost", to);
+            open.add(socket);
+            socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+        }
+    }
+
+    private static void close(List<Socket> open) throws IOException {
+        for (Socket socket : open) {
+            socket.close();
         }
     }
 
@@ -269,6 +375,11 @@ class AcceptedLedgerTest {
 
         CompletableFuture<HttpResponse<String>> state() {
             return http.send(request().GET());
+        }
+
+        String headers() {
+            return "X-Audit-Token: " + http.token() + "\r\nX-Audit-Instance: " + instance
+                    + "\r\nX-Audit-Source: " + source + "\r\nX-Audit-Customer: " + customer + "\r\n";
         }
 
         private HttpRequest.Builder request() {
