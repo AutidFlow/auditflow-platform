@@ -4,7 +4,8 @@ server:
     # Whoever makes one of them wait, with a body that never ends or an answer that
     # nobody reads, gets only a part (RequestThreads): one customer 50, one address
     # without an identity 50, and refused bodies that are still arriving 40. All
-    # customers and addresses together get 140, so 20 are always free.
+    # customers and addresses together get 140, so 20 are free of these. Health probes
+    # are never counted. They wait for nothing.
     threads:
       max: 200
   # Lists of events shrink to about a tenth. Compressing a response is only

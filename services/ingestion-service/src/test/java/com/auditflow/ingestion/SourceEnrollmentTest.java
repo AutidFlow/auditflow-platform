@@ -199,7 +199,7 @@ class SourceEnrollmentTest {
                     HttpSource affected = new HttpSource(port, beta);
                     firstDecision(ports.indexOf(port), "outage", unavailable,
                             affected.post(EVENTS, independent).statusCode(), 503);
-                    assertThat(affected.get("/actuator/health/readiness").statusCode()).isEqualTo(503);
+                    await().until(() -> affected.get("/actuator/health/readiness").statusCode() == 503);
                     assertThat(affected.get("/actuator/health/liveness").statusCode()).isEqualTo(200);
                 }
             } finally {

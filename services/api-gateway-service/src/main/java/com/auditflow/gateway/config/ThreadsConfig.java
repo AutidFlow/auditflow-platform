@@ -16,9 +16,6 @@ class ThreadsConfig {
     @Bean
     static WebServerFactoryCustomizer<TomcatServletWebServerFactory> requestThreads(
             @Value("${server.tomcat.threads.max:200}") int threads) {
-        return tomcat -> {
-            tomcat.addEngineValves(new RequestThreads(threads, threads / 4, threads / 5, Duration.ofSeconds(20)));
-            tomcat.addConnectorCustomizers(connector -> connector.setProperty("socket.txBufSize", RequestThreads.SEND_BUFFER));
-        };
+        return tomcat -> new RequestThreads(threads, threads / 4, threads / 5, Duration.ofSeconds(20)).guard(tomcat);
     }
 }

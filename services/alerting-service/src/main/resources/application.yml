@@ -52,8 +52,8 @@ audit:
     cloudwatch:
       enabled: false
   health:
-    # One describeCluster round trip per readiness probe, bounded so a
-    # hung broker turns into DOWN, not a hung probe.
+    # One describeCluster round trip every five seconds, however many ask for
+    # readiness, bounded so a hung broker turns into DOWN.
     kafka-timeout: 3s
   console:
     # Trusted HTTPS origin required when a real delivery route is configured.

@@ -819,6 +819,9 @@ class CognitoJwtAuthTest extends DatabaseTest {
         mockMvc.perform(get("/actuator/health/liveness"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("UP"));
+        // To look at one could take a signing key or the database
+        mockMvc.perform(get("/actuator/health/liveness").header("Authorization", "Bearer nonsense"))
+                .andExpect(status().isOk());
     }
 
     @Test

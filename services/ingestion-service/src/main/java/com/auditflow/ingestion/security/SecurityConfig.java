@@ -1,11 +1,11 @@
 package com.auditflow.ingestion.security;
 
+import com.auditflow.common.health.PolledHealth;
 import com.auditflow.common.ratelimit.RateLimitFilter;
 import com.auditflow.common.ratelimit.RateLimitSettings;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.health.contributor.Health;
-import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -87,15 +87,15 @@ public class SecurityConfig {
     }
 
     @Bean
-    HealthIndicator enrollmentHealthIndicator(SourceAuthority authority) {
-        return () -> {
+    PolledHealth enrollmentHealthIndicator(SourceAuthority authority) {
+        return new PolledHealth(() -> {
             try {
                 authority.checkAvailable();
                 return Health.up().build();
             } catch (java.sql.SQLException unavailable) {
                 return Health.down().build();
             }
-        };
+        });
     }
 
     @Bean

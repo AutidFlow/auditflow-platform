@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Bean;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
@@ -38,6 +39,11 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -67,7 +73,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * at the webhook that is theirs (a server that stands in for Slack).
  */
 @Testcontainers(disabledWithoutDocker = true)
-@SpringBootTest(properties = {
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "audit.alerting.rules-refresh=PT0.2S",
         // two seconds of patience with the database, instead of forty
         "audit.alerting.retry.initial-interval=200ms",
@@ -113,6 +119,8 @@ class AlertingEndToEndTest {
     private RuleBook rules;
     @Autowired
     private MeterRegistry meters;
+    @LocalServerPort
+    private int port;
     @Autowired
     private MockMvc mockMvc;
 
@@ -405,9 +413,33 @@ class AlertingEndToEndTest {
         mockMvc.perform(get("/actuator/health/liveness"))
                 .andExpect(status().isOk())
                 .andExpect(content().json("{\"status\":\"UP\"}", true));
-        mockMvc.perform(get("/actuator/health/readiness"))
+        // It can still tell of an outage in the test before
+        await().untilAsserted(() -> mockMvc.perform(get("/actuator/health/readiness"))
                 .andExpect(status().isOk())
-                .andExpect(content().json("{\"status\":\"UP\"}", true));
+                .andExpect(content().json("{\"status\":\"UP\"}", true)));
+    }
+
+    /** Anybody who reaches the port can send these. Here there is nothing to take but the thread of the next probe. */
+    @Test
+    void probesThatNeverEndDoNotKeepTheNextOneWaiting() throws Exception {
+        List<Socket> open = new ArrayList<>();
+        try {
+            for (int i = 0; i < 300; i++) {
+                Socket socket = new Socket("localhost", port);
+                open.add(socket);
+                socket.getOutputStream().write(("GET /actuator/health/readiness HTTP/1.1\r\nHost: localhost\r\n"
+                        + "Content-Type: application/json\r\nContent-Length: 500\r\n\r\n{").getBytes(StandardCharsets.US_ASCII));
+            }
+            Thread.sleep(1_000);
+            var liveness = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/actuator/health/liveness"))
+                    .timeout(Duration.ofSeconds(3)).build();
+            assertThat(HttpClient.newHttpClient().send(liveness, HttpResponse.BodyHandlers.discarding()).statusCode())
+                    .isEqualTo(200);
+        } finally {
+            for (Socket socket : open) {
+                socket.close();
+            }
+        }
     }
 
     private interface Action {

@@ -59,10 +59,7 @@ class WebConfig implements WebMvcConfigurer {
             @Value("${server.tomcat.threads.max:200}") int threads,
             @Value("${audit.ingestion.max-in-flight:150}") int maxInFlight,
             @Value("${audit.ingestion.body-timeout:20s}") Duration timeout) {
-        return tomcat -> {
-            tomcat.addEngineValves(new RequestThreads(threads, threads / 2,
-                    threads - maxInFlight - 2 * RequestThreads.tenth(threads), timeout));
-            tomcat.addConnectorCustomizers(connector -> connector.setProperty("socket.txBufSize", RequestThreads.SEND_BUFFER));
-        };
+        return tomcat -> new RequestThreads(threads, threads / 2,
+                threads - maxInFlight - 2 * RequestThreads.tenth(threads), timeout).guard(tomcat);
     }
 }

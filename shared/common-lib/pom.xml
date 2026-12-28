@@ -83,6 +83,11 @@
         </exclusion>
       </exclusions>
     </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-tomcat</artifactId>
+      <scope>provided</scope>
+    </dependency>
     <!-- The Kafka health indicators in com.auditflow.common.health implement
          actuator's HealthIndicator; the listener one reads spring-kafka's
          container registry. provided: a service that wires them already

@@ -3,8 +3,9 @@ server:
   tomcat:
     # Whoever makes one of them wait gets only a part (RequestThreads): one customer 125,
     # which is half, and refused bodies that are still arriving 50, which is 250 less
-    # max-in-flight and two tenths. All customers together get 175, so 25 are always
-    # free. The start fails if these settings leave the other customers nothing.
+    # max-in-flight and two tenths. All customers together get 175, so 25 are free of
+    # these. Health probes are never counted. They wait for nothing. The start fails if
+    # these settings leave the other customers nothing.
     threads:
       max: 250
     # The longest wait for the next byte of a body
@@ -51,8 +52,8 @@ audit:
     cloudwatch:
       enabled: false
   health:
-    # One describeCluster round trip per readiness probe, bounded so a
-    # hung broker turns into DOWN, not a hung probe.
+    # One describeCluster round trip every five seconds, however many ask for
+    # readiness, bounded so a hung broker turns into DOWN.
     kafka-timeout: 3s
   ingestion:
     topic: audit-events

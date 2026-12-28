@@ -1,11 +1,15 @@
 package com.auditflow.gateway.security;
 
+import com.auditflow.gateway.ApiGatewayServiceApplication;
 import com.auditflow.gateway.DatabaseTest;
+import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.web.server.context.WebServerApplicationContext;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -49,7 +53,7 @@ class SlowClientsTest extends DatabaseTest {
     @BeforeEach
     void twoCustomers() {
         jdbc.update("DELETE FROM identity_grants WHERE subject LIKE '%-admin'");
-        for (String customer : List.of("acme", "beta")) {
+        for (String customer : List.of("acme", "beta", "gamma", "delta")) {
             jdbc.update("""
                     INSERT INTO identity_grants
                         (issuer, subject, revision, customer_id, customer_role, platform_access, enabled, changed_at, activated_at)
@@ -88,32 +92,87 @@ class SlowClientsTest extends DatabaseTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/api/v1/me", "/nothing.here", "/index.html"})
+    @ValueSource(strings = {"/api/v1/me", "/nothing.here", "/index.html", "/actuator/health"})
     void smallAnswersThatNobodyReadsDoNotKeepAnotherCustomerFromBeingServed(String path) throws Exception {
         assertServedDuring(get(path, ""), 99);
     }
 
-    private void assertServedDuring(String request, int times) throws Exception {
+    /** Nobody counts the probes, so they must not get the threads that way either. */
+    @ParameterizedTest
+    @ValueSource(strings = {"/actuator/health/liveness", "/actuator/health/readiness"})
+    void probesThatNeverEndDoNotKeepAnotherCustomerFromBeingServed(String probe) throws Exception {
+        assertServedDuring(unfinished("GET", probe, ""), 1);
+    }
+
+    /** With the settings of production. If the load balancer got a 429, it would replace the task of all customers. */
+    @Test
+    void theProbesAreAnsweredWhileClientsHoldAllThatTheyCanGet() throws Exception {
         List<Socket> open = new ArrayList<>();
-        try {
-            for (int i = 0; i < MORE_THAN_THREADS; i++) {
-                Socket socket = new Socket();
-                open.add(socket);
-                socket.setReceiveBufferSize(4 * 1024);
-                socket.connect(new InetSocketAddress("127.0.0.1", port));
-                socket.getOutputStream().write(request.repeat(times).getBytes(StandardCharsets.US_ASCII));
+        try (var production = SpringApplication.run(ApiGatewayServiceApplication.class, "--server.port=0",
+                "--spring.profiles.active=test", "--audit.rate-limit.burst=1000000",
+                "--spring.datasource.url=" + serviceJdbc.getDataSource().unwrap(HikariDataSource.class).getJdbcUrl(),
+                "--spring.datasource.username=gateway", "--spring.datasource.password=restricted",
+                "--audit.auth.issuer-uri=" + TestJwks.ISSUER, "--audit.auth.jwk-set-uri=" + TestJwks.JWKS_URI,
+                "--audit.auth.client-id=" + TestJwks.CLIENT_ID,
+                "--audit.auth.hosted-ui-domain=https://auditflow-test.auth.us-east-1.amazoncognito.com")) {
+            int here = ((WebServerApplicationContext) production).getWebServer().getPort();
+            for (String customer : List.of("acme", "beta", "gamma")) {
+                String request = unfinished("POST", RULES, authorization(customer));
+                for (int i = 0; i < 50; i++) {
+                    open.add(send(here, request));
+                }
             }
             Thread.sleep(3_000);
+            assertThat(ask(here, "/api/v1/me", "delta").statusCode()).as("140 threads are held").isEqualTo(429);
             for (int i = 0; i < 5; i++) {
-                HttpResponse<String> answer = http.send(HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/v1/audit-logs"))
-                        .header("Authorization", bearer("beta")).timeout(Duration.ofSeconds(3)).build(), HttpResponse.BodyHandlers.ofString());
-                assertThat(answer.statusCode()).as(answer.body()).isEqualTo(200);
+                assertThat(ask(here, "/actuator/health/liveness", null).statusCode()).isEqualTo(200);
+                assertThat(ask(here, "/actuator/health/readiness", null).statusCode()).isEqualTo(200);
             }
         } finally {
             for (Socket socket : open) {
                 socket.close();
             }
         }
+    }
+
+    private void assertServedDuring(String request, int times) throws Exception {
+        List<Socket> open = new ArrayList<>();
+        try {
+            for (int i = 0; i < MORE_THAN_THREADS; i++) {
+                open.add(send(port, request.repeat(times)));
+            }
+            Thread.sleep(3_000);
+            for (int i = 0; i < 5; i++) {
+                HttpResponse<String> answer = ask(port, "/api/v1/audit-logs", "beta");
+                assertThat(answer.statusCode()).as(answer.body()).isEqualTo(200);
+                assertThat(ask(port, "/actuator/health/liveness", null).statusCode()).isEqualTo(200);
+            }
+        } finally {
+            for (Socket socket : open) {
+                socket.close();
+            }
+        }
+    }
+
+    private static Socket send(int port, String request) throws IOException {
+        Socket socket = new Socket();
+        socket.setReceiveBufferSize(4 * 1024);
+        socket.connect(new InetSocketAddress("127.0.0.1", port));
+        socket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+        return socket;
+    }
+
+    private HttpResponse<String> ask(int port, String path, String customer) throws Exception {
+        var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path)).timeout(Duration.ofSeconds(3));
+        if (customer != null) {
+            request.header("Authorization", bearer(customer));
+        }
+        return http.send(request.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
+    private static String unfinished(String method, String path, String headers) {
+        return method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n" + headers
+                + "Content-Type: application/json\r\nContent-Length: 500\r\n\r\n{";
     }
 
     private static String get(String path, String headers) {

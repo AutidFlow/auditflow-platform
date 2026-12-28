@@ -199,11 +199,12 @@ class AcceptedLedgerTest {
     @ParameterizedTest
     @CsvSource({"claims, POST, /api/v1/source/coverage, application/json", "events, POST, /api/v1/events, application/json",
             "nobody, POST, /api/v1/events, application/json", "forms, PUT, /api/v1/events, application/x-www-form-urlencoded",
-            "files, POST, /api/v1/events, multipart/form-data; boundary=b"})
+            "files, POST, /api/v1/events, multipart/form-data; boundary=b",
+            "probes, GET, /actuator/health/readiness, application/json"})
     void bodiesThatNeverEndDoNotKeepAnotherCustomerFromBeingServed(String who, String method, String path, String type)
             throws Exception {
         Collector slow = collector("slow-" + who, "acme");
-        String identity = who.equals("nobody") ? "" : slow.headers();
+        String identity = List.of("nobody", "probes").contains(who) ? "" : slow.headers();
         List<Socket> open = new ArrayList<>();
         try {
             send(open, 300, port, unfinished(method, path, type, identity));

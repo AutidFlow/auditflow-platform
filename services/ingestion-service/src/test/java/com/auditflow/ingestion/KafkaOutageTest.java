@@ -28,6 +28,7 @@ import java.util.stream.IntStream;
 import static com.auditflow.ingestion.TestEvents.event;
 import static com.auditflow.ingestion.TestEvents.json;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
 /**
  * The service with no broker anywhere. It cannot do its work and has to say
@@ -44,7 +45,6 @@ import static org.assertj.core.api.Assertions.assertThat;
                 "spring.profiles.active=local",
                 "audit.ingestion.tokens=acme=tok-a,globex=tok-g",
                 "spring.kafka.admin.auto-create=false",
-                "audit.health.kafka-timeout=500ms",
                 "audit.ingestion.ack-timeout=4s",
                 // every source here is one address
                 "audit.ingestion.rate-limit.enabled=false"
@@ -88,8 +88,8 @@ class KafkaOutageTest {
         assertThat(liveness.statusCode()).isEqualTo(200);
         assertThat(liveness.body()).isEqualTo("{\"status\":\"UP\"}");
 
+        await().until(() -> probe.get("/actuator/health/readiness").statusCode() == 503);
         HttpResponse<String> readiness = probe.get("/actuator/health/readiness");
-        assertThat(readiness.statusCode()).isEqualTo(503);
         assertThat(readiness.body()).isEqualTo("{\"status\":\"DOWN\"}");
 
         HttpResponse<String> health = probe.get("/actuator/health");
@@ -140,6 +140,28 @@ class KafkaOutageTest {
         // the alarm in CloudWatch is on this one
         assertThat(meters.get("auditflow.ingestion.events").tag("result", "publish_failed").counter().count())
                 .isGreaterThanOrEqualTo(answers.size() + newcomers);
+    }
+
+    /** Anybody can ask, without a token, and one look at a broker that is gone takes three seconds. */
+    @Test
+    void moreReadinessProbesThanThreadsLeaveTheServiceResponsive() {
+        HttpSource probe = new HttpSource(port, null);
+        HttpSource globex = new HttpSource(port, "tok-g");
+        List<CompletableFuture<Timed>> flood = IntStream.range(0, 400)
+                .mapToObj(i -> timed(() -> probe.send(probe.request("/actuator/health/readiness").GET()))).toList();
+
+        for (int i = 0; i < 5; i++) {
+            Timed liveness = timed(() -> probe.send(probe.request("/actuator/health/liveness")
+                    .timeout(Duration.ofSeconds(3)).GET())).join();
+            assertThat(liveness.answer.statusCode()).isEqualTo(200);
+        }
+        Timed other = timed(() -> globex.postLater("/api/v1/events",
+                json(event("evt-1", "globex")).getBytes(StandardCharsets.UTF_8))).join();
+        assertRefused(other.answer, NOT_STORED);
+        // four seconds of them are for the broker
+        assertThat(other.took).isLessThan(Duration.ofSeconds(6));
+        assertThat(flood.stream().map(CompletableFuture::join)).allSatisfy(asked ->
+                assertThat(asked.took).isLessThan(Duration.ofSeconds(6)));
     }
 
     /** All of these at once would be 800 MB. */

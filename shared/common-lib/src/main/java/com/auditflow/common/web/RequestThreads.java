@@ -6,6 +6,7 @@ import org.apache.catalina.connector.Request;
 import org.apache.catalina.connector.Response;
 import org.apache.catalina.valves.ValveBase;
 import org.apache.coyote.ActionCode;
+import org.springframework.boot.tomcat.servlet.TomcatServletWebServerFactory;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -30,11 +31,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class RequestThreads extends ValveBase {
 
-    /**
-     * For the connector's {@code socket.txBufSize}: more than the hundred
-     * small answers that one connection gets, so those never wait for a reader.
-     */
-    public static final String SEND_BUFFER = Integer.toString(256 * 1024);
+    /** More than the hundred small answers that one connection gets, so those never wait for a reader. */
+    private static final String SEND_BUFFER = Integer.toString(256 * 1024);
 
     private static final String THREADS = RequestThreads.class.getName();
     private static final String CLIENT = THREADS + ".client";
@@ -58,6 +56,11 @@ public final class RequestThreads extends ValveBase {
             throw new IllegalArgumentException("server.tomcat.threads.max is " + threads + ": that leaves no threads for"
                     + " other customers beside one client (" + mostPerClient + ") and refused bodies (" + mostDropping + ")");
         }
+    }
+
+    public void guard(TomcatServletWebServerFactory tomcat) {
+        tomcat.addEngineValves(this);
+        tomcat.addConnectorCustomizers(connector -> connector.setProperty("socket.txBufSize", SEND_BUFFER));
     }
 
     public static int tenth(int threads) {
@@ -95,7 +98,12 @@ public final class RequestThreads extends ValveBase {
     public void invoke(Request request, Response response) throws IOException, ServletException {
         request.setAttribute(THREADS, this);
         try {
-            getNext().invoke(request, response);
+            if (request.getDecodedRequestURI().startsWith("/actuator/") && !isRead(request)) {
+                // Actuator reads the body of every request, and nobody counts the thread of a health probe
+                response.setStatus(400);
+            } else {
+                getNext().invoke(request, response);
+            }
             if (!isRead(request) && !drop(request)) {
                 // Otherwise Tomcat waits for the rest itself
                 request.getCoyoteRequest().action(ActionCode.DISABLE_SWALLOW_INPUT, null);

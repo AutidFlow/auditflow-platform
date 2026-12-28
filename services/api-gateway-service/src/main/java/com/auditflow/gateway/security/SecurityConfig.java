@@ -7,6 +7,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
@@ -39,11 +41,10 @@ import java.util.Arrays;
  * Session cookies and CSRF are off in both: the API is called with a
  * bearer token (or, locally, a header), never a browser form.
  *
- * <p>Both chains share one authorization table, {@link #authorize}, in
- * this order:
+ * <p>The health probe has a chain of its own, {@link #probeChain}. All others
+ * share one authorization table, {@link #authorize}, in this order:
  * <ul>
- *   <li>the health probe is open (the internal ALB has no token) and the
- *       rest of the actuator is closed;</li>
+ *   <li>the rest of the actuator is closed;</li>
  *   <li>{@code /api/v1/operator/**} needs the operator role, then
  *       {@code /api/**} needs an identity in enforced and guest modes
  *       (local development controllers answer 400 without a customer);</li>
@@ -94,13 +95,7 @@ public class SecurityConfig {
 
     static void authorize(AuthorizeHttpRequestsConfigurer<HttpSecurity>.AuthorizationManagerRequestMatcherRegistry auth,
                           boolean requireIdentity) {
-        // The internal ALB probes health and has no token. Only that path
-        // is open; show-details=never keeps the body a bare {"status":"UP"}.
-        // Every other actuator path is closed in both modes. (At the edge,
-        // the infra repo routes /actuator/** through the JWT authorizer, so
-        // even health is never anonymous from the internet.)
-        auth.requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
-                .requestMatchers("/actuator/**").denyAll()
+        auth.requestMatchers("/actuator/**").denyAll()
                 .requestMatchers("/api/v1/operator/**").hasRole(Roles.OPERATOR);
         if (requireIdentity) {
             auth.requestMatchers("/api/**").authenticated();
@@ -110,6 +105,25 @@ public class SecurityConfig {
         auth.requestMatchers(HttpMethod.GET, CONSOLE_FILES).permitAll()
                 .requestMatchers(SPA_ROUTE).permitAll()
                 .anyRequest().denyAll();
+    }
+
+    /**
+     * The internal ALB probes health and has no token. Only that path is
+     * open; show-details=never keeps the body a bare {"status":"UP"}. (At the
+     * edge, the infra repo routes /actuator/** through the JWT authorizer, so
+     * even health is never anonymous from the internet.)
+     *
+     * <p>A probe is answered whatever else goes on. So a token that comes with
+     * it is not looked at, which could take the database or the signing keys,
+     * and its thread is no client's. {@link com.auditflow.common.health.PolledHealth} keeps it short.
+     */
+    @Bean
+    @Order(Ordered.HIGHEST_PRECEDENCE)
+    SecurityFilterChain probeChain(HttpSecurity http, AuthProperties props) throws Exception {
+        return shared(http, props)
+                .securityMatcher("/actuator/health", "/actuator/health/**")
+                .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
+                .build();
     }
 
     /**

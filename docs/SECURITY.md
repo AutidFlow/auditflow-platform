@@ -394,6 +394,9 @@ in the gateway alike. A request counts until its answer has left.
 | All customers and addresses together | 175, then 503 | 140, then 429 |
 | Free of all of these, for look-ups, short answers and the health probes | 25 | 20 |
 
+Enrichment and alerting serve nothing but health. The same valve closes all but 40 of the connections there whose
+body never ends, and keeps the other 160 threads for probes.
+
 So one customer who takes all that it can get leaves the others 50 threads in ingestion and 90
 in the gateway, and refused bodies cannot take any of them. `InFlight` is stricter for events:
 150 for everybody and 112 for one customer, counted in pieces of 64 KB. A service whose
@@ -401,8 +404,17 @@ settings leave the others nothing does not start.
 
 What else can wait in a thread:
 
-- A look-up of a credential or a grant, and a readiness probe, wait seconds at most, for the
-  database or for Kafka. A client cannot make them longer.
+- **A health probe waits for nothing.** It is not counted for anybody and gets no 429. A token that comes with
+  it is not looked at, and one with a body gets 400. Liveness needs neither the database nor Kafka. Readiness does, but `PolledHealth`
+  asks them every five seconds, and all requests get its last answer. After 20 seconds without a new one that is `DOWN`.
+- A look-up of a credential or a grant comes before the limit, because only then it is known whose
+  request it is. It waits for the database, normally for milliseconds. If the database is gone, each
+  takes up to 2 seconds in ingestion and 5 in the gateway, and up to 3 more in ingestion if a
+  connection hangs. The gateway also fetches signing keys that it does not know. A client cannot
+  make one look-up longer, but it can send many. **During such an outage** nobody can be served anyway, but about 125
+  requests per second with credentials in ingestion, or 40 in the gateway, hold every
+  thread. Liveness then waits for its turn too. Allow for that in the timeout and the number of failures after
+  which a task is replaced.
 - A coverage claim counts for its customer. One source has one at a time, so many
   sources can only fill the share of their customer. Of the two database connections
   for claims a customer uses one at a time. Its other claims wait up to two seconds and then get 503.
@@ -411,9 +423,9 @@ What else can wait in a thread:
 
 `SlowClientsTest` and `AcceptedLedgerTest` hold these threads through the real services.
 
-**This is left to the load balancer:** how many connections one address opens, and clients
-with many addresses or many customers together. They can fill the 175 or 140
-threads. Then others are refused until the slow requests end, and the task stays alive.
+**This is left to the load balancer:** how many connections one address opens, how many probes and
+look-ups it sends per second, and clients with many addresses or many customers together. They can fill the 175 or 140
+threads. Then others are refused until the slow requests end. Liveness is still answered, so the task stays alive.
 
 If no sample is available, or the last one is over ten seconds old, intake
 returns 429 for otherwise valid events. Check broker connectivity, group
