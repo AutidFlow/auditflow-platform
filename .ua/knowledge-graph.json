@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-28T00:38:17.000Z",
-    "gitCommitHash": "3ec21cd96abdebb1984292a15825eb320ab3b791"
+    "analyzedAt": "2026-12-28T01:39:20.000Z",
+    "gitCommitHash": "1812b0abd15d4f6b0518f1c70a136432c43aad9d"
   },
   "nodes": [
     {
@@ -330,7 +330,7 @@
       "type": "file",
       "name": "EnrollmentRegistry.java",
       "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/security/EnrollmentRegistry.java",
-      "summary": "Checks each source credential against the writable PostgreSQL primary. During rotation, both valid credentials resolve to the same customer and source for a limited time. Records accepted events and coverage for that source only, coverage over connections of its own.",
+      "summary": "Checks each source credential against the writable PostgreSQL primary. During rotation, both valid credentials resolve to the same customer and source for a limited time. Records accepted events and coverage for that source only, coverage over two connections of its own, of which a customer uses one at a time.",
       "tags": [
         "ingestion",
         "enrollment",
@@ -2104,7 +2104,7 @@
       "type": "file",
       "name": "AcceptedEventsTest.java",
       "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
-      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events, that a claim on another customer's record moves nothing and is not forgotten after a restore, that a loss recorded by hand can be repeated after one, and that a damaged record is in no report but that of the customer it was accepted from.",
+      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events, that a claim on another customer's record moves nothing and is not forgotten after a restore, that a loss recorded by hand can be repeated after one, that a lost log or a forgotten claim that nobody finds again concerns everybody, and that a damaged record is in no report but that of the customer it was accepted from.",
       "tags": [
         "test",
         "coverage",
