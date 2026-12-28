@@ -141,6 +141,7 @@ class SourceEnrollmentTest {
         String independent = json(event("common", "beta"));
         try (var first = replica(); var second = replica(); var db = owner(); var sql = db.createStatement()) {
             List<Integer> ports = List.of(port(first), port(second));
+            Map<TopicPartition, Long> before = ends();
             for (int port : ports) {
                 HttpSource original = new HttpSource(port, old);
                 assertThat(original.post(EVENTS, good).statusCode()).isEqualTo(202);
@@ -210,7 +211,34 @@ class SourceEnrollmentTest {
                 firstDecision(ports.indexOf(port), "recovery", restored,
                         new HttpSource(port, beta).post(EVENTS, independent).statusCode(), 202);
             }
-            assertEvidence();
+            assertEvidence(before);
+        }
+    }
+
+    /** With the threads and limits of production, and more requests than either. */
+    @Test
+    void tokensOnOtherPathsAreNotLookedUpAndCostNoOtherCustomerAnything() throws SQLException {
+        String beta = issue("other", 0);
+        try (var app = replica(new String[0]); var db = owner(); var sql = db.createStatement()) {
+            HttpSource nobody = new HttpSource(port(app), "af1_" + "0".repeat(64));
+            HttpSource source = new HttpSource(port(app), beta);
+            List<String> paths = List.of("/x", "/actuator", "/actuator/health/other", "//api/v1/events", "/%61piary");
+            db.setAutoCommit(false);
+            // Whoever looks a token up now has to wait
+            sql.execute("LOCK TABLE ingestion_credentials IN ACCESS EXCLUSIVE MODE");
+            List<CompletableFuture<HttpResponse<String>>> flood = new ArrayList<>();
+            for (int i = 0; i < 1_000; i++) {
+                flood.add(nobody.send(nobody.request(paths.get(i % paths.size())).GET()));
+            }
+            assertThat(new HttpSource(port(app), null).get("/actuator/health/liveness").statusCode()).isEqualTo(200);
+            assertThat(flood).allSatisfy(answer -> assertThat(answer.join().statusCode()).isEqualTo(404));
+            for (String path : paths) {
+                assertThat(source.get(path).statusCode()).as(path).isEqualTo(404);
+                assertThat(new HttpSource(port(app), null).get(path).statusCode()).as(path).isEqualTo(401);
+            }
+            db.rollback();
+            assertThat(source.post(EVENTS, json(event("undisturbed", "beta"))).statusCode()).isEqualTo(202);
+            assertThat(nobody.post(EVENTS, json(event("undisturbed", "beta"))).statusCode()).isEqualTo(401);
         }
     }
 
@@ -439,16 +467,26 @@ class SourceEnrollmentTest {
                 .header("X-Audit-Customer", "acme");
     }
 
-    private static void assertEvidence() {
+    private static KafkaConsumer<String, String> consumer() {
+        return new KafkaConsumer<>(Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers()),
+                new StringDeserializer(), new StringDeserializer());
+    }
+
+    private static Map<TopicPartition, Long> ends() {
+        try (var consumer = consumer()) {
+            return consumer.endOffsets(consumer.partitionsFor("audit-events").stream()
+                    .map(p -> new TopicPartition(p.topic(), p.partition())).toList());
+        }
+    }
+
+    /** Everything that arrived since, and nothing else. */
+    private static void assertEvidence(Map<TopicPartition, Long> since) {
         List<String> received = new ArrayList<>();
-        try (var consumer = new KafkaConsumer<>(Map.of(ConsumerConfig.BOOTSTRAP_SERVERS_CONFIG, KAFKA.getBootstrapServers()),
-                new StringDeserializer(), new StringDeserializer())) {
-            List<TopicPartition> partitions = consumer.partitionsFor("audit-events").stream()
-                    .map(p -> new TopicPartition(p.topic(), p.partition())).toList();
-            consumer.assign(partitions);
-            consumer.seekToBeginning(partitions);
-            var end = consumer.endOffsets(partitions);
-            while (partitions.stream().anyMatch(p -> consumer.position(p) < end.get(p))) {
+        try (var consumer = consumer()) {
+            consumer.assign(since.keySet());
+            since.forEach(consumer::seek);
+            var end = consumer.endOffsets(since.keySet());
+            while (since.keySet().stream().anyMatch(p -> consumer.position(p) < end.get(p))) {
                 consumer.poll(Duration.ofMillis(200)).forEach(record -> {
                     assertThat(record.value()).doesNotContain("excluded-secret", "rawLog");
                     AuditEvent event = AuditJson.mapper().readValue(record.value(), AuditEvent.class);

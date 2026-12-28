@@ -22,7 +22,7 @@ class RateLimitFilterTest {
     private static RateLimitFilter filter(boolean enabled, double perSecond, long burst,
                                           int maxClients, String clientIpHeader) {
         return new RateLimitFilter(new RateLimitSettings(
-                enabled, perSecond, burst, maxClients, clientIpHeader, "/api/"));
+                enabled, perSecond, burst, maxClients, clientIpHeader));
     }
 
     private static MockHttpServletRequest request(String uri, String ip) {

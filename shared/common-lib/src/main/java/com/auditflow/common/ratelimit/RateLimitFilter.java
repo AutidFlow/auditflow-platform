@@ -42,8 +42,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !settings.enabled()
-                || !RequestPaths.decoded(request).startsWith(settings.pathPrefix());
+        return !settings.enabled() || !RequestPaths.isApi(RequestPaths.decoded(request));
     }
 
     @Override

@@ -17,6 +17,7 @@ and follow a `POST /api/v1/events`.
 1. `RequestThreads` limits how many threads one customer and refused bodies can keep.
    `PolledHealth` answers the health probes without asking Kafka or the database each time.
    `SecurityConfig` installs the shared IP rate limiter ahead of `IngestTokenFilter`.
+   Both cover the API paths of `RequestPaths.isApi`. No token is looked up elsewhere.
    `EnrollmentRegistry` checks the primary for a current customer and source
    binding. Only an explicit synthetic local profile uses `TenantTokens`.
 2. [EventIngestionController](../services/ingestion-service/src/main/java/com/auditflow/ingestion/api/EventIngestionController.java)

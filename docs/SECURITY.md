@@ -408,14 +408,22 @@ What else can wait in a thread:
 - **A health probe waits for nothing.** It is not counted for anybody and gets no 429. A token that comes with
   it is not looked at, and one with a body gets 400. Liveness needs neither the database nor Kafka. Readiness does, but `PolledHealth`
   asks them every five seconds, and all requests get its last answer. After 20 seconds without a new one that is `DOWN`.
-- A look-up of a credential or a grant comes before the limit, because only then it is known whose
-  request it is. It waits for the database, normally for milliseconds. If the database is gone, each
+- A look-up of a credential or a grant comes before the limits in this table, because only then it is known
+  whose request it is. But it comes after the request limit of its address, however the path is spelled: 200 per second in
+  ingestion after a burst of 500, and 20 in the gateway after a burst of 40. Outside `/api/` no credential is looked up.
+  Ingestion answers 404 there if a token came along and 401 if not. The gateway serves the files of the console without
+  counting them for the request limit, and answers 401 for what is closed, also to somebody who is signed in.
+- That look-up waits for the database, normally for milliseconds. If the database is gone, each
   takes up to 2 seconds in ingestion and 5 in the gateway, and up to 3 more in ingestion if a
-  connection hangs. The gateway also fetches signing keys that it does not know. A client cannot
-  make one look-up longer, but it can send many. **During such an outage** nobody can be served anyway, but about 125
-  requests per second with credentials in ingestion, or 40 in the gateway, hold every
-  thread. Liveness then waits for its turn too. Allow for that in the timeout and the number of failures after
-  which a task is replaced.
+  connection hangs. **During such an outage** nobody can be served anyway, but about 125
+  requests per second with credentials in ingestion, which one address may send, or 40 with valid tokens in
+  the gateway, which takes two, hold every thread. Liveness then waits for its turn too. Allow for that in the
+  timeout and the number of failures after which a task is replaced.
+- The gateway fetches the signing keys when a token names one that it does not know. Anybody can send such a token. If
+  the identity provider does not answer, a request waits 2 seconds for the fetch of another one, and its own fetch
+  gives up after 1 second without a connection and 2 without data. So it takes 5 seconds at most, and
+  one address holds 40 + 5 × 20 = 140 of the 200 threads at most. Tokens with a key that is cached, for five minutes, do not wait.
+  Finding the address of the provider in DNS has no limit here.
 - A coverage claim counts for its customer. One source has one at a time, so many
   sources can only fill the share of their customer. Of the two database connections
   for claims a customer uses one at a time. Its other claims wait up to two seconds and then get 503.
@@ -424,9 +432,11 @@ What else can wait in a thread:
 
 `SlowClientsTest` and `AcceptedLedgerTest` hold these threads through the real services.
 
-**This is left to the load balancer:** how many connections one address opens, how many probes and
-look-ups it sends per second, and clients with many addresses or many customers together. They can fill the 175 or 140
-threads. Then others are refused until the slow requests end. Liveness is still answered, so the task stays alive.
+**This is left to the load balancer:** how many connections one address opens, how many
+probes it sends per second, and clients with many addresses or many customers together. With slow bodies and answers they can
+fill the 175 or 140 threads. Then others are refused until the slow requests end. Liveness is still answered, so the task
+stays alive. With look-ups that wait they can hold **every** thread, and then liveness waits too: two addresses are
+enough while the identity provider does not answer.
 
 If no sample is available, or the last one is over ten seconds old, intake
 returns 429 for otherwise valid events. Check broker connectivity, group

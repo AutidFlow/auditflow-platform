@@ -29,16 +29,23 @@ final class TestJwks {
     static final String CLIENT_ID = "1example23456789";
 
     private static final RSAKey KEY;
+    /** Not in what {@link #JWKS_URI} answers. */
+    private static final RSAKey UNKNOWN_KEY;
+    /** What a pool publishes that has rotated to the unknown key. */
+    static final String ROTATED_KEYS;
     private static final HttpServer SERVER;
     static final String JWKS_URI;
+    static final String KEYS;
 
     static {
         try {
             KEY = new RSAKeyGenerator(2048).keyID("test-key-1").generate();
-            String jwks = new JWKSet(KEY.toPublicJWK()).toString();
+            UNKNOWN_KEY = new RSAKeyGenerator(2048).keyID("not-in-jwks").generate();
+            ROTATED_KEYS = new JWKSet(List.of(KEY.toPublicJWK(), UNKNOWN_KEY.toPublicJWK())).toString();
+            KEYS = new JWKSet(KEY.toPublicJWK()).toString();
             SERVER = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             SERVER.createContext("/.well-known/jwks.json", exchange -> {
-                byte[] body = jwks.getBytes(StandardCharsets.UTF_8);
+                byte[] body = KEYS.getBytes(StandardCharsets.UTF_8);
                 exchange.getResponseHeaders().add("Content-Type", "application/json");
                 exchange.sendResponseHeaders(200, body.length);
                 exchange.getResponseBody().write(body);
@@ -70,22 +77,18 @@ final class TestJwks {
     }
 
     static String sign(JWTClaimsSet claims) {
-        try {
-            SignedJWT jwt = new SignedJWT(
-                    new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(KEY.getKeyID()).build(), claims);
-            jwt.sign(new RSASSASigner(KEY.toPrivateKey()));
-            return jwt.serialize();
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
+        return sign(claims, KEY);
     }
 
     static String signWithUnknownKey(JWTClaimsSet claims) {
+        return sign(claims, UNKNOWN_KEY);
+    }
+
+    private static String sign(JWTClaimsSet claims, RSAKey key) {
         try {
-            RSAKey rogue = new RSAKeyGenerator(2048).keyID("not-in-jwks").generate();
             SignedJWT jwt = new SignedJWT(
-                    new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(rogue.getKeyID()).build(), claims);
-            jwt.sign(new RSASSASigner(rogue.toPrivateKey()));
+                    new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.getKeyID()).build(), claims);
+            jwt.sign(new RSASSASigner(key.toPrivateKey()));
             return jwt.serialize();
         } catch (Exception e) {
             throw new IllegalStateException(e);

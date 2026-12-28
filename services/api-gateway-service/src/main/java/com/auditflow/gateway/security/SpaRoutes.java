@@ -29,7 +29,7 @@ public final class SpaRoutes {
             return false;
         }
         String path = decodedPath.startsWith("/") ? decodedPath : "/" + decodedPath;
-        if (path.equals("/api") || path.startsWith("/api/")) {
+        if (RequestPaths.isApi(path)) {
             return false;
         }
         if (path.equals("/actuator") || path.startsWith("/actuator/")) {

@@ -1,6 +1,11 @@
 package com.auditflow.gateway.security;
 
+import com.auditflow.common.web.RequestPaths;
 import com.auditflow.gateway.security.RateLimitConfig.GatewayRateLimitProperties;
+import com.nimbusds.jose.jwk.source.JWKSource;
+import com.nimbusds.jose.jwk.source.JWKSourceBuilder;
+import com.nimbusds.jose.proc.SecurityContext;
+import com.nimbusds.jose.util.DefaultResourceRetriever;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
@@ -23,6 +28,8 @@ import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.oauth2.server.resource.web.BearerTokenResolver;
+import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
@@ -32,6 +39,8 @@ import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWrite
 import org.springframework.security.web.util.matcher.AnyRequestMatcher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
 
+import java.net.MalformedURLException;
+import java.net.URL;
 import java.time.Duration;
 import java.util.Arrays;
 
@@ -161,11 +170,17 @@ public class SecurityConfig {
     static class Enforced {
 
         @Bean
-        JwtDecoder cognitoJwtDecoder(AuthProperties props, Environment environment) {
+        JwtDecoder cognitoJwtDecoder(AuthProperties props, Environment environment) throws MalformedURLException {
             props.requireComplete(onlyProfile(environment, "test"));
             // Keys are fetched from the pool's JWKS endpoint on first use and
             // cached; an unknown kid triggers one refresh (key rotation).
-            NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(props.resolvedJwkSetUri()).build();
+            // While one request does that, others with an unknown kid wait. If nothing answers, it all takes five
+            // seconds at most, so the request limit keeps one address from holding every thread.
+            JWKSource<SecurityContext> keys = JWKSourceBuilder.<SecurityContext>create(new URL(props.resolvedJwkSetUri()),
+                            new DefaultResourceRetriever(1_000, 2_000, JWKSourceBuilder.DEFAULT_HTTP_SIZE_LIMIT))
+                    .cache(JWKSourceBuilder.DEFAULT_CACHE_TIME_TO_LIVE, 2_000)
+                    .refreshAheadCache(false).rateLimited(false).build();
+            NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSource(keys).build();
             decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
                     JwtValidators.createDefaultWithIssuer(props.issuerUri()),
                     new CognitoTokenValidator(props.clientId())));
@@ -179,6 +194,7 @@ public class SecurityConfig {
                     props.issuerUri(), props.clientId());
             JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
             converter.setJwtGrantedAuthoritiesConverter(new CognitoGroupsConverter());
+            BearerTokenResolver tokens = new DefaultBearerTokenResolver();
             return shared(http, props)
                     .headers(SecurityConfig::alwaysHttps)
                     .addFilterBefore(new BearerBoundary(), BearerTokenAuthenticationFilter.class)
@@ -186,6 +202,9 @@ public class SecurityConfig {
                     .addFilterBefore(new ClientFilter(limits), AnonymousAuthenticationFilter.class)
                     .authorizeHttpRequests(auth -> authorize(auth, true))
                     .oauth2ResourceServer(rs -> rs
+                            // Only the API needs an identity, and only there the request limit counts the look-ups
+                            .bearerTokenResolver(request ->
+                                    RequestPaths.isApi(RequestPaths.decoded(request)) ? tokens.resolve(request) : null)
                             .jwt(jwt -> jwt.jwtAuthenticationConverter(converter))
                             .authenticationEntryPoint(JsonAuthErrors.bearerEntryPoint())
                             .accessDeniedHandler(JsonAuthErrors.accessDeniedHandler()))

@@ -23,4 +23,12 @@ public final class RequestPaths {
         }
         return path.toString();
     }
+
+    /**
+     * Whether a {@link #decoded} path is one of the API. Credentials are looked up only there, and
+     * the request limit counts exactly these, so no look-up gets past the limit.
+     */
+    public static boolean isApi(String decodedPath) {
+        return decodedPath.equals("/api") || decodedPath.startsWith("/api/");
+    }
 }

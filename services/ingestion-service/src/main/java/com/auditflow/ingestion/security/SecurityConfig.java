@@ -16,7 +16,8 @@ import org.springframework.core.env.Environment;
 /**
  * What a request passes before any controller sees it, in this order: the
  * request limit of its address, then its token. The limit is first so that
- * guessing tokens is limited too.
+ * guessing tokens is limited too. Both are about the API only: elsewhere no
+ * token is looked up.
  */
 @Configuration
 @EnableConfigurationProperties(SecurityConfig.RateLimitProperties.class)
@@ -52,7 +53,7 @@ public class SecurityConfig {
     FilterRegistrationBean<RateLimitFilter> rateLimitFilter(RateLimitProperties limits) {
         FilterRegistrationBean<RateLimitFilter> registration = new FilterRegistrationBean<>(
                 new RateLimitFilter(new RateLimitSettings(limits.enabled(), limits.requestsPerSecond(), limits.burst(),
-                        limits.maxTrackedSources(), limits.clientIpHeader(), "/api/")));
+                        limits.maxTrackedSources(), limits.clientIpHeader())));
         registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
         return registration;
     }
