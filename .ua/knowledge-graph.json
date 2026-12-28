@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-27T17:01:05.000Z",
-    "gitCommitHash": "d85ac6c9c63360622c8b4088a4d301309e6ad6c2"
+    "analyzedAt": "2026-12-28T00:38:17.000Z",
+    "gitCommitHash": "3ec21cd96abdebb1984292a15825eb320ab3b791"
   },
   "nodes": [
     {
@@ -2041,7 +2041,7 @@
       "type": "file",
       "name": "RECOVERY.md",
       "filePath": "docs/RECOVERY.md",
-      "summary": "Gives the rollout order and a runbook per drill, with what customers notice and what cannot be recovered.",
+      "summary": "Gives the rollout order and a runbook per drill, with what to save apart from the database, what customers notice and what cannot be recovered.",
       "tags": [
         "recovery",
         "runbook"
@@ -2104,7 +2104,7 @@
       "type": "file",
       "name": "AcceptedEventsTest.java",
       "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
-      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events, that a claim on another customer's record moves nothing and is not forgotten after a restore, and that a damaged record is in no report but that of the customer it was accepted from.",
+      "summary": "Checks with the restricted logins that a customer learns only of its own pending and lost events, that a claim on another customer's record moves nothing and is not forgotten after a restore, that a loss recorded by hand can be repeated after one, and that a damaged record is in no report but that of the customer it was accepted from.",
       "tags": [
         "test",
         "coverage",
@@ -2161,6 +2161,46 @@
         "sql"
       ],
       "complexity": "simple"
+    },
+    {
+      "id": "file:shared/common-lib/src/main/java/com/auditflow/common/web/RequestThreads.java",
+      "type": "file",
+      "name": "RequestThreads.java",
+      "filePath": "shared/common-lib/src/main/java/com/auditflow/common/web/RequestThreads.java",
+      "summary": "Counts the threads that each client and all refused bodies hold until their answer has left, so that a slow client cannot take those of other customers.",
+      "tags": [
+        "common",
+        "http",
+        "limits",
+        "isolation"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/security/ClientFilter.java",
+      "type": "file",
+      "name": "ClientFilter.java",
+      "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/security/ClientFilter.java",
+      "summary": "Counts each gateway request for its customer, or for its address if nobody is signed in, and answers 429 beyond their share of the threads.",
+      "tags": [
+        "gateway",
+        "limits",
+        "isolation"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/security/SlowClientsTest.java",
+      "type": "file",
+      "name": "SlowClientsTest.java",
+      "filePath": "services/api-gateway-service/src/test/java/com/auditflow/gateway/security/SlowClientsTest.java",
+      "summary": "Holds the gateway's threads with bodies that never end and answers that nobody reads, and checks that another customer is still served.",
+      "tags": [
+        "test",
+        "gateway",
+        "isolation"
+      ],
+      "complexity": "moderate"
     }
   ],
   "edges": [
@@ -4859,6 +4899,38 @@
       "description": "Describe the period of the page and any break before it.",
       "direction": "forward",
       "weight": 0.9
+    },
+    {
+      "source": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/security/SecurityConfig.java",
+      "target": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/security/ClientFilter.java",
+      "type": "middleware",
+      "description": "Count the request for its customer or address once the identity is known.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/security/ClientFilter.java",
+      "target": "file:shared/common-lib/src/main/java/com/auditflow/common/web/RequestThreads.java",
+      "type": "calls",
+      "description": "Hold a thread for this client until the answer has left.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:shared/common-lib/src/main/java/com/auditflow/common/web/RequestThreads.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/api/EventIngestionController.java",
+      "type": "middleware",
+      "description": "Limit the threads that one customer and refused bodies keep in intake.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:shared/common-lib/src/main/java/com/auditflow/common/web/RequestThreads.java",
+      "target": "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/security/SlowClientsTest.java",
+      "type": "tested_by",
+      "description": "The running gateway is attacked from many connections.",
+      "direction": "forward",
+      "weight": 0.7
     }
   ],
   "layers": [
@@ -4882,7 +4954,8 @@
         "config:shared/common-lib/src/main/resources/compliance/controls.json",
         "file:shared/common-lib/src/main/java/com/auditflow/common/json/EvidenceJson.java",
         "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/AuditDeadLetters.java",
-        "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/TopicAdmin.java"
+        "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/TopicAdmin.java",
+        "file:shared/common-lib/src/main/java/com/auditflow/common/web/RequestThreads.java"
       ]
     },
     {
@@ -5035,7 +5108,9 @@
         "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/TextLayout.java",
         "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/controllers/ReportCoverageTest.java",
         "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/data/AcceptedEventsTest.java",
-        "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/CsvLayout.java"
+        "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/reports/CsvLayout.java",
+        "file:services/api-gateway-service/src/main/java/com/auditflow/gateway/security/ClientFilter.java",
+        "file:services/api-gateway-service/src/test/java/com/auditflow/gateway/security/SlowClientsTest.java"
       ]
     },
     {

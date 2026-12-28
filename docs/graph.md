@@ -5,7 +5,7 @@ follow a single event. Stop ten covers [the stress test](../docker/stress/README
 Stop eleven follows backpressure from Kafka lag through the partition queue
 to a client retry, then shows why a smaller batch needs new evidence.
 Stop twelve covers what a report can prove and [the recovery drills](RECOVERY.md).
-[The graph](../.ua/knowledge-graph.json) contains 165 selected files, 337
+[The graph](../.ua/knowledge-graph.json) contains 168 selected files, 341
 directed relationships and ten layers. A `publishes` edge between two
 Java files represents a Kafka handoff. A database edge points to the
 migration that defines the relevant storage.
