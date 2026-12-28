@@ -243,8 +243,8 @@ does not carry. These are the steps that concern publication:
    The worker then reads everything that is retained, as on that first start.
 3. As the owner run `SELECT forget_ledger();`. The restored ledger does not
    know what was accepted after the backup, so it must not claim to. Everybody then
-   hears of a record from before the next entry of intake that expired, or that
-   has no entry and cannot be read, and of a damaged one that was set aside shortly
+   hears of a record from before the next entry of intake that expired or
+   cannot be read, and of a damaged one that was set aside shortly
    before the backup, because an entry for it may be missing. [Nobody is named](RECOVERY.md#damaged-records).
 4. List the evidence objects written after the backup. Their upload receipts
    are gone. Verify each object as described above and record its receipt

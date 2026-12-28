@@ -362,7 +362,13 @@ show one customer the line of another.
    who claimed it. The restore has then forgotten the dispute. So each receipt of a damaged
    record from the last hour before `processing_confirmed.through` in the backup, or
    later, becomes `OWNER_UNKNOWN` here, whether it names a customer or not. The entry names
-   nobody. Intake begins a new ledger when it opens.
+   nobody.
+
+   A damaged record that enrichment had not read yet at the time of the backup becomes
+   `OWNER_UNKNOWN` when it is read, even if the ledger still has a claim on it.
+   Its receipt goes to the only customer whose claim is left, but others can have claimed it
+   after the backup. Intake begins a new ledger when it opens. That one covers only what is accepted
+   from then on, so it does not matter whether enrichment has read the old records by then.
 10. Start enrichment. Its stored positions are behind the consumer group, so it
     goes back by itself. Never reset its group. **Keep the gateway closed until
     all three hold.** The ledger of accepted events is as old as the backup, so
@@ -482,7 +488,7 @@ and source, and only their report changes. **Nothing else names a customer.** Th
 key of the record can be damaged like the rest, so it proves nothing, even if it is
 a valid customer ID.
 
-**Without an entry it matters whether the ledger reaches back to the record.**
+**It matters whether the ledger reaches back to the record.**
 `ledger_starts` has the first position on record in each partition.
 
 - From there on, no entry normally means that intake told nobody that this record
@@ -503,6 +509,11 @@ a valid customer ID.
   [damaged records that were set aside shortly before the backup](#5-database-lost-restore-from-a-backup),
   although the ledger did reach back to them. Nothing takes the notice back, also
   not when the owner is found.
+- **An entry before that position does not settle it.** The receipt goes to its customer if it is the only
+  one, but everybody gets the notice too, because a restore can have forgotten another claim. The one
+  exception needs no restore. When a ledger begins, two requests can finish in the other order, so an entry can
+  be just below the first position. If the broker got the record within a minute of the beginning, only its
+  customer hears of it.
 
 A receipt that is already there keeps its customer when the record is read again.
 

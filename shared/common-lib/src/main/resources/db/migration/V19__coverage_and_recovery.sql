@@ -362,12 +362,15 @@ ALTER TABLE ${flyway:defaultSchema}.accepted_batches ENABLE ROW LEVEL SECURITY;
 -- No later claim lowers the position: one customer's credential would then take
 -- the notice of a loss away from all the others. Only a log that starts over does,
 -- if the ledger was kept before that. Passed says that storage has reached it.
+-- Requests can finish in another order than their records have, so an entry from
+-- the minute in which the ledger began can be below it.
 CREATE TABLE ${flyway:defaultSchema}.ledger_starts (
     topic varchar(249) NOT NULL,
     topic_id varchar(22) NOT NULL,
     partition integer NOT NULL,
     ledgered_from bigint NOT NULL,
     passed boolean NOT NULL DEFAULT false,
+    begun_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     PRIMARY KEY (topic, topic_id, partition)
 );
 REVOKE ALL ON ${flyway:defaultSchema}.ledger_starts FROM PUBLIC;
@@ -557,8 +560,9 @@ END $$;
 -- the record can be damaged like the rest. If the ledger reaches back to the position and
 -- has no entry, intake told nobody that the record was accepted, or is about to write
 -- the entry, which then gets the receipt when it is settled. Where the ledger does not
--- reach, the record can be anybody's, so everybody hears of it. sent_at is the broker's
--- time of the record, if it has one.
+-- reach, another customer can have claimed the record too, however many claims are left:
+-- a restore forgets those that are newer than the backup. So everybody hears of it. sent_at
+-- is the broker's time of the record, if it has one.
 CREATE FUNCTION ${flyway:defaultSchema}.owner_of_damaged(
     from_topic text, from_topic_id text, from_partition integer, at_offset bigint, sent_at timestamptz
 ) RETURNS TABLE (customer_id varchar, source_id varchar, occurred_at timestamptz)
@@ -567,6 +571,7 @@ LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     claimants bigint;
     reached boolean;
+    beginning boolean;
 BEGIN
     -- A record that is read again keeps the receipt it has. A log that was lost can
     -- have kept it, although the ledger has settled its entry since.
@@ -586,8 +591,10 @@ BEGIN
     SELECT count(DISTINCT b.customer_id), min(b.customer_id), min(b.source_id),
            CASE WHEN min(b.earliest) = max(b.latest) THEN min(b.earliest) END,
            EXISTS (SELECT FROM ${flyway:defaultSchema}.ledger_starts l WHERE l.topic = from_topic AND l.topic_id = from_topic_id
-                   AND l.partition = from_partition AND l.ledgered_from <= at_offset)
-      INTO claimants, customer_id, source_id, occurred_at, reached
+                   AND l.partition = from_partition AND l.ledgered_from <= at_offset),
+           EXISTS (SELECT FROM ${flyway:defaultSchema}.ledger_starts l WHERE l.topic = from_topic AND l.topic_id = from_topic_id
+                   AND l.partition = from_partition AND l.begun_at - sent_at BETWEEN interval '-1 minute' AND interval '1 minute')
+      INTO claimants, customer_id, source_id, occurred_at, reached, beginning
       FROM ${flyway:defaultSchema}.accepted_batches b
      WHERE b.topic = from_topic AND b.topic_id = from_topic_id AND b.partition = from_partition AND NOT b.lost
        AND b.last_offset >= at_offset AND at_offset = ANY (b.offsets);
@@ -595,7 +602,8 @@ BEGIN
         customer_id := NULL;
         source_id := NULL;
         occurred_at := NULL;
-    ELSIF claimants = 0 AND NOT reached THEN
+    END IF;
+    IF NOT reached AND (claimants = 0 OR NOT beginning) THEN
         PERFORM ${flyway:defaultSchema}.note_interruption(least(sent_at, clock_timestamp()), 'OWNER_UNKNOWN');
     END IF;
     RETURN NEXT;

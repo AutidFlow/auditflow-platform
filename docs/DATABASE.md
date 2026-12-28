@@ -219,7 +219,8 @@ before and alerts one less, but the new ones hold the ID too. For events they to
 - `ledger_starts` has the first position on record in each partition of a raw
   topic. From there on `accepted_batches` names everybody who lost something, and
   a position without a row is stored, or was accepted from nobody, or intake is about to
-  write the row. Before that it can be anybody's.
+  write the row. Before that it can be anybody's, even if there is a row: a restore can have forgotten another one.
+  Only a row for a record from the minute in which the ledger began (`begun_at`) counts there.
   The first entry of a partition sets it, and no later one lowers it. Only
   `accept_lost_log` does, if the ledger was already kept when the log was lost.
   `passed` says that storage has got that far.

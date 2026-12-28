@@ -444,13 +444,29 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(interruptions()).as("the same day again").isEqualTo(told);
 
         jdbc.update("DELETE FROM ledger_starts");
+        jdbc.update("DELETE FROM processing_interruptions");
         assertThat(ownerOf(TOPIC, 5)).as("a restored ledger still has the entries it has").startsWith("first shop-first");
-        assertThat(interruptions()).isEqualTo(told);
+        assertThat(interruptions()).as("and not what came after them").isEqualTo(told);
         for (String sentAt : new String[]{null, Instant.now().plusSeconds(86_400).toString()}) {
             jdbc.update("DELETE FROM processing_interruptions");
             assertThat(ownerOf(TOPIC, 6, sentAt)).isEqualTo("- - -");
             assertThat(interruptions()).as("sent at " + sentAt).containsExactly("OWNER_UNKNOWN " + jdbc.queryForObject(
                     "SELECT date_trunc('day', now() + interval '5 minutes', 'UTC') + interval '24 hours'", Timestamp.class).toInstant());
+        }
+    }
+
+    /** Two requests can finish in the other order. That is no restore, so nobody else hears of the damage. */
+    @Test
+    void anEntryJustBelowTheVeryFirstOneIsStillOfARunningLedger() {
+        accept(source("first"), TOPIC, "{100}");
+        accept(source("second"), TOPIC, "{97}");
+        assertThat(ownerOf(TOPIC, 97, Instant.now().minusSeconds(20).toString())).startsWith("second shop-second");
+        assertThat(interruptions()).isEmpty();
+
+        for (Instant sentAt : new Instant[]{null, Instant.now().minusSeconds(70), Instant.now().plusSeconds(70)}) {
+            jdbc.update("DELETE FROM processing_interruptions");
+            assertThat(ownerOf(TOPIC, 97, sentAt == null ? null : sentAt.toString())).startsWith("second shop-second");
+            assertThat(interruptions()).as("not sent when the ledger began: " + sentAt).hasSize(1);
         }
     }
 
@@ -831,6 +847,36 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         jdbc.execute("SELECT forget_ledger()");
         reports("INCOMPLETE interruption=1", "INCOMPLETE interruption=1");
         assertThat(report("third")).isEqualTo("INCOMPLETE setAside=1 interruption=1");
+    }
+
+    /**
+     * The backup has some of the claims on a record that nobody had read yet. The first customer's came after it.
+     * The ledger can have begun again before the record is read.
+     */
+    @ParameterizedTest
+    @CsvSource({"1, false", "1, true", "2, false", "2, true"})
+    void aClaimOnAnUnreadRecordThatTheRestoreForgotConcernsEverybody(int known, boolean begunAgain) throws Exception {
+        byte[] first = theLedgerIsKept();
+        byte[] third = covered("third");
+        accept(third, TOPIC, "{5}");
+        if (known == 2) {
+            accept(covered("fourth"), TOPIC, "{5}");
+        }
+        accept(first, TOPIC, "{5}");
+        jdbc.queryForObject("SELECT confirm_processing(clock_timestamp())", Timestamp.class);
+        reports("UNVERIFIED pending=1", "COMPLETE");
+        // The backup is from before that entry
+        jdbc.update("DELETE FROM accepted_batches WHERE customer_id = 'first'");
+
+        jdbc.execute("SELECT forget_ledger()");
+        if (begunAgain) {
+            accept(third, TOPIC, "{9}");
+        }
+        setAsideDamaged(5);
+        progress(TOPIC, 10);
+        sweep();
+        reports("INCOMPLETE interruption=1", "INCOMPLETE interruption=1");
+        assertThat(report("third")).isEqualTo(known == 1 ? "INCOMPLETE setAside=1 interruption=1" : "INCOMPLETE pending=1 interruption=1");
     }
 
     /** Under a worker that went on, the last confirmation says nothing about when the claim got lost. */
