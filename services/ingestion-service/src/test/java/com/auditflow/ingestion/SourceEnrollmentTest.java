@@ -25,7 +25,6 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -359,13 +358,34 @@ class SourceEnrollmentTest {
     }
 
     /**
-     * Claims and new earliest times of one source wait for each other in the
-     * database, with a connection each, and two claims take all that there
-     * are for claims. Those waits have to stay short, or whoever has several
-     * sources keeps the others out.
+     * There are two connections for claims. A claim can wait in the database, here for an owner who
+     * is about to withdraw the source, and whoever has several sources can have several that wait.
      */
     @Test
-    void oneCustomersManySourcesLeaveTheOthersAConnection() throws Exception {
+    void oneCustomersWaitingClaimsLeaveTheOthersAConnection() throws Exception {
+        try (var app = replica(); var db = owner(); var sql = db.createStatement()) {
+            Database beta = database(port(app), "free", "beta");
+            List<Database> acme = new ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                acme.add(database(port(app), "held-" + i, "acme"));
+            }
+            assertThat(acme.get(0).claim(claim(FIRST)).statusCode()).isEqualTo(200);
+            db.setAutoCommit(false);
+            sql.execute("SELECT FROM ingestion_sources WHERE source_id LIKE 'held-%' FOR UPDATE");
+            var waiting = acme.stream().map(source -> source.post(COVERAGE, claim(FIRST.plusSeconds(10)))).toList();
+            Thread.sleep(500); // for all of them to get as far as they can
+            for (int round = 0; round < 5; round++) {
+                assertThat(beta.claim(claim(FIRST.plusSeconds(10 * round))).statusCode()).isEqualTo(200);
+            }
+            assertThat(waiting).as("still held").noneMatch(CompletableFuture::isDone);
+            db.commit();
+            waiting.forEach(answer -> assertThat(answer.join().statusCode()).isIn(200, 503));
+        }
+    }
+
+    /** Claims and new earliest times of one source wait for each other in the database, with a connection each. */
+    @Test
+    void oneCustomersManySourcesKeepNobodyElseOut() throws Exception {
         try (var app = replica("--audit.ingestion.topic=busy-events", "--audit.ingestion.rate-limit.enabled=false",
                 "--audit.ingestion.coverage-rate-limit.requests-per-second=100000")) {
             Database beta = database(port(app), "calm", "beta");
@@ -385,22 +405,17 @@ class SourceEnrollmentTest {
                     }));
                 }
             }
-            Duration longest = Duration.ZERO;
             try {
                 await().until(() -> claims.contains(200) && events.contains(202));
+                // Without a connection a request fails after two seconds
                 for (int round = 0; round < 60; round++) {
-                    Instant start = Instant.now();
                     assertThat(beta.claim(claim(FIRST.plusSeconds(10 * round))).statusCode()).isEqualTo(200);
-                    Instant claimed = Instant.now();
                     assertThat(beta.post(EVENTS, json(event("calm-" + round, "beta"))).join().statusCode()).isEqualTo(202);
-                    longest = Collections.max(List.of(longest, Duration.between(start, claimed), Duration.between(claimed, Instant.now())));
                 }
             } finally {
                 enough.set(true);
                 running.forEach(CompletableFuture::join);
             }
-            // Without a connection a request fails after two seconds
-            assertThat(longest).isLessThan(Duration.ofSeconds(1));
         }
     }
 

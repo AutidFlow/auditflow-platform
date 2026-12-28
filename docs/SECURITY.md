@@ -401,7 +401,8 @@ What else can wait in a thread:
 - A look-up of a credential or a grant, and a readiness probe, wait seconds at most, for the
   database or for Kafka. A client cannot make them longer.
 - A coverage claim counts for its customer. One source has one at a time, so many
-  sources can only fill the share of their customer.
+  sources can only fill the share of their customer. Of the two database connections
+  for claims a customer uses one at a time. Its other claims wait up to two seconds and then get 503.
 - A small answer never waits. The connection holds all that it can ask for in one go.
 - Reports, summaries and dry runs have stricter limits of their own, `audit.database.heavy-requests`.
 

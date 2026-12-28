@@ -80,7 +80,7 @@ class EnrollmentController {
     @GetMapping("/api/v1/source/coverage")
     ResponseEntity<Coverage> coverage(@RequestAttribute(IngestTokenFilter.SOURCE_ATTRIBUTE) Source source,
                                       @RequestHeader(IngestTokenFilter.TOKEN_HEADER) String credential) {
-        return answer(source, () -> authority.confirmedThrough(credential));
+        return answer(source, () -> authority.confirmedThrough(source, credential));
     }
 
     @PostMapping(path = "/api/v1/source/coverage", consumes = MediaType.APPLICATION_JSON_VALUE)
@@ -89,7 +89,7 @@ class EnrollmentController {
                                     InputStream body) {
         return answer(source, () -> {
             Claim claim = read(body);
-            return authority.recordCoverage(credential, claim.from(), claim.to(), claim.reason());
+            return authority.recordCoverage(source, credential, claim.from(), claim.to(), claim.reason());
         });
     }
 

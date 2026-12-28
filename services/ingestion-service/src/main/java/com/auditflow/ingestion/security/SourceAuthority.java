@@ -16,14 +16,16 @@ public interface SourceAuthority extends AcceptedLedger.Registry, AutoCloseable 
 
     /**
      * How far the source that this credential proves has confirmed its log, or null when it never did.
+     * {@code source} only says whose turn it is. The database goes by the credential.
      * Synthetic local sources have no ledger, and every other failure is an exception.
      */
-    default @Nullable Instant confirmedThrough(String credential) throws SQLException {
+    default @Nullable Instant confirmedThrough(Source source, String credential) throws SQLException {
         throw new SQLException("No coverage ledger");
     }
 
     /** @return how far coverage reaches now */
-    default Instant recordCoverage(String credential, Instant from, Instant to, @Nullable String reason) throws SQLException {
+    default Instant recordCoverage(Source source, String credential, Instant from, Instant to,
+                                   @Nullable String reason) throws SQLException {
         throw new SQLException("No coverage ledger");
     }
 
