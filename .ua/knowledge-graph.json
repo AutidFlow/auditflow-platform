@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-28T01:39:20.000Z",
-    "gitCommitHash": "1812b0abd15d4f6b0518f1c70a136432c43aad9d"
+    "analyzedAt": "2026-12-28T03:07:53.000Z",
+    "gitCommitHash": "339f3fba4ef0a0a8a204e645e7038e9b301c4b1c"
   },
   "nodes": [
     {
@@ -1833,7 +1833,7 @@
       "type": "table",
       "name": "V19__coverage_and_recovery.sql",
       "filePath": "shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
-      "summary": "Adds source coverage spans, the private ledger of accepted events and where it begins, stored positions per topic ID, set-aside receipts, interruptions and the retention horizon, each behind row policies or functions. Replaces the indexes of the event and alert lists by ones that end with the ID, and the foreign key from alerts to rules by a check, so that deleting a rule leaves its alerts alone.",
+      "summary": "Adds source coverage spans, the private ledger of accepted events and where and when it begins, stored positions per topic ID, set-aside receipts, interruptions and the retention horizon, each behind row policies or functions. Replaces the indexes of the event and alert lists by ones that end with the ID, and the foreign key from alerts to rules by a check, so that deleting a rule leaves its alerts alone.",
       "tags": [
         "schema",
         "coverage",
@@ -2167,7 +2167,7 @@
       "type": "file",
       "name": "RequestThreads.java",
       "filePath": "shared/common-lib/src/main/java/com/auditflow/common/web/RequestThreads.java",
-      "summary": "Counts the threads that each client and all refused bodies hold until their answer has left, so that a slow client cannot take those of other customers.",
+      "summary": "Counts the threads that each client and all refused bodies hold until their answer has left, so that a slow client cannot take those of other customers. Turns health probes with a body away.",
       "tags": [
         "common",
         "http",
@@ -2181,7 +2181,7 @@
       "type": "file",
       "name": "ClientFilter.java",
       "filePath": "services/api-gateway-service/src/main/java/com/auditflow/gateway/security/ClientFilter.java",
-      "summary": "Counts each gateway request for its customer, or for its address if nobody is signed in, and answers 429 beyond their share of the threads.",
+      "summary": "Counts each gateway request except health probes for its customer, or for its address if nobody is signed in, and answers 429 beyond their share of the threads.",
       "tags": [
         "gateway",
         "limits",
