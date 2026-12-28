@@ -53,6 +53,6 @@ public class HealthConfig {
     @Bean
     static WebServerFactoryCustomizer<TomcatServletWebServerFactory> requestThreads(
             @Value("${server.tomcat.threads.max:200}") int threads) {
-        return tomcat -> new RequestThreads(threads, threads / 4, threads / 5, Duration.ofSeconds(20)).guard(tomcat);
+        return tomcat -> RequestThreads.healthOnly(threads).guard(tomcat);
     }
 }

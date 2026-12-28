@@ -394,8 +394,9 @@ in the gateway alike. A request counts until its answer has left.
 | All customers and addresses together | 175, then 503 | 140, then 429 |
 | Free of all of these, for look-ups, short answers and the health probes | 25 | 20 |
 
-Enrichment and alerting serve nothing but health. The same valve closes all but 40 of the connections there whose
-body never ends, and keeps the other 160 threads for probes.
+Enrichment and alerting serve nothing but health. The same valve refuses every request with a body there, whatever
+its path, before anything reads it. It closes all but 40 of the connections whose body never ends, and keeps the
+other 160 threads for probes.
 
 So one customer who takes all that it can get leaves the others 50 threads in ingestion and 90
 in the gateway, and refused bodies cannot take any of them. `InFlight` is stricter for events:

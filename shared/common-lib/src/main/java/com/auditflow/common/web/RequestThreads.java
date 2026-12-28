@@ -42,16 +42,27 @@ public final class RequestThreads extends ValveBase {
     private final int mostPerClient;
     private final int mostDropping;
     private final long bodyTimeout;
+    private final String withoutBody;
     private final AtomicInteger held = new AtomicInteger();
     private final AtomicInteger dropping = new AtomicInteger();
     private final Map<String, Integer> heldByClient = new ConcurrentHashMap<>();
 
     public RequestThreads(int threads, int mostPerClient, int mostDropping, Duration bodyTimeout) {
+        this(threads, mostPerClient, mostDropping, bodyTimeout, "/actuator");
+    }
+
+    /** For a port that serves health only. Nobody there counts a thread, so no request may bring a body. */
+    public static RequestThreads healthOnly(int threads) {
+        return new RequestThreads(threads, threads / 4, threads / 5, Duration.ofSeconds(20), "");
+    }
+
+    private RequestThreads(int threads, int mostPerClient, int mostDropping, Duration bodyTimeout, String withoutBody) {
         super(true);
         this.mostHeld = threads - tenth(threads) - mostDropping;
         this.mostPerClient = mostPerClient;
         this.mostDropping = mostDropping;
         this.bodyTimeout = bodyTimeout.toNanos();
+        this.withoutBody = withoutBody;
         if (mostPerClient < 1 || mostDropping < 1 || mostPerClient >= mostHeld) {
             throw new IllegalArgumentException("server.tomcat.threads.max is " + threads + ": that leaves no threads for"
                     + " other customers beside one client (" + mostPerClient + ") and refused bodies (" + mostDropping + ")");
@@ -98,7 +109,8 @@ public final class RequestThreads extends ValveBase {
     public void invoke(Request request, Response response) throws IOException, ServletException {
         request.setAttribute(THREADS, this);
         try {
-            if (request.getDecodedRequestURI().startsWith("/actuator/") && !isRead(request)) {
+            // Decoded and normalized, so no other spelling gets past this
+            if (request.getDecodedRequestURI().startsWith(withoutBody) && !isRead(request)) {
                 // Actuator reads the body of every request, and nobody counts the thread of a health probe
                 response.setStatus(400);
             } else {

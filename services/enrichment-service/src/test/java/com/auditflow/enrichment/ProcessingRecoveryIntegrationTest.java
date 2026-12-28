@@ -204,6 +204,22 @@ class ProcessingRecoveryIntegrationTest {
         assertThat(inspector.queryForList(unknown, Timestamp.class)).isEqualTo(told);
     }
 
+    /** It says whose it is, but intake accepts no such ID. So it is damaged too, and a restore can have forgotten another claim on it. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aRecordWithoutAUsableEventIdIsItsCustomersAndEverybodyHearsOfItIfTheLedgerDoesNotReachIt(boolean restored) {
+        inspector.update("DELETE FROM ledger_starts");
+        inspector.update("DELETE FROM processing_interruptions");
+        if (!restored) {
+            ledgerFrom(3, 0);
+        }
+        RecordMetadata sent = publish(record(3, event(customer, "i".repeat(70)).sourceId("crm").build())).get(0);
+
+        await().untilAsserted(() -> assertThat(receipts(3, sent.offset())).containsExactly(receipt(sent, customer, null, "crm", T)));
+        assertThat(inspector.queryForList("SELECT to_at FROM processing_interruptions WHERE reason = 'OWNER_UNKNOWN'", Timestamp.class))
+                .isEqualTo(restored ? List.of(endOfDay(sent.timestamp())) : List.of());
+    }
+
     @Test
     void theLedgerIsEmptiedBehindTheWorkerAndNamesTheOwnerOfAnEarlierReceipt() {
         RecordMetadata sent = publish(raw(2, "no key", "damaged")).get(0);

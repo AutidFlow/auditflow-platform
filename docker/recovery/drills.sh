@@ -402,9 +402,6 @@ SQL
   # Intake is still closed, so this also covers what the restored ledger does not know
   wait_for_state 'events that a customer waits for' "NOT EXISTS (SELECT FROM accepted_batches)"
   wait_for_state 'publication drain' "NOT EXISTS (SELECT FROM event_publications WHERE acknowledged_at IS NULL)"
-  [[ $(scalar "earliest_event_at IS NULL FROM ingestion_sources WHERE source_id='api-before-load-02'") == t ]]
-  db -q -c 'DO $$ BEGIN PERFORM refresh_earliest_events(); END $$'
-  [[ $(scalar "earliest_event_at = '$quiet_at' FROM ingestion_sources WHERE source_id='api-before-load-02'") == t ]]
   [[ $(scalar 'count(*) FROM ledger_starts') == 0 ]] # Until intake opens
   # Nor which losses somebody has put on record since. Before anybody reads a report
   [[ $(scalar 'count(*) FROM accepted_batches') == 0 ]]
@@ -413,6 +410,10 @@ SQL
   db -q -c "INSERT INTO accepted_batches ($columns, lost)
     SELECT n.*, true FROM (TABLE noted EXCEPT SELECT $columns FROM accepted_batches WHERE lost) n; DROP TABLE noted"
   [[ $(scalar "string_agg(customer_id, ' ') FROM accepted_batches WHERE lost") == load-03 ]]
+  # Nor which sources sent events from before they were enrolled
+  [[ $(scalar "earliest_event_at IS NULL FROM ingestion_sources WHERE source_id='api-before-load-02'") == t ]]
+  db -q -c 'DO $$ BEGIN PERFORM refresh_earliest_events(); END $$'
+  [[ $(scalar "earliest_event_at = '$quiet_at' FROM ingestion_sources WHERE source_id='api-before-load-02'") == t ]]
   compose stop enrichment-service # Hold still for one comparison
   observe
   missing=$(loader drill.mjs alerts-missing)

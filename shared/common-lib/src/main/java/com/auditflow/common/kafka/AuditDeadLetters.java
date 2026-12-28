@@ -42,6 +42,8 @@ import java.util.function.Supplier;
  * <p>The receipt of a damaged record names no event. Only intake's ledger says whose the
  * record is, and it knows only the raw topic. Without its word the receipt goes to
  * nobody, which is for operators. The key can be damaged like the rest and proves nothing.
+ * A record that proves its customer but has no valid event ID is damaged too. The receipt goes to that
+ * customer, and the ledger says whether somebody else can have claimed the record.
  */
 public final class AuditDeadLetters {
 
@@ -96,7 +98,8 @@ public final class AuditDeadLetters {
         // Negative when the record has none
         String sentAt = record.timestamp() < 0 ? null : timeOrNull(Instant.ofEpochMilli(record.timestamp()));
         Owner owner = transaction.execute(status -> {
-            Owner found = proven == null ? ownerOfDamaged(record, from, sentAt)
+            Owner known = proven != null && Identifiers.isValid(proven.getEventId()) ? null : ownerOfDamaged(record, from, sentAt);
+            Owner found = proven == null ? known
                     : new Owner(proven.getCustomerId(), validOrNull(proven.getEventId()), validOrNull(proven.getSourceId()),
                             timeOrNull(proven.getTimestamp()));
             insertReceipt(record, from, sentAt, found, replayable == null ? null : EvidenceJson.sourceDigest(replayable));

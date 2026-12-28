@@ -216,7 +216,8 @@ is often no row left to mark as lost, and the report of that customer reads comp
     WHERE s.source_id = :'source' AND p.topic = 'audit-events' AND p.partition = :partition;
    ```
 
-   It must say `INSERT 0 1`.
+   It must say `INSERT 0 1`. Then run `SELECT refresh_earliest_events();`. An event from before its source was
+   enrolled makes that source answer for the time in between, and a restored database may not know that.
 4. If you cannot find out for certain whose events are missing, tell everybody. No report on
    a period that begins no later than the end of that UTC day is complete then, for any customer:
 
@@ -256,16 +257,16 @@ does not carry. These are the steps that concern publication:
 5. Start enrichment and watch `processing_confirmed.through` pass the time of
    the restore. Keep intake and the gateway closed until `accepted_batches` has no
    rows left except those marked `lost` or `disputed`. The restored ledger does not know what
-   was accepted after the backup. Then run `SELECT refresh_earliest_events();` as the
-   owner, before any report is read. Otherwise a source that sent events from before it
-   was enrolled is left out, and the report on that time can say complete without proof.
+   was accepted after the backup.
 6. With the gateway still closed, put every loss on record again that somebody recorded
    after the backup: lost events, interruptions, and what `accept_lost_log`,
    `accept_replaced_topic` and `give_disputed_record` found. Note an interruption for every
    time that the topic lost its log after the backup, because enrichment may not find that
    again. Then compare what the senders
    were told is accepted with what is stored, and [record what is
-   missing](#events-that-are-found-missing-later). Steps 11 and 12 of
+   missing](#events-that-are-found-missing-later). Last, run `SELECT refresh_earliest_events();` as the
+   owner, before any report is read. Otherwise a source that sent events from before it
+   was enrolled is left out, and the report on that time can say complete without proof. Steps 11 and 12 of
    [the runbook](RECOVERY.md#5-database-lost-restore-from-a-backup) say how.
 7. Move alerting back before starting it, as described below.
 8. Check `processing_interruptions` for records that had expired, and
@@ -286,7 +287,8 @@ SELECT note_interruption('<time of the failover>', 'OWNER_UNKNOWN');
 No report on a period that begins no later than the end of that UTC day is complete then, for
 any customer. Before you open either, do steps 5 and 6 above, and repeat the withdrawals,
 enrollments and refusals that the new primary lacks, as in steps 5 to 7 of
-[the runbook](RECOVERY.md#5-database-lost-restore-from-a-backup). Do steps 7 and 8 above too.
+[the runbook](RECOVERY.md#5-database-lost-restore-from-a-backup). Do steps 7 and 8 above too. Then take a
+new backup, and do not use one from before that.
 
 Alerting does not compare its position with the database. Its consumer group
 is past every event it handled after the backup, but those alerts and

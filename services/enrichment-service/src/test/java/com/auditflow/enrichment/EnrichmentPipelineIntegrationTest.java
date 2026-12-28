@@ -26,6 +26,8 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -634,15 +636,17 @@ class EnrichmentPipelineIntegrationTest {
     }
 
     /** Anybody who reaches the port can send these. Here there is nothing to take but the thread of the next probe. */
-    @Test
-    void probesThatNeverEndDoNotKeepTheNextOneWaiting() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"GET, /actuator/health/readiness, application/json", "POST, /actuator, multipart/form-data; boundary=b",
+            "POST, /x, multipart/form-data; boundary=b", "PUT, /x, application/x-www-form-urlencoded"})
+    void bodiesThatNeverEndDoNotKeepTheNextProbeWaiting(String method, String path, String type) throws Exception {
         List<Socket> open = new ArrayList<>();
         try {
             for (int i = 0; i < 300; i++) {
                 Socket socket = new Socket("localhost", port);
                 open.add(socket);
-                socket.getOutputStream().write(("GET /actuator/health/readiness HTTP/1.1\r\nHost: localhost\r\n"
-                        + "Content-Type: application/json\r\nContent-Length: 500\r\n\r\n{").getBytes(StandardCharsets.US_ASCII));
+                socket.getOutputStream().write((method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                        + "Content-Type: " + type + "\r\nContent-Length: 500\r\n\r\n{").getBytes(StandardCharsets.US_ASCII));
             }
             Thread.sleep(1_000);
             var liveness = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/actuator/health/liveness"))

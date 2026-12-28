@@ -99,7 +99,8 @@ class SlowClientsTest extends DatabaseTest {
 
     /** Nobody counts the probes, so they must not get the threads that way either. */
     @ParameterizedTest
-    @ValueSource(strings = {"/actuator/health/liveness", "/actuator/health/readiness"})
+    @ValueSource(strings = {"/actuator/health/liveness", "/actuator/health/readiness", "/actuator", "//actuator/health",
+            "/%61ctuator/health", "/actuator;a=b/health", "/x/..;/actuator/health"})
     void probesThatNeverEndDoNotKeepAnotherCustomerFromBeingServed(String probe) throws Exception {
         assertServedDuring(unfinished("GET", probe, ""), 1);
     }

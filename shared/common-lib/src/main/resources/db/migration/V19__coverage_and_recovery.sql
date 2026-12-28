@@ -376,6 +376,17 @@ CREATE TABLE ${flyway:defaultSchema}.ledger_starts (
 REVOKE ALL ON ${flyway:defaultSchema}.ledger_starts FROM PUBLIC;
 ALTER TABLE ${flyway:defaultSchema}.ledger_starts ENABLE ROW LEVEL SECURITY;
 
+-- The version of an event that lost its ID to another one is in no report. Say
+-- when it happened. A row from before this version has no time: it can belong to
+-- any period that began before it was recorded. The digest of its content says
+-- that a record that was set aside before is this version.
+ALTER TABLE ${flyway:defaultSchema}.event_conflicts ADD COLUMN occurred_at timestamptz, ADD COLUMN source_sha256 text;
+-- Everything that a report's count needs, for a customer and a period
+CREATE INDEX event_conflicts_period ON ${flyway:defaultSchema}.event_conflicts (customer_id, occurred_at, recorded_at)
+    INCLUDE (event_id, evidence_sha256);
+GRANT INSERT (occurred_at, source_sha256) ON ${flyway:defaultSchema}.event_conflicts TO auditflow_enrichment;
+ALTER POLICY capture ON ${flyway:defaultSchema}.event_conflicts WITH CHECK (occurred_at IS NOT NULL);
+
 -- A source can deliver what happened before it was enrolled. Empty: nothing did.
 ALTER TABLE ${flyway:defaultSchema}.ingestion_sources ADD COLUMN earliest_event_at timestamptz;
 
@@ -402,13 +413,18 @@ $$;
 
 -- For what intake accepted without this column, or what a restored backup has forgotten.
 -- What was set aside counts too: a replay stores it later and does not pass intake again.
+-- So do events that ended as a conflict or as lost.
 CREATE FUNCTION ${flyway:defaultSchema}.refresh_earliest_events()
 RETURNS void LANGUAGE sql SET search_path = pg_catalog, pg_temp AS $$
     UPDATE ${flyway:defaultSchema}.ingestion_sources s SET earliest_event_at = e.earliest
       FROM (SELECT customer_id, source_id, min(occurred_at) AS earliest
               FROM (SELECT customer_id, source_id, occurred_at FROM ${flyway:defaultSchema}.audit_events
                     UNION ALL
-                    SELECT customer_id, source_id, occurred_at FROM ${flyway:defaultSchema}.set_aside_events) known
+                    SELECT customer_id, source_id, occurred_at FROM ${flyway:defaultSchema}.set_aside_events
+                    UNION ALL
+                    SELECT customer_id, source_id, occurred_at FROM ${flyway:defaultSchema}.event_conflicts
+                    UNION ALL
+                    SELECT customer_id, source_id, earliest FROM ${flyway:defaultSchema}.accepted_batches) known
              GROUP BY customer_id, source_id) e
      WHERE e.customer_id = s.customer_id AND e.source_id = s.source_id
        AND e.earliest < least(s.enrolled_at, s.earliest_event_at)
@@ -897,17 +913,6 @@ BEGIN
         ON CONFLICT (singleton) DO UPDATE SET purged_before = greatest(h.purged_before, EXCLUDED.purged_before);
     RETURN removed;
 END $$;
-
--- The version of an event that lost its ID to another one is in no report. Say
--- when it happened. A row from before this version has no time: it can belong to
--- any period that began before it was recorded. The digest of its content says
--- that a record that was set aside before is this version.
-ALTER TABLE ${flyway:defaultSchema}.event_conflicts ADD COLUMN occurred_at timestamptz, ADD COLUMN source_sha256 text;
--- Everything that a report's count needs, for a customer and a period
-CREATE INDEX event_conflicts_period ON ${flyway:defaultSchema}.event_conflicts (customer_id, occurred_at, recorded_at)
-    INCLUDE (event_id, evidence_sha256);
-GRANT INSERT (occurred_at, source_sha256) ON ${flyway:defaultSchema}.event_conflicts TO auditflow_enrichment;
-ALTER POLICY capture ON ${flyway:defaultSchema}.event_conflicts WITH CHECK (occurred_at IS NOT NULL);
 
 -- What a report may say about its own customer. Say which columns: how a source
 -- was approved, its server and its evidence references stay with their owners.

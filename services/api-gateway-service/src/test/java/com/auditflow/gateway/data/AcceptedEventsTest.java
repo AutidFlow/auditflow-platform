@@ -767,6 +767,44 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     }
 
     /**
+     * An event that was accepted can also have ended as a conflict or as lost. The periods between it and the enrollment
+     * have to say that its source is not proven.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"stored", "conflict", "lost"})
+    void afterARestoreASourceAnswersFromItsEarliestEventWhateverBecameOfIt(String fate) throws Exception {
+        theLedgerIsKept();
+        source("first");
+        source("foreign");
+        reports("COMPLETE", "COMPLETE");
+        Instant early = T.minusSeconds(5400);
+        switch (fate) {
+            case "stored" -> event("early", "first", early, "source_id", "shop-first");
+            case "conflict" -> insert("event_conflicts", "customer_id", "first", "event_id", "early", "source_id", "shop-first",
+                    "evidence_key", "customer_id=first/x", "evidence_sha256", "a".repeat(64), "occurred_at", early);
+            default -> putOnRecordAsLost("shop-first", early);
+        }
+        jdbc.execute("SELECT refresh_earliest_events()");
+        reports("UNVERIFIED", "COMPLETE");
+    }
+
+    /**
+     * The release before this one keeps no ledger, and going back to it leaves ours as it was. What it accepted can
+     * expire before we read it.
+     */
+    @Test
+    void whatAnOlderReleaseAcceptedInBetweenConcernsEverybodyWhenItExpires() throws Exception {
+        theLedgerIsKept();
+        expired(5, T.toString());
+        reports("COMPLETE", "COMPLETE"); // but it had accepted some of these
+
+        // As in RECOVERY.md
+        jdbc.execute("SELECT forget_ledger()");
+        expired(10, T.toString());
+        reports("INCOMPLETE interruption=1", "INCOMPLETE interruption=1");
+    }
+
+    /**
      * The worker can read a damaged record before intake has put it on record. Until then nobody was told that it is
      * accepted. From then on its customer hears of it, and nobody else ever does.
      *
@@ -1118,11 +1156,15 @@ class AcceptedEventsTest extends RuntimeLoginTest {
 
     /** As in PUBLICATION.md */
     private void putOnRecordAsLost(String source) {
+        putOnRecordAsLost(source, T);
+    }
+
+    private void putOnRecordAsLost(String source, Instant at) {
         assertThat(jdbc.update("""
                 INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, lost)
                 SELECT p.topic, p.topic_id, p.partition, '{0}', s.customer_id, s.source_id, ?::timestamptz, ?::timestamptz, true
                   FROM ingestion_sources s, processing_progress p
-                 WHERE s.source_id = ? AND p.topic = 'audit-events' AND p.partition = ?""", T.toString(), T.toString(), source, 0)).isOne();
+                 WHERE s.source_id = ? AND p.topic = 'audit-events' AND p.partition = ?""", at.toString(), at.toString(), source, 0)).isOne();
     }
 
     /** The entries of what was stored are settled, so the ledger no longer says whose the records are that are read again. */

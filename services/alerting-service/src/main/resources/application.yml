@@ -4,6 +4,14 @@ server:
 spring:
   application:
     name: alerting-service
+  # Both read a body, for as long as it takes, and this port takes none (RequestThreads).
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
+  servlet:
+    multipart:
+      enabled: false
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     consumer:

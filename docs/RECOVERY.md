@@ -90,6 +90,15 @@ repository does not configure them. Prove each one in the target environment.
 To go back, follow [the rollback notes for sources](SOURCES.md#checkpoint-migration-and-recovery).
 Never undo a migration.
 
+**To upgrade again after an older release has run on V19**, repeat the steps with two differences.
+The older release does not write to the ledger of accepted events, and the ledger does not know that.
+What it accepted and could not store then expires in silence, and reports read complete.
+
+- After step 2, with all services stopped, run `SELECT forget_ledger();` as the owner. Everybody then hears of
+  records from that time that have expired or cannot be read.
+- In step 4 enrichment does have stored positions. It goes back to where this release stopped and reads
+  everything since then again.
+
 ## First checks in any incident
 
 Run these as the database owner. They return no event content.
@@ -257,6 +266,11 @@ just the changes that a restore forgets. For a source, note its ID, customer, ki
 instance, approval reference and the exact `enrolled_at` or `retired_at`. With every
 backup, check that the list is complete.
 
+**A backup that is made during a restore or after a failover is only as old as what was restored.** It
+lacks the same changes, although its time is later. So do not use one from before step 14 is done and
+alerting has caught up. Take a new one then. If there is no other, "the backup" in every step below means the one
+that was restored before it, with its time and its lag.
+
 **Losses that somebody put on record exist nowhere else either.** Without them a
 restored database calls the period complete. So save them right after every act that
 [the table below](#what-an-owner-puts-on-record) says to save, and write down
@@ -278,8 +292,9 @@ show one customer the line of another.
 
 1. Stop enrichment, alerting, ingestion and the gateway. Collectors can stay
    up. They hold their position while intake refuses them. API senders must
-   retry what was not acknowledged. Copy the newest pair of files with losses
-   from before the database was lost, and the list of changes. Steps 5, 6 and 11 need them.
+   retry what was not acknowledged. Choose a backup that was not made during an
+   earlier restore. Copy the newest pair of files with losses from before the
+   database was lost, and the list of changes. Steps 5, 6 and 11 need them.
 2. Create the new cluster. **Roles belong to the cluster and are not in a
    `pg_dump` backup.** Without them the restore fails. The migrations
    create the capability roles, so run the schema job once against an empty
@@ -301,14 +316,14 @@ show one customer the line of another.
 4. Run the schema job against the restored database. It applies what the
    backup lacks and validates the history. Then create the workload logins
    again from the secret store, each with its one capability role.
-5. **Repeat every withdrawal made after the backup before you open intake or
-   the gateway.** The restore brings back retired sources, revoked
+5. **Repeat every withdrawal on the list that the restored database lacks before you open intake or
+   the gateway.** Go by what the database has, and not by times. The restore brings back retired sources, revoked
    credentials, identity grants, destination approvals and deleted rules.
    Changes that granted something are gone and have to be approved again. A
    grant needs a [revision](IDENTITY.md) above the last one ever issued, not
    above the one in the backup. Withdraw a source with its original `retired_at`,
    a database source only after step 7, which needs it active.
-6. **Enroll every source again that was enrolled after the backup**, as the
+6. **Enroll every source on the list again that the restored database lacks**, as the
    database owner, with its original ID, instance and `enrolled_at`. Without
    it, a report does not know that the source was active and can call the
    period complete. The time cannot be corrected later:
@@ -319,7 +334,7 @@ show one customer the line of another.
      VALUES (...);
    ```
 
-   A source that got its credential after the backup needs a new one. Its
+   A source whose last credential is not in the restored database needs a new one. Its
    collector keeps its checkpoint. The time before that checkpoint stays unproven.
 7. **Record every refusal again that the restored database does not know.** A
    refused event can be dated long before the backup, and its period would read
@@ -380,10 +395,6 @@ show one customer the line of another.
     If enrichment finds the topic replaced or its log lost, repeat
     [`accept_replaced_topic`](PUBLICATION.md#a-recreated-raw-topic) or
     [`accept_lost_log`](PUBLICATION.md#a-raw-topic-that-lost-its-log) with the time that you wrote down. Both say to save what is on record. Do not do that yet.
-
-    Then run `SELECT refresh_earliest_events();` as the owner. It finds out again
-    which sources sent events from before they were enrolled. It also looks at
-    what was set aside, so a later replay does not need it again.
 11. **Put every loss on record again that the backup does not know**, before anybody
     reads a report.
     - Run `give_disputed_record` again for each one after the backup whose row is still in
@@ -425,12 +436,15 @@ show one customer the line of another.
     and `set_aside_events`.** The database alone cannot show what it lost.
     `docker/security/reconcile.mjs` has the comparison that the drill uses.
     [Put on record what is missing](PUBLICATION.md#events-that-are-found-missing-later),
-    unless step 11 has done so. Then save what is on record, in two new files.
+    unless step 11 has done so. Then run `SELECT refresh_earliest_events();` as the owner. It finds
+    out again which sources sent events from before they were enrolled, also from conflicts, from what
+    was set aside and from the losses that are on record by now. A later replay does not need it again.
+    Last, save what is on record, in two new files.
 13. With alerting still stopped, [move its group back](PUBLICATION.md#after-restoring-a-database)
    to before the backup, minus its lag then. Check the offsets of the dry run,
    then use `--execute`. `Falling back to latest known offset` is expected for
    a partition that got nothing after that time.
-14. Start alerting, ingestion and the gateway.
+14. Start alerting, ingestion and the gateway. Take a new backup as soon as alerting has caught up.
 
 ### What an owner puts on record
 
@@ -449,7 +463,7 @@ would do to that report if nobody repeated it.
 | Withdraw a source or credential | list of changes | incomplete or unproven, and the source is let in again, step 5 |
 | Record a refusal | quarantine file | **reads complete**, step 7 |
 | Record an object receipt | no | the events of that object are set aside, so incomplete, step 8 |
-| `refresh_earliest_events` | no | **can read complete**, step 10 |
+| `refresh_earliest_events` | no | **can read complete**, step 12 |
 | Replay a customer | no | incomplete until enrichment has read the topic again. What expired there concerns everybody |
 | Set `log_lost_at` on receipts of alerting | no | no report changes. Alerting stops at the position, so do it again |
 | The purge of expired events | no | the next one deletes them again |
@@ -516,6 +530,9 @@ a valid customer ID.
   customer hears of it.
 
 A receipt that is already there keeps its customer when the record is read again.
+
+A record that names its customer, but has no event ID that intake would accept, is damaged too. The
+receipt goes to that customer. If the ledger does not reach the record, everybody gets the notice as well.
 
 The ledger is about the raw topic only. A damaged record on `audit-events-enriched`
 gets a receipt without a customer. Its event is stored, so no report changes, but
