@@ -51,7 +51,7 @@ final class LogInterpreter {
     /** By session, the index in {@link #events} of a login that is still an attempt. */
     private final Map<Long, Integer> attempts = new HashMap<>();
 
-    /** By session, logins of earlier reads that are still attempts. */
+    /** By session, logins of earlier reads that are still attempts, and those that a database refused. */
     private final Map<Long, OpenLogin> earlier;
     private final Instant startedAt;
 
@@ -75,7 +75,7 @@ final class LogInterpreter {
         attempts.forEach((session, index) -> {
             AuditEvent attempt = events.get(index);
             open.put(session, new OpenLogin(attempt.getEventId(), attempt.getTimestamp(),
-                    attempt.getUserId().equals(Account.UNKNOWN)));
+                    attempt.getUserId().equals(Account.UNKNOWN), false));
         });
         if (open.size() <= MAX_OPEN) {
             return open;
@@ -97,7 +97,7 @@ final class LogInterpreter {
             earlier.remove(row.threadId());
             attempts.put(row.threadId(), events.size());
             report(row, EventType.AUTH_EVENT, LOGIN_ATTEMPT, null);
-        } else if (connects || refused && (attempts.containsKey(row.threadId()) || earlier.containsKey(row.threadId()))) {
+        } else if (connects || refused && awaitsOutcome(row)) {
             loginFailed(row);
         } else {
             loginSucceeded(row);
@@ -105,6 +105,11 @@ final class LogInterpreter {
                 reportUse(row);
             }
         }
+    }
+
+    private boolean awaitsOutcome(LogRow row) {
+        OpenLogin login = earlier.get(row.threadId());
+        return attempts.containsKey(row.threadId()) || login != null && !login.refused() && sameServerRun(login, row);
     }
 
     private void loginFailed(LogRow row) {
@@ -115,6 +120,10 @@ final class LogInterpreter {
             events.add(failure);
         } else {
             events.set(attempt, failure);
+        }
+        if (row.command().equals("Init DB")) {
+            // Somebody who is logged in gets the same row. Whatever follows then tells
+            earlier.put(row.threadId(), new OpenLogin(row.id(), row.time(), false, true));
         }
     }
 

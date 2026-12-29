@@ -211,6 +211,22 @@ class MySqlGeneralLogCollectorIntegrationTest {
         }
     }
 
+    @Test
+    void aLoginThatADatabaseRefusedNeverLooksLikeASuccess() {
+        var collector = collector(1, Duration.ZERO);
+        drain(collector);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                java.sql.DriverManager.getConnection(MYSQL.getJdbcUrl(), "agent", "read-only"))
+                .hasMessageContaining("Access denied");
+        db.execute("SELECT 1 AS after_refusal");
+        List<AuditEvent> events = drain(collector);
+        assertThat(events).filteredOn(event -> event.getUserId().equals("agent"))
+                .extracting(AuditEvent::getAction).contains("LOGIN_FAILURE").doesNotContain("LOGIN_SUCCESS");
+        assertThat(events).extracting(AuditEvent::getQuery).contains("SELECT ? AS after_refusal");
+        assertThat(db.queryForList("SELECT command_type FROM mysql.general_log WHERE CONVERT(argument USING utf8mb4) "
+                + "LIKE 'Access denied%'", String.class)).isNotEmpty();
+    }
+
     private static List<String> actions(List<AuditEvent> events) {
         return events.stream().map(AuditEvent::getAction).toList();
     }

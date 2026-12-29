@@ -175,7 +175,37 @@ class MySqlGeneralLogCollectorTest {
         var noDatabase = interpreter(open, NOW.minusSeconds(3600));
         noDatabase.add(row("Init DB", "Access denied for user 'private'@'%' to database 'x'"));
         assertThat(noDatabase.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
-        assertThat(noDatabase.openLogins()).isEmpty();
+    }
+
+    @Test
+    void aSessionThatGoesOnAfterARefusedDatabaseWasLoggedInAfterAll() {
+        LogRow denied = row("Init DB", "Access denied for user 'private'@'%' to database 'x'");
+        Instant start = NOW.minusSeconds(3600);
+        for (LogRow next : new LogRow[] {row("Query", "SET autocommit=1"), row("Quit", ""), denied}) {
+            // all in one read
+            var together = interpreter();
+            together.add(row("Connect", "user@host on db using TCP/IP"));
+            together.add(denied);
+            together.add(next);
+            // each in its own
+            var second = interpreter(afterALogin(), start);
+            second.add(denied);
+            var third = interpreter(second.openLogins(), start);
+            third.add(next);
+
+            assertThat(together.events()).extracting(AuditEvent::getAction).startsWith("LOGIN_FAILURE", "LOGIN_SUCCESS");
+            assertThat(second.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+            assertThat(third.events()).isEqualTo(together.events().subList(1, together.events().size()));
+            assertThat(third.openLogins()).isEmpty();
+        }
+    }
+
+    @Test
+    void afterARestartARefusedDatabaseIsNotTheOutcomeOfAnOlderLogin() {
+        var restarted = interpreter(afterALogin(), NOW.plusSeconds(1));
+        restarted.add(new LogRow("mysql-later", NOW.plusSeconds(2), "other[other] @ localhost []", 42, false,
+                "Init DB", "Access denied for user 'other'@'%' to database 'x'"));
+        assertThat(restarted.events()).extracting(AuditEvent::getType).containsExactly(EventType.DATABASE_QUERY);
     }
 
     @Test
@@ -196,7 +226,7 @@ class MySqlGeneralLogCollectorTest {
     void loginsThatNobodyAnswersCannotFillTheCheckpoint() {
         Map<Long, OpenLogin> many = new HashMap<>();
         for (long session = 100; session < 100 + LogInterpreter.MAX_OPEN; session++) {
-            many.put(session, new OpenLogin("mysql-" + session, NOW.minusSeconds(session), false));
+            many.put(session, new OpenLogin("mysql-" + session, NOW.minusSeconds(session), false, false));
         }
         var rows = interpreter(many, NOW.minusSeconds(3600));
         rows.add(row("Connect", "user@host on db using TCP/IP"));
