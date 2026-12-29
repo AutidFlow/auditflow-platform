@@ -14,11 +14,18 @@ const run = (name, n, exit, r) => ({name, n, exit, result: r});
 
 test('a run is reduced to the figures of its slowest customer', () => {
   assert.deepEqual(figures(result(800)), {accepted: 90, searchable: 800, published: 700, delivered: undefined,
-    waiting: 900, oldest: 6000, empty: 500, unfinished: 0, refused: 2, database: 120});
+    waiting: 900, oldest: 6000, drained: undefined, empty: 500, unfinished: 0, refused: 2, database: 120});
   // Faulty receivers are not judged.
   const delivery = {customers: {'load-01': {receiver: 'healthy', steady: {delivered: {fromFirstAttempt: {p95: 640}}}},
     'load-03': {receiver: 'hang', steady: {delivered: {fromFirstAttempt: {p95: null}}}}}};
   assert.equal(figures(result(1, {delivery})).delivered, 640);
+});
+
+test('the drain of a burst is that of the slowest queue', () => {
+  const drain = (after, ...times) => ({drain: {after, queues: Object.fromEntries(times.map((afterMs, i) => ['q' + i, {afterMs}]))}});
+  assert.equal(figures(result(1, drain('burst', 10, 900, 0))).drained, 900);
+  assert.equal(figures(result(1, drain('burst', 10, null))).drained, Infinity);
+  assert.equal(figures(result(1, drain('load', 10))).drained, undefined);
 });
 
 test('an event that never finished is slower than any time', () => {

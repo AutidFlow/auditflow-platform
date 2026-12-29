@@ -146,7 +146,8 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `LARGEST_PERCENT` | four times each other customer | Share of `load-01`. The others split the rest equally. |
 | `WARMUP_SECONDS` | 60 | Load before the scored time, reported separately. The default keeps the first minute on an empty database out of the score. |
 | `MEASURE_SECONDS` | 60 | Scored steady load |
-| `BURST_RATE`, `BURST_SECONDS` | none | A burst after the steady load, reported separately |
+| `BURST_RATE`, `BURST_SECONDS` | none | A burst that follows the scored time, reported separately. The rate is the total of all customers during the burst, so it includes the steady load. |
+| `AFTER_BURST_SECONDS` | 0 | How long the steady load goes on after the burst. With 0 the load ends with the burst, and the queues drain without new events. |
 | `BATCH` | 100 | Events per request. Must divide 500. |
 | `DRAIN_SECONDS` | 300 | Time after the last scheduled event before the run gives up |
 | `ACCEPT_LIMIT_MS`, `SEARCH_LIMIT_MS` | 2000, 10000 | Limits for 95% of each customer's events from the first attempt |
@@ -167,6 +168,29 @@ The warm-up must be long enough for the smallest customer to send its first
 reader also needs time to find its first events, 10 seconds with 16 customers and
 15 with 100. The runner refuses a shorter phase for it. A larger `RATE`
 needs a larger `BATCH`, because all senders share the request limit of one address.
+
+A backlog from the first minute can last longer than the default warm-up. The scored
+time then begins with it. The result [says so for each customer](#read-the-result).
+A longer warm-up, such as `WARMUP_SECONDS=120`, leaves more time to clear it.
+
+### The settings under test
+
+Every run of `run.sh` uses the [throughput overlay](../throughput.yml), also without
+`--measured`. Its results hold for these settings and not for the defaults of the product.
+
+| Setting | Product default | Overlay |
+| --- | ---: | ---: |
+| Partitions of the intake topic and of its dead-letter topic | 6 | 24 |
+| Waiting records that intake allows for each partition | 8,000 | 2,000 |
+| Time between two readings of these records | 250 ms | 100 ms |
+| Sustained events per second for one customer | 2,000 | 6,000 |
+| Consumers in one copy of enrichment | 2 | 8 |
+| Records that one consumer takes at once | 500 | 1,000 |
+
+All partitions together still allow 48,000 waiting records, and a customer's burst stays
+at 20,000 events. Enriched topics keep six partitions. The local
+`docker-compose.yml` alone sets six consumers. With the default rate for one customer, a share
+of 40% would already exceed that customer's own limit at a total above 5,000 events per second.
 
 ### Read the result
 
@@ -199,6 +223,14 @@ the kinds of refusal. The other files are the samples behind the result.
   others. `never`, or `null` in the file, means that the percentile falls on one.
 - Events of a batch share its times. In a short run a small customer has few
   batches, so its high percentiles rest on one or two of them. Run longer to compare.
+- **The first minute** on an empty database is a section of its own, whatever the
+  length of the warm-up. In the file it is `firstMinute`, and `warmup` covers the whole warm-up.
+- **When scoring began** lists every customer with a backlog at that moment. A backlog is an
+  event or alert that has waited more than 2 seconds in one queue, or a batch that
+  should have been sent more than 2 seconds earlier. `atStart` in the file has the
+  numbers for every customer and the time until everything from before was done.
+  A backlog does not change the verdict, but the summary has a note, because
+  the scored times then include work from the warm-up.
 - The worst customer is the one with the slowest 95% for search in the scored
   time. The verdict checks every customer.
 - Unfinished events are listed by the stage they reached: never accepted,
@@ -210,6 +242,17 @@ the kinds of refusal. The other files are the samples behind the result.
   event counts from the start of its storage. `undelivered` counts alerts
   that were recorded and not yet settled. Only the owner of the
   disposable database reads these across customers.
+- `drain` has the time each queue needed after the burst, or after the end of the load if
+  there was no burst, and the customer that was last. A queue has drained when all events
+  due before that moment have left it. If the load goes on, no later event may have waited more than
+  2 seconds in it either. `most` and `oldestMs` come from the samples since the
+  burst began. With `AFTER_BURST_SECONDS`, `EMPTY_LIMIT_SECONDS` applies to each queue
+  after the burst and also to the end of the load.
+- **Disk** covers the disk that holds the Docker volumes: throughput, the mean time of a read,
+  a write and a flush with the slowest two-second sample, the share of time in which
+  the disk was busy, and the share in which some process waited for a disk. The loader reads
+  these counters of the kernel without any privilege. They include all other use of that disk, and
+  a virtual disk does not show what the host does. If they cannot be read, the result gives the reason.
 - A run is unfit if the clocks of loader and database moved apart, if the
   loader sent more than 1% of the scored events late for its own reasons, if
   other containers used too much of the machine, if the host withheld more than
@@ -227,6 +270,13 @@ a run writes its result and then exits with 1. So does a run in which intake
 answered a valid batch with anything other than success, 429 or 503, even if
 a later attempt succeeded.
 
+To measure a burst on top of a steady load, let the load go on afterwards. The burst
+adds 4,000 events per second here.
+
+```bash
+RATE=2000 BATCH=500 WARMUP_SECONDS=120 BURST_RATE=6000 BURST_SECONDS=30 AFTER_BURST_SECONDS=60 bash docker/stress/run.sh --measured
+```
+
 To see that a delay cannot pass, stop a stage on purpose. Stored events stay
 readable meanwhile.
 
@@ -237,7 +287,8 @@ RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --m
 
 The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
 [score.test.mjs](score.test.mjs), [refusal.test.mjs](refusal.test.mjs),
-[clock.test.mjs](clock.test.mjs), [delivery.test.mjs](delivery.test.mjs),
+[clock.test.mjs](clock.test.mjs), [drift.test.mjs](drift.test.mjs),
+[backlog.test.mjs](backlog.test.mjs), [disk.test.mjs](disk.test.mjs), [delivery.test.mjs](delivery.test.mjs),
 [delivered.test.mjs](delivered.test.mjs), [receiver.test.mjs](receiver.test.mjs),
 [copies.test.mjs](copies.test.mjs), [publication.test.mjs](publication.test.mjs) and
 [compare.test.mjs](compare.test.mjs).
@@ -401,13 +452,25 @@ Workers, attempts and waits between attempts are those of the product.
   is a failed check. The run then exits with 1, whatever it measured. A request
   for `load-02` or an e-mail counts even if it is cut off.
 - The time of each confirmation is compared with `delivered_at`. A run is unfit
-  if a delivery was recorded before its confirmation, beyond the measured
-  difference between the clocks. `settledLate` counts deliveries recorded
-  more than 2 seconds after their confirmation.
+  if a delivery was recorded before its confirmation, beyond the uncertainty of the clocks.
+  `settledLate` counts deliveries recorded more than 2 seconds after their confirmation.
+- The engine corrects its time of day in small steps, and the receiver's clock does not follow.
+  The runner therefore compares both clocks about once a second for the whole run. A
+  delivery is judged by the two samples around it. Between them the distance can have had
+  any value from one to the other, plus the uncertainty of each. The same rule
+  decides whether a request came before the reading of the database.
+  `clock` in the file has the range and the changes of the distance. A change is listed when no
+  single distance fits all samples since the last one, so a step smaller than
+  the uncertainty of two samples is not. Two steps between two samples that cancel out are not seen.
+- A run is unfit if the clocks were not compared for more than 5 seconds, if the samples do not
+  reach from the first alert to the reading of the database, if a sample is broken, or if
+  a delivery has a step so near that the uncertainty is above 25 ms. A sample
+  with an uncertainty above 5 ms is left out and leaves a gap.
 
 The receiver keeps one small record for each alert, for at most 100,000
 alerts, and never what a request contained. `alerts.txt` and `receipts.txt`
 beside the result hold customers, event and alert IDs, states and times.
+`receiver-clock.txt` holds the samples of the clocks.
 
 One copy of the alerting service has 8 workers. This runs more hanging
 receivers than that against two copies:

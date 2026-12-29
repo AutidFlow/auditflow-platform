@@ -183,6 +183,76 @@ test('the result says whether the first minute was scored', () => {
   assert.equal(fixture(({settings}) => { settings.warmupSeconds = 60; }).firstMinuteScored, false);
 });
 
+test('the first minute is reported separately, whatever the length of the warm-up', () => {
+  const r = fixture(({run}) => { for (const b of run.batches) if (b.first >= 400) b.due += 60000; });
+  assert.deepEqual([r.customers['load-01'].firstMinute.events, r.customers['load-01'].steady.events], [400, 1000]);
+  assert.equal(r.all.firstMinute.events, 800);
+});
+
+test('the result says who had a backlog when scoring began', () => {
+  const clear = fixture();
+  assert.deepEqual(clear.notes, []);
+  assert.deepEqual([clear.customers['load-01'].atStart.backlog, clear.customers['load-01'].atStart.behindScheduleMs], [false, 0]);
+  const r = fixture(({run}) => {
+    // The third batch of load-02 is due after 3 s and first sent after 8.
+    Object.assign(run.batches.find(b => b.customer === 'load-02' && b.first === 200), {attempted: 8000, accepted: 8100});
+  }, {WARMUP_SECONDS: '6'});
+  assert.deepEqual([r.customers['load-01'].atStart.backlog, r.customers['load-02'].atStart.backlog], [false, true]);
+  assert.equal(r.customers['load-02'].atStart.behindScheduleMs, 3000);
+  assert.deepEqual(r.notes, ['load-02 had a backlog or was behind schedule when scoring began. The scored times include that.']);
+});
+
+// The steady load ends after 6 s and the burst after 8. The load goes on until 11 s.
+const burst = {WARMUP_SECONDS: '1', MEASURE_SECONDS: '10', BURST_RATE: '4000', BURST_SECONDS: '2', AFTER_BURST_SECONDS: '3', EMPTY_LIMIT_SECONDS: '5'};
+const withBurst = change => fixture(input => {
+  input.settings.steadySeconds = 5;
+  for (const b of input.run.batches) b.phase = b.due < 6000 ? 'steady' : b.due < 8000 ? 'burst' : 'afterBurst';
+  change?.(input);
+}, burst);
+
+test('a burst has a drain time for every queue while the steady load goes on', () => {
+  const r = withBurst(({stored}) => {
+    for (const row of stored) if (row[0] === 'load-02' && row[1] === 600) row[3] = START + 12000 + 40;
+  });
+  assert.equal(r.verdict, 'pass');
+  assert.equal(r.drain.after, 'burst');
+  assert.equal(r.drain.fromMs, 8000);
+  const {unaccepted, unstored, unpublished} = r.drain.queues;
+  assert.deepEqual([unaccepted.afterMs, unstored.afterMs, unpublished.afterMs, unpublished.customer], [0, 0, 4000, 'load-02']);
+  // The only sample is from before the burst.
+  assert.deepEqual([unpublished.most, unpublished.oldestMs], [null, null]);
+  assert.deepEqual(['steady', 'burst', 'afterBurst'].map(p => r.all[p].events), [1000, 400, 600]);
+});
+
+test('a queue that needs too long after the burst misses the limit', () => {
+  const r = withBurst(({stored}) => {
+    for (const row of stored) if (row[0] === 'load-02' && row[1] === 600) row[3] = START + 14000 + 40;
+  });
+  // Seven seconds after the last event the run as a whole would still be in time.
+  assert.equal(r.emptyAfterMs, 3000);
+  assert.deepEqual(r.missed, ['Events to be published were drained 6000 ms after the burst, limit 5000 ms']);
+  assert.equal(r.verdict, 'missed');
+});
+
+test('without a burst the drain counts from the end of the load', () => {
+  const {drain} = fixture();
+  assert.deepEqual([drain.after, drain.fromMs, drain.queues.unpublished.afterMs], ['load', 11000, 500]);
+  assert.deepEqual([drain.queues.unpublished.most, drain.queues.unstored.oldestMs], [100, 1000]);
+  assert.equal(drain.queues.undelivered, undefined);
+});
+
+test('the use of the disk is part of the result, or the reason why it is unknown', () => {
+  assert.deepEqual(fixture().hardware.disk, {unavailable: 'the loader did not record it'});
+  const disk = writes => ({reads: 0, readBytes: 0, readMs: 0, writes, writtenBytes: 0, writeMs: writes, busyMs: 0, flushes: null, flushMs: null, pressureMs: null});
+  const r = fixture(({machine}) => {
+    machine.disk = {name: 'vda'};
+    machine.samples = [{at: 4000, busy: 50, stolen: 0, disk: disk(0)}, {at: 6000, busy: 50, stolen: 0, disk: disk(100)}];
+  });
+  assert.equal(r.verdict, 'pass');
+  assert.equal(r.hardware.disk.writesPerSecond, 50);
+  assert.deepEqual([r.hardware.disk.msPerFlush, r.hardware.disk.waitingPercent], [{mean: null, slowest: null}, {mean: null, max: null}]);
+});
+
 test('a long run with many batches can be scored', () => {
   const r = fixture(({run, stored}) => {
     for (let i = 10; i < 200000; i++) {

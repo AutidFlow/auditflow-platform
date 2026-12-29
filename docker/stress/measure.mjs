@@ -6,6 +6,7 @@ import {availableParallelism} from 'node:os';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {now} from './clock.mjs';
 import {gateways, intakes, share} from './copies.mjs';
+import {openDisk, readDisk} from './disk.mjs';
 import {countFor, tenants, token} from './fixture.mjs';
 import {event, post, saveReceipts} from './intake.mjs';
 import {isRefusal, refusalKind, retryDelay} from './refusal.mjs';
@@ -135,7 +136,8 @@ async function lookUp() {
 }
 
 // The kernel counts the time of all processors of the engine, not of this container.
-const machine = {cpus: availableParallelism(), samples: []};
+// The same holds for the disk below the evidence volume, which holds all volumes.
+const machine = {cpus: availableParallelism(), disk: openDisk('/data'), samples: []};
 function processorTimes() {
   const [user, nice, system, idle, wait, irq, soft, stolen] =
     readFileSync('/proc/stat', 'utf8').split('\n')[0].trim().split(/\s+/).slice(1).map(Number);
@@ -146,7 +148,7 @@ let before = processorTimes();
 const sampler = setInterval(() => {
   const times = processorTimes();
   const share = field => 100 * (times[field] - before[field]) / Math.max(1, times.total - before.total);
-  machine.samples.push({at: at(), busy: share('busy'), stolen: share('stolen')});
+  machine.samples.push({at: at(), busy: share('busy'), stolen: share('stolen'), disk: readDisk(machine.disk)});
   before = times;
 }, 2000);
 

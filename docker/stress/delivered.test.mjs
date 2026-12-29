@@ -29,11 +29,14 @@ function fixture(change = () => {}, env = {}) {
     }
   }
   const same = offsetMs => ({before: {offsetMs, uncertaintyMs: 2}, after: {offsetMs, uncertaintyMs: 2}});
+  // The receiver compares its clock with the database once a second.
+  const clockSamples = Array.from({length: 45}, (_, i) =>
+    ({at: START - 1000 + i * 1000 + RECEIVER, offsetMs: DATABASE - RECEIVER, uncertaintyMs: 2}));
   const times = [...Array(13)].map((_, i) => 1000 + i * 2000);
   const input = {
     settings: s, project: 'p', stored, aside: [], run, alerts, receipts,
     samples: times.map(t => ({at: START + t + DATABASE, customers: {'load-03': [0, 0, 0, 0, 2, 700]}})),
-    clocks: same(DATABASE), receiverClocks: same(DATABASE - RECEIVER),
+    clocks: same(DATABASE), clockSamples,
     stats: times.map(t => `${(START + t) / 1000}\tp-postgres-1\t50.0%\t100MiB / 384MiB\n`).join(''),
     machine: {cpus: 8, samples: times.map(at => ({at, busy: 50, stolen: 0}))},
     reader: {fromMs: 10, toMs: 990, requests: 20, retries: 0, byGateway: [20]}, analyzed: [],
@@ -63,7 +66,7 @@ test('a required alert is measured from the first attempt to the confirmation of
   assert.equal(own.steady.delivered.fromFirstAttempt.p95, 1700);
   assert.equal(own.steady.delivered.fromSchedule.p95, 1760);
   assert.equal(own.steady.recordedToConfirmed.p50, 100);
-  assert.deepEqual(r.delivery.check, {compared: 75, contradicted: 0, settledLate: 0, maxMsAfterConfirmation: 10});
+  assert.deepEqual(r.delivery.check, {compared: 75, contradicted: 0, unchecked: 0, settledLate: 0, maxMsAfterConfirmation: 10, mostAllowedMs: 4});
   // The queues are empty once the last alert was delivered.
   assert.equal(r.emptyAfterMs, 700);
   assert.deepEqual(r.queues[0].undelivered, {count: 2, oldestMs: 700, worst: {customer: 'load-03', count: 2, oldestMs: 700}});
@@ -108,7 +111,10 @@ test('an alert that was never recorded is a miss', () => {
 });
 
 test('a late alert misses the limit, and the limit is a setting', () => {
-  const late = ({alert, receipt}) => {
+  const late = ({alerts, alert, receipt, clockSamples}) => {
+    // The database is read once all alerts have arrived.
+    alerts[0][1] += 20000;
+    for (let i = 0; i < 20; i++) clockSamples.push({...clockSamples.at(-1), at: clockSamples.at(-1).at + 1000});
     for (const i of [7, 8]) {
       alert('load-04', i)[7] += 40000;
       receipt('load-04', i)[5] += 40000;
@@ -215,14 +221,102 @@ test('what the receiver saw after the database was read is left out', () => {
   assert.equal(r.verdict, 'pass');
 });
 
-test('the clocks of receiver and database are checked', () => {
+test('a delivery that was recorded before its confirmation is found', () => {
   const early = fixture(({alert}) => { alert('load-03', 1)[7] -= 20; });
   assert.equal(early.verdict, 'unfit');
-  assert.match(early.unfit.join(), /1 deliveries were recorded before the receiver confirmed them/);
-  const drifted = fixture(({receiverClocks}) => { receiverClocks.after.offsetMs += 400; });
-  assert.match(drifted.unfit.join(), /clocks of receivers and database/);
+  assert.deepEqual(early.unfit, ['1 deliveries were recorded before the receiver confirmed them']);
   const slow = fixture(({alert}) => { alert('load-03', 1)[7] += 3000; });
   assert.equal(slow.delivery.check.settledLate, 1);
+});
+
+// The clock of the database steps at these times, in ms after the start. Everything
+// that it recorded and every later sample move with it, as in a saved run of 4,000 events/s.
+const STEPS = [[6000, -2.2], [12500, 2.1], [18250, -1.2]];
+const moved = (steps, uncertaintyMs = 0.5) => ({alerts, clockSamples}) => {
+  const by = at => steps.reduce((all, [from, step]) => at >= START + from ? all + step : all, 0);
+  for (const a of alerts) {
+    if (a[0] === 'taken') { a[1] += by(a[1]); continue; }
+    a[6] += by(a[6] - DATABASE);
+    // Recorded 0.4 ms after the confirmation, so that the steps are larger than the delay.
+    if (a[7] !== null) a[7] += by(a[7] - DATABASE) - 9.6;
+  }
+  for (const c of clockSamples) Object.assign(c, {offsetMs: c.offsetMs + by(c.at - RECEIVER), uncertaintyMs});
+};
+
+test('small steps of a clock do not make a healthy run unfit, and they are reported', () => {
+  const r = fixture(moved(STEPS));
+  assert.deepEqual([r.verdict, r.unfit, r.delivery.breaches], ['pass', [], []]);
+  assert.equal(r.delivery.check.contradicted, 0);
+  assert.deepEqual(r.delivery.clock.changes.map(c => [c.atMs, c.byMs]), [[5998, -2.2], [13000, 2.1], [18999, -1.2]]);
+  assert.equal(r.delivery.customers['load-03'].steady.delivered.fromFirstAttempt.p95, 1700);
+});
+
+test('steps do not hide a delivery that was recorded too early', () => {
+  // The alerts of batch 5 are confirmed after 7.7 s, between two samples that agree.
+  const early = by => fixture(input => { moved(STEPS)(input); input.alert('load-03', 5)[7] -= by; });
+  // Recorded 0.4 ms after its confirmation, with an uncertainty of 0.5 ms.
+  assert.equal(early(0.8).delivery.check.contradicted, 0);
+  const found = early(1.5);
+  assert.equal(found.delivery.check.contradicted, 1);
+  assert.equal(found.verdict, 'unfit');
+  // Batch 10 is confirmed after 12.7 s, right after a step. Only there is the step part of the uncertainty.
+  const near = by => fixture(input => { moved(STEPS)(input); input.alert('load-03', 10)[7] -= by; }).delivery.check.contradicted;
+  assert.deepEqual([near(2.5), near(3.5)], [0, 1]);
+});
+
+test('missing or broken samples of the clock make a run unfit', () => {
+  const unfit = change => {
+    const r = fixture(({clockSamples}) => change(clockSamples));
+    assert.equal(r.verdict, 'unfit');
+    return r.unfit.join();
+  };
+  assert.match(unfit(c => { c.length = 0; }), /clock.* never compared/);
+  assert.match(unfit(c => c.splice(10, 6)), /not compared for 7 s/);
+  // Only the first and the last, as before the samples during the run.
+  assert.match(unfit(c => c.splice(1, c.length - 2)), /not compared for 44 s/);
+  assert.match(unfit(c => c.splice(0, 6)), /not compared from the first alert to the reading of the database/);
+  assert.match(unfit(c => c.splice(38)), /not compared from the first alert to the reading of the database/);
+  assert.match(unfit(c => { c[7].offsetMs = null; }), /1 comparisons of the clocks are broken/);
+  // An inexact answer cannot excuse anything. Many in a row are a gap.
+  assert.match(unfit(c => { for (const s of c.slice(5, 15)) s.uncertaintyMs = 80; }), /not compared for 11 s/);
+});
+
+test('a large step makes a run unfit instead of excusing what happens near it', () => {
+  const r = fixture(moved([[7500, 60]]));
+  assert.match(r.unfit.join(), /3 deliveries cannot be checked, because a clock moved too far near them or was not compared/);
+  assert.equal(r.delivery.check.contradicted, 0);
+  assert.match(fixture(moved([[7500, 400]])).unfit.join(), /clocks of receivers and database moved 400 ms apart/);
+});
+
+test('steps do not change what counts as before the reading of the database', () => {
+  // The database read at 40 s. Its clock stepped back just before.
+  const back = [[39500, -8]];
+  const around = ms => fixture(input => {
+    moved(back)(input);
+    const at = START + ms + RECEIVER;
+    input.receipts.push(['load-03', 'unknown', at, at, 1, at, 1]);
+  });
+  assert.equal(around(40001).verdict, 'pass');
+  assert.equal(around(39000).verdict, 'breach');
+  assert.equal(around(39980).verdict, 'breach');
+});
+
+test('the first minute of the alerts is reported separately', () => {
+  const r = fixture(({run}) => { for (const b of run.batches) if (b.first >= 1000) b.due += 60000; });
+  assert.equal(r.delivery.customers['load-03'].firstMinute.required, 10);
+  assert.equal(r.delivery.customers['load-03'].steady.required, 25);
+});
+
+test('alerts that wait when scoring begins are a backlog, and the last one ends the drain', () => {
+  const r = fixture(({alert, receipt}) => {
+    // Recorded after 7.6 s and confirmed after 14 s.
+    alert('load-03', 5)[7] += 6300;
+    receipt('load-03', 5)[5] += 6300;
+  }, {WARMUP_SECONDS: '11'});
+  assert.deepEqual(r.customers['load-03'].atStart.undelivered, {count: 1, oldestMs: 3400});
+  assert.deepEqual([r.customers['load-03'].atStart.backlog, r.customers['load-04'].atStart.backlog], [true, false]);
+  assert.match(r.notes.join(), /load-03 had a backlog or was behind schedule when scoring began/);
+  assert.equal(r.drain.queues.undelivered.afterMs, 700);
 });
 
 test('an alert that no sent event explains stops the scoring', () => {

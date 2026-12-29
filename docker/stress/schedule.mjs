@@ -17,6 +17,7 @@ export const READER_REQUEST_MS = 65;
 export const READER_ENDS_EARLY_MS = 3000;
 // In this time the first events must become searchable and a sample must find one.
 const READER_SAMPLE_MS = 5000;
+export const FIRST_MINUTE_MS = 60000;
 const FAULTS = ['slow', 'refuse', 'fail', 'hang', 'partial'];
 const UNAPPROVED = 2;
 // What the publication queue reads. A refresh of anything else would explain nothing.
@@ -61,6 +62,8 @@ export function settings(env) {
     warmupSeconds: number(env, 'WARMUP_SECONDS', 60, 0, 3600),
     steadySeconds: number(env, 'MEASURE_SECONDS', 60, 10, 86400),
     burstSeconds: number(env, 'BURST_SECONDS', 0, 0, 3600),
+    // The steady load goes on for this long, so that the queues drain under it.
+    afterBurstSeconds: number(env, 'AFTER_BURST_SECONDS', 0, 0, 3600),
     batch: number(env, 'BATCH', 100, 10, REPLAYED),
     // Without a setting the largest customer sends four times as much as each other one, as in the default run.
     largestShare: env.LARGEST_PERCENT ? number(env, 'LARGEST_PERCENT', 0, 1, 90) / 100 : 4 / (customers + 3),
@@ -83,6 +86,7 @@ export function settings(env) {
     }
   };
   s.burstRate = s.burstSeconds ? number(env, 'BURST_RATE', undefined, 100, 50000) : 0;
+  if (s.afterBurstSeconds && !s.burstSeconds) throw Error('AFTER_BURST_SECONDS needs BURST_SECONDS');
   if (s.largestShare < 1 / customers) throw Error('LARGEST_PERCENT must be at least an equal share');
   if (REPLAYED % s.batch) throw Error('BATCH must divide ' + REPLAYED);
   if (Math.max(s.rate, s.burstRate) / s.batch > MAX_REQUESTS_PER_SECOND) {
@@ -96,7 +100,7 @@ export function settings(env) {
     slowMs: number(env, 'RECEIVER_SLOW_MS', 2000, 0, 60000),
     retryAfterSeconds: number(env, 'RECEIVER_RETRY_AFTER_SECONDS', 5, 0, 600)
   } : null;
-  const load = s.warmupSeconds + s.steadySeconds + s.burstSeconds;
+  const load = s.warmupSeconds + s.steadySeconds + s.burstSeconds + s.afterBurstSeconds;
   const during = env.LIVE_READER || 'warmup';
   if (!['off', 'warmup', 'scored'].includes(during)) throw Error('LIVE_READER must be off, warmup or scored');
   s.reader = during === 'off' ? null : during === 'warmup' ? {during, atSeconds: 0, seconds: s.warmupSeconds}
@@ -129,9 +133,11 @@ export const copyFor = (customer, n, copies) => (customer + n) % copies;
 export function plan(s) {
   const warmup = s.warmupSeconds * 1000;
   const steadyEnd = warmup + s.steadySeconds * 1000;
-  const end = steadyEnd + s.burstSeconds * 1000;
+  const burstEnd = steadyEnd + s.burstSeconds * 1000;
+  const end = burstEnd + s.afterBurstSeconds * 1000;
   const beforeBurst = s.rate * steadyEnd / 1000;
-  const total = beforeBurst + s.burstRate * s.burstSeconds;
+  const withBurst = beforeBurst + s.burstRate * s.burstSeconds;
+  const total = withBurst + s.rate * s.afterBurstSeconds;
   const batches = share => Math.round(total * share / s.batch);
   const largest = batches(s.largestShare);
   const other = batches((1 - s.largestShare) / (s.customers - 1));
@@ -143,7 +149,8 @@ export function plan(s) {
   function dueMs(customer, batch) {
     const arrived = total * (batch + customer / s.customers) / count(customer);
     return arrived <= beforeBurst ? arrived / s.rate * 1000
-      : steadyEnd + (arrived - beforeBurst) / s.burstRate * 1000;
+      : arrived <= withBurst ? steadyEnd + (arrived - beforeBurst) / s.burstRate * 1000
+      : burstEnd + (arrived - withBurst) / s.rate * 1000;
   }
   const replayedBatches = REPLAYED / s.batch;
   if (other < replayedBatches || dueMs(s.customers - 1, replayedBatches - 1) >= warmup) {
@@ -157,7 +164,7 @@ export function plan(s) {
     const setting = s.reader.during === 'warmup' ? 'WARMUP_SECONDS' : 'MEASURE_SECONDS';
     if (s.reader.seconds < seconds) throw Error(`${setting} must be at least ${seconds} for the live reader, or LIVE_READER must be off`);
   }
-  const phase = due => due < warmup ? 'warmup' : due < steadyEnd ? 'steady' : 'burst';
+  const phase = due => due < warmup ? 'warmup' : due < steadyEnd ? 'steady' : due < burstEnd || !s.afterBurstSeconds ? 'burst' : 'afterBurst';
   if (s.delivery) {
     let all = 0;
     for (let customer = 0; customer < s.customers; customer++) {

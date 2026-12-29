@@ -38,6 +38,15 @@ check_clock() {
   exec {questions}>&- {answers}<&-
   wait "$pid" || true
 }
+# Compares the clocks of a service and of the database until its session ends.
+watch_clock() {
+  local answers questions pid
+  coproc CLOCK { db -qtA -c "SET application_name = 'stress-clock'" -f -; }
+  answers=${CLOCK[0]} questions=${CLOCK[1]} pid=$CLOCK_PID
+  compose exec -T "$1" node clock.mjs watch <&"$answers" >&"$questions" || true
+  exec {questions}>&- {answers}<&-
+  wait "$pid" || true
+}
 into_loader() { loader -e 'require("fs").writeFileSync("/tmp/" + process.argv[1], require("fs").readFileSync(0), {mode:0o600})' "$1"; }
 end_sessions() {
   db -qtA -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = '$1'" >/dev/null
@@ -104,7 +113,10 @@ pause_stage() {
 
 start_measurement() {
   check_clock loader before
-  if (( delivery )); then check_clock receivers before; fi
+  if (( delivery )); then
+    watch_clock receivers 2> "$results/receiver-clock.err" &
+    clock_job=$!
+  fi
   db -qtA -c "SET application_name = 'stress-queues'" -f - < docker/stress/queues.sql > "$results/queues.txt" 2> "$results/queues.err" &
   queues_job=$!
   if (( diagnose )); then

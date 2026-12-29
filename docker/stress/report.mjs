@@ -11,9 +11,11 @@ const run = JSON.parse(read('run.json'));
 const stored = [];
 const aside = [];
 for (const [kind, ...row] of rows('stages.txt')) (kind === 'stored' ? stored : aside).push(row);
+// A damaged line counts as a broken sample and does not stop the scoring.
+const sample = line => { try { return JSON.parse(line); } catch { return null; } };
 const deliveries = s.delivery && {
   alerts: rows('alerts.txt'), receipts: rows('receipts.txt'),
-  receiverClocks: {before: JSON.parse(read('receiver-clock-before.json')), after: JSON.parse(read('receiver-clock-after.json'))}
+  clockSamples: read('receiver-clock.txt').split('\n').filter(Boolean).map(sample)
 };
 const optional = name => existsSync('/tmp/' + name);
 const result = {
@@ -29,10 +31,15 @@ writeFileSync('/tmp/result.json', JSON.stringify(result, null, 1));
 
 const seconds = ms => ms === null ? 'never' : (ms / 1000).toFixed(2);
 const three = w => [w.p50, w.p95, w.p99].map(seconds).join(' / ').padEnd(24);
-for (const phase of ['warmup', 'steady', 'burst']) {
-  if (!result.all[phase]) continue;
-  console.log(`\n${phase === 'steady' ? 'Steady load, scored' : phase === 'warmup' ? 'Warm-up, not scored' : 'Burst, not scored'}. ` +
-    'Seconds at p50 / p95 / p99 of events.');
+const TITLES = {
+  firstMinute: result.firstMinuteScored ? 'First minute on an empty database, partly scored' : 'First minute on an empty database, not scored',
+  warmup: 'Whole warm-up, not scored', steady: 'Steady load, scored', burst: 'Burst, not scored',
+  afterBurst: 'Steady load after the burst, not scored'
+};
+// With the default the warm-up is the first minute.
+const PHASES = Object.keys(TITLES).filter(p => result.all[p] && !(p === 'warmup' && s.warmupSeconds === 60));
+for (const phase of PHASES) {
+  console.log(`\n${TITLES[phase]}. Seconds at p50 / p95 / p99 of events.`);
   console.log('customer    events  accepted, first attempt  accepted, schedule       searchable, first attempt  searchable, schedule');
   const lines = phase === 'steady' ? Object.entries(result.customers)
     : ['worst', 'smallest', 'largest'].map(role => [result[role], result.customers[result[role]]]);
@@ -43,6 +50,14 @@ for (const phase of ['warmup', 'steady', 'burst']) {
   }
 }
 if (result.firstMinuteScored) console.log('\nThe scored time includes part of the first minute on an empty database.');
+console.log('\nWhen scoring began');
+const late = Object.entries(result.customers).filter(([, c]) => c.atStart.backlog);
+if (!late.length) console.log('  no customer had a backlog or was behind schedule.');
+for (const [customer, {atStart: {backlog, behindScheduleMs, clearedAfterMs, ...waiting}}] of late) {
+  const queues = Object.entries(waiting).filter(([, w]) => w.count).map(([queue, w]) => `${queue} ${w.count}, oldest ${seconds(w.oldestMs)} s`);
+  console.log(`  ${customer} was ${seconds(behindScheduleMs)} s behind schedule. ${queues.join('. ')}. ` +
+    (clearedAfterMs === null ? 'This was never cleared.' : `Cleared ${seconds(clearedAfterMs)} s later.`));
+}
 console.log(`\nWorst customer ${result.worst}, smallest ${result.smallest}, largest ${result.largest}.`);
 console.log('Unfinished events', JSON.stringify(result.unfinished));
 for (const [customer, c] of Object.entries(result.customers)) {
@@ -53,23 +68,30 @@ for (const c of Object.values(result.customers)) for (const [k, n] of Object.ent
 console.log('Refused attempts', JSON.stringify(refused));
 const d = result.delivery;
 if (d) {
-  console.log('\nRequired alerts, seconds at p50 / p95 / p99 until the receiver confirmed them. Scored time only.');
-  console.log('customer  receiver    required  from first attempt       from schedule            recorded to confirmed');
-  for (const [customer, c] of Object.entries(d.customers)) {
-    const m = c.steady;
-    if (m) console.log(customer.padEnd(9), c.receiver.padEnd(11), String(m.required).padStart(8), '', three(m.delivered.fromFirstAttempt),
-      three(m.delivered.fromSchedule), three(m.recordedToConfirmed));
+  for (const phase of PHASES) {
+    console.log(`\nRequired alerts, seconds at p50 / p95 / p99 until the receiver confirmed them. ${TITLES[phase]}.`);
+    console.log('customer  receiver    required  from first attempt       from schedule            recorded to confirmed');
+    const shown = phase === 'steady' ? Object.keys(d.customers) : [...new Set([result.worst, result.smallest, result.largest])];
+    for (const customer of shown) {
+      const c = d.customers[customer], m = c?.[phase];
+      if (m) console.log(customer.padEnd(9), c.receiver.padEnd(11), String(m.required).padStart(8), '', three(m.delivered.fromFirstAttempt),
+        three(m.delivered.fromSchedule), three(m.recordedToConfirmed));
+    }
   }
   console.log('Alerts of the whole run. Only the healthy receivers are judged.');
   for (const group of ['healthy', 'faulty', 'unapproved']) if (d[group].alerts) console.log(' ', group.padEnd(11), JSON.stringify(d[group]));
   for (const [customer, c] of Object.entries(d.customers)) {
     if (c.receiver !== 'healthy' || c.alerts !== c.delivered || c.deliveredAgain) {
-      const {warmup, steady, burst, receiver, ...counts} = c;
+      const {firstMinute, warmup, steady, burst, afterBurst, receiver, ...counts} = c;
       console.log(' ', customer, receiver, JSON.stringify(counts));
     }
   }
   console.log('Receiver times against recorded delivery times', JSON.stringify(d.check));
-  console.log(`Clock offsets of receivers and database ${d.receiverClocks.before.offsetMs.toFixed(1)} and ${d.receiverClocks.after.offsetMs.toFixed(1)} ms.\n`);
+  const {changes, ...clock} = d.clock;
+  console.log('Clocks of receivers and database', JSON.stringify(clock));
+  console.log(changes.length ? `Their distance changed ${changes.length} times: ` + changes.map(c => `${c.byMs} ms after ${seconds(c.atMs)} s`).join(', ') + '.'
+    : 'No change of their distance was larger than the uncertainty of the samples.');
+  console.log('');
 }
 const stages = [['unaccepted', 'to be accepted'], ['unstored', 'to be stored'], ['unpublished', 'to be published']];
 if (d) stages.push(['undelivered', 'to be delivered']);
@@ -78,6 +100,11 @@ for (const [stage, text] of stages) {
   const oldest = result.queues.reduce((a, q) => q[stage].oldestMs > a[stage].oldestMs ? q : a, result.queues[0]);
   if (most) console.log(`Most ${stage === 'undelivered' ? 'alerts' : 'events'} waiting ${text}: ${most[stage].count} after ${seconds(most.atMs)} s. ` +
     `Longest wait: ${seconds(oldest[stage].oldestMs)} s, ${oldest[stage].worst?.customer ?? 'nobody'} after ${seconds(oldest.atMs)} s.`);
+}
+console.log(result.drain.after === 'burst' ? `Queues after the burst, which ended after ${seconds(result.drain.fromMs)} s` : 'Queues after the end of the load');
+for (const [queue, w] of Object.entries(result.drain.queues)) {
+  console.log(`  ${queue.padEnd(12)} most ${w.most}, oldest ${w.oldestMs === null ? 'unknown' : seconds(w.oldestMs) + ' s'}, ` +
+    (w.afterMs === null ? 'did not drain' : `drained after ${seconds(w.afterMs)} s`) + (w.customer ? `, last ${w.customer}.` : '.'));
 }
 const {copies, reader, publication: q} = result;
 copies.intake.forEach((c, i) => console.log(`Intake copy ${i + 1}: ${c.firstSentPercent}% of the scored events first, ` +
@@ -103,8 +130,9 @@ console.log(result.emptyAfterMs === null ? 'The queues did not become empty.'
   : `All queues were empty ${seconds(result.emptyAfterMs)} s after the last scheduled event.`);
 console.log(`Clock offsets ${result.clocks.before.offsetMs.toFixed(1)} and ${result.clocks.after.offsetMs.toFixed(1)} ms. ` +
   `Look-ups ${JSON.stringify(result.lookups)}.`);
-const {services, samples, ...machine} = result.hardware;
+const {services, samples, disk, ...machine} = result.hardware;
 console.log('Machine', JSON.stringify({...machine, samples}));
+console.log(disk.unavailable ? `Disk use is unknown, because ${disk.unavailable}.` : 'Disk ' + JSON.stringify(disk));
 for (const [name, u] of Object.entries(services)) {
   console.log(`  ${name.padEnd(20)} CPU mean ${u.cpuPercentMean}%, max ${u.cpuPercentMax}%, memory max ${u.memoryMiBMax} MiB`);
 }

@@ -1,9 +1,12 @@
 // Turns the records of a measured run into waiting times for each customer and
 // a verdict. No I/O, so tests need no stack. All times are in milliseconds
 // since the load began, on the clock of the loader.
+import {ALERT_QUEUE, EVENT_QUEUES, atStart, drained} from './backlog.mjs';
 import {scoreDelivery} from './delivered.mjs';
+import {diskUse} from './disk.mjs';
 import {clockError, highest, plus, round, sum, waiting} from './percentiles.mjs';
 import {publication, WORKERS_PER_COPY} from './publication.mjs';
+import {FIRST_MINUTE_MS} from './schedule.mjs';
 
 const OWN_DELAY_SHARE = 0.01;
 const STOLEN_PERCENT = 5;
@@ -14,13 +17,12 @@ const LOOKUP_LIMIT_MS = 2000;
 // Queues are sampled every 2 s, and docker stats needs a few seconds for each sample.
 const QUEUE_GAP_MS = 10000;
 const HARDWARE_GAP_MS = 30000;
-const FIRST_MINUTE_MS = 60000;
 // A request that began in time can end a little later.
 const READER_OVERLAP_MS = 5000;
 const READER_COVERS = 0.9;
 // The schedule gives equal shares, except that whole batches do not divide evenly.
 const SHARE_TOLERANCE_PERCENT = 10;
-const PHASES = ['warmup', 'steady', 'burst'];
+const PHASES = ['warmup', 'steady', 'burst', 'afterBurst'];
 const STAGES = ['neverAccepted', 'acceptedNotStored', 'storedNotPublished', 'setAside'];
 
 function longestGap(times, from, to) {
@@ -231,7 +233,7 @@ function checkReader(planned, reader, warmup, scoredEnd) {
     ? [`The live reader covered ${round(covered / 1000)} of ${(scoredEnd - warmup) / 1000} scored seconds`] : [];
 }
 
-export function score({settings, run, stored, aside, samples, clocks, stats, project, machine, lookups, alerts, receipts, receiverClocks, reader, analyzed, diagnosis}) {
+export function score({settings, run, stored, aside, samples, clocks, stats, project, machine, lookups, alerts, receipts, clockSamples, reader, analyzed, diagnosis}) {
   const {limits} = settings;
   const offset = (clocks.before.offsetMs + clocks.after.offsetMs) / 2;
   const toLoader = ms => ms - offset - run.startedAtMs;
@@ -247,6 +249,8 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
       const batches = own.filter(b => b.phase === phase);
       if (batches.length) phases[phase] = measure(batches);
     }
+    const early = own.filter(b => b.due < FIRST_MINUTE_MS);
+    if (early.length) phases.firstMinute = measure(early);
     const refusals = {};
     for (const b of run.batches.filter(b => b.customer === customer)) {
       for (const [kind, n] of Object.entries(b.refusals)) refusals[kind] = (refusals[kind] ?? 0) + n;
@@ -257,7 +261,11 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const stages = Object.fromEntries(STAGES.map(s => [s, sum(roster.map(c => customers[c].unfinished[s]))]));
   const unfinished = {total: sum(Object.values(stages)), ...stages};
   const published = joined.flatMap(b => b.groups.map(g => g.published));
-  const delivery = settings.delivery && scoreDelivery({settings, joined, alerts, receipts, receiverClocks, toLoader});
+  const delivery = settings.delivery && scoreDelivery({settings, joined, alerts, receipts, clockSamples, toLoader});
+  const queued = delivery?.queued ?? [];
+  for (const customer of roster) {
+    customers[customer].atStart = atStart(joined.filter(b => b.customer === customer), queued.filter(a => a.customer === customer), settings.warmupSeconds * 1000);
+  }
   const emptyAfterMs = published.includes(null) || unfinished.total || delivery?.waiting ? null
     : Math.max(0, round(highest([...published, ...delivery?.arrivals ?? []]) - run.endMs));
 
@@ -278,6 +286,21 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   }
   if (unfinished.total) missed.push(`${unfinished.total} events did not finish before the drain deadline`);
   else if (emptyAfterMs > limits.emptyMs) missed.push(`Queues were empty after ${emptyAfterMs} ms, limit ${limits.emptyMs} ms`);
+
+  const series = queues(joined, samples, toLoader);
+  const steadyEnd = (settings.warmupSeconds + settings.steadySeconds) * 1000, burst = settings.burstSeconds > 0;
+  // Without a burst this is the end of the load.
+  const drain = {after: burst ? 'burst' : 'load', fromMs: burst ? steadyEnd + settings.burstSeconds * 1000 : run.endMs, queues: {}};
+  const left = drained(joined, queued, drain.fromMs);
+  const since = series.filter(q => q.atMs >= (burst ? steadyEnd : settings.warmupSeconds * 1000));
+  for (const [queue, text] of Object.entries({...EVENT_QUEUES, ...delivery && ALERT_QUEUE})) {
+    const peak = field => since.length ? highest(since.map(q => q[queue][field])) : null;
+    drain.queues[queue] = {most: peak('count'), oldestMs: peak('oldestMs'), ...left[queue]};
+    // If the load ends with the burst, the limit for empty queues says the same.
+    if (settings.afterBurstSeconds && left[queue].afterMs > limits.emptyMs) {
+      missed.push(`${text} were drained ${left[queue].afterMs} ms after the burst, limit ${limits.emptyMs} ms`);
+    }
+  }
 
   if (delivery) missed.push(...delivery.missed);
 
@@ -310,7 +333,6 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
 
   if (checked.contradicted) unfit.push(`${checked.contradicted} gateway look-ups contradict the commit times`);
   if (!checked.confirmed && scored.some(b => b.groups.some(g => g.stored !== null))) unfit.push('No gateway look-up confirmed a commit time');
-  const series = queues(joined, samples, toLoader);
   const unsampled = longestGap(series.map(q => q.atMs), 0, run.endMs);
   if (!series.length || unsampled > QUEUE_GAP_MS) unfit.push(`Waiting events were not sampled for ${round(unsampled / 1000)} s`);
   // Whatever it measured, such a run says nothing about normal operation.
@@ -319,6 +341,8 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const {shares, unfit: idle} = copyShares(settings.copies, run.batches.filter(b => b.phase === 'steady'), run.lookupsByGateway, reader);
   unfit.push(...idle, ...checkReader(settings.reader, reader, window[0], window[0] + settings.steadySeconds * 1000));
   const notes = [];
+  const behind = roster.filter(c => customers[c].atStart.backlog);
+  if (behind.length) notes.push(`${behind.join(', ')} had a backlog or ${behind.length > 1 ? 'were' : 'was'} behind schedule when scoring began. The scored times include that.`);
   const refreshed = analyzed.length ? {fromMs: round(toLoader(analyzed[0].from)), toMs: round(toLoader(analyzed[0].to))} : null;
   if (settings.analyze && !refreshed) unfit.push('The statistics were not refreshed as planned');
   if (refreshed) notes.push(`The statistics of ${settings.analyze.tables.join(' and ')} were refreshed on purpose after ${round(refreshed.fromMs / 1000)} s. The product does not do that.`);
@@ -336,9 +360,11 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
     notes, analyzed: refreshed, reader, copies: shares,
     ...diagnosis && {publication: publication({...diagnosis, toLoader, workers: WORKERS_PER_COPY * settings.copies.enrichment})},
     customers, ...delivery && {delivery: delivery.result},
-    all: Object.fromEntries(PHASES.map(p => [p, joined.filter(b => b.phase === p)]).filter(([, b]) => b.length).map(([p, b]) => [p, measure(b)])),
+    drain,
+    all: Object.fromEntries([...PHASES.map(p => [p, joined.filter(b => b.phase === p)]),
+      ['firstMinute', joined.filter(b => b.due < FIRST_MINUTE_MS)]].filter(([, b]) => b.length).map(([p, b]) => [p, measure(b)])),
     clocks: {...clocks, driftLimitMs: limits.clockMs}, ownDelay: {eventsTooLate: late, scoredEvents},
-    lookups: checked, hardware: {...totals, ...usage}, queues: series
+    lookups: checked, hardware: {...totals, ...usage, disk: diskUse(machine.disk, machine.samples, ...window)}, queues: series
   };
 }
 

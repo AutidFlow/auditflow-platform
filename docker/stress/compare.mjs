@@ -12,7 +12,7 @@ const COLUMNS = [
   ['accepted', 'accepted p95 s', seconds], ['searchable', 'searchable p95 s', seconds],
   ['published', 'stored to published p95 s', seconds], ['delivered', 'alert p95 s', seconds],
   ['waiting', 'most unpublished', plain], ['oldest', 'oldest unpublished s', seconds],
-  ['empty', 'empty after s', seconds], ['unfinished', 'unfinished', plain], ['refused', 'refused', plain],
+  ['drained', 'burst drained after s', seconds], ['empty', 'empty after s', seconds], ['unfinished', 'unfinished', plain], ['refused', 'refused', plain],
   ['database', 'PostgreSQL CPU %', plain]
 ];
 
@@ -27,6 +27,8 @@ export function figures(r) {
     accepted: slowest(steady, m => m.accepted.fromFirstAttempt.p95), searchable: slowest(steady, m => m.searchable.fromFirstAttempt.p95),
     published: slowest(steady, m => m.storedToPublished.p95), delivered: slowest(healthy, m => m.delivered.fromFirstAttempt.p95),
     waiting: highest(r.queues.map(q => q.unpublished.count)), oldest: highest(r.queues.map(q => q.unpublished.oldestMs)),
+    // Of the slowest queue. An older result has no such record.
+    drained: r.drain?.after === 'burst' ? highest(Object.values(r.drain.queues).map(q => never(q.afterMs))) : undefined,
     empty: never(r.emptyAfterMs), unfinished: r.unfinished.total,
     refused: sum(customers.flatMap(c => Object.values(c.refusals))), database: r.hardware.services.postgres?.cpuPercentMean
   };

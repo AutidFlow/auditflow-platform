@@ -45,6 +45,23 @@ test('a burst follows the steady time at its own rate', () => {
   assert.ok(Math.abs(events(all) - 160000) <= 1600);
 });
 
+test('the steady load can go on after a burst', () => {
+  const p = plan(settings({RATE: '1000', BURST_RATE: '4000', BURST_SECONDS: '10', AFTER_BURST_SECONDS: '20', LARGEST_PERCENT: '40'}));
+  assert.equal(p.endMs, 150000);
+  const all = Array.from({length: 16}, (_, i) => ordinary(p, i)).flat();
+  const during = phase => events(all.filter(b => p.phase(b.due) === phase));
+  assert.ok(Math.abs(during('burst') - 40000) <= 1600);
+  assert.ok(Math.abs(during('afterBurst') - 20000) <= 1600, String(during('afterBurst')));
+  assert.ok(all.every(b => b.due < p.endMs));
+  assert.throws(() => settings({AFTER_BURST_SECONDS: '5'}), /AFTER_BURST_SECONDS needs BURST_SECONDS/);
+});
+
+test('a longer warm-up moves the scored time and gives the live reader more', () => {
+  const s = settings({RATE: '4000', BATCH: '500', LARGEST_PERCENT: '40', WARMUP_SECONDS: '180', DELIVERY: '1'}), p = plan(s);
+  assert.deepEqual([p.phase(179999), p.phase(180000), p.phase(240000), p.endMs], ['warmup', 'steady', 'burst', 240000]);
+  assert.equal(s.reader.seconds, 180);
+});
+
 test('the deliberate repeats follow their originals and stay in the warm-up', () => {
   const p = plan(settings({RATE: '1000', LARGEST_PERCENT: '40'}));
   const list = sends(p, 15);

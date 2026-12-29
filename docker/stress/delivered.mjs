@@ -1,8 +1,9 @@
 // Turns alert rows and receipts into delivery times for each customer. No
 // I/O, so tests need no stack. The result times are on the clock of the loader.
 import {reliable} from './delivery.mjs';
-import {clockError, plus, round, sum, waiting} from './percentiles.mjs';
-import {EVENTS_PER_ALERT, MIN_ALERTS} from './schedule.mjs';
+import {ALLOWANCE_LIMIT_MS, GAP_LIMIT_MS, track} from './drift.mjs';
+import {plus, round, sum, waiting} from './percentiles.mjs';
+import {EVENTS_PER_ALERT, FIRST_MINUTE_MS, MIN_ALERTS} from './schedule.mjs';
 
 // The sender records a confirmation in a statement that may take this long.
 const SETTLE_LIMIT_MS = 2000;
@@ -35,28 +36,33 @@ function checkSuppressed(rows, cooldownMs) {
 const count = (list, outcome) => list.filter(a => a.outcome === outcome).length;
 const outcomes = list => Object.fromEntries(OUTCOMES.map(o => [o, count(list, o)]));
 
-export function scoreDelivery({settings, joined, alerts, receipts, receiverClocks, toLoader}) {
+export function scoreDelivery({settings, joined, alerts, receipts, clockSamples, toLoader}) {
   const {limitMs, cooldownSeconds, receivers} = settings.delivery;
   const kindOf = customer => receivers[customer] ?? 'healthy';
-  const offset = (receiverClocks.before.offsetMs + receiverClocks.after.offsetMs) / 2;
-  const error = clockError(receiverClocks);
+  // From the clock of the receiver to that of PostgreSQL. The distance changes during a run.
+  const clock = track(clockSamples);
   const [receiver, ...arrived] = receipts;
   const breaches = Object.entries(receiver.violations).map(([reason, n]) => `${n} requests: ${reason}`);
   if (receiver.forgotten) breaches.push(`The receiver did not remember ${receiver.forgotten} alerts`);
 
   // The receiver was read after the database, so it can know more.
   const readAt = alerts.find(([kind]) => kind === 'taken')[1];
-  const before = receiverTime => receiverTime + offset <= readAt - error;
+  const before = receiverTime => {
+    const latest = clock.latest(receiverTime);
+    return latest !== null && latest <= readAt;
+  };
+  let firstArrival = Infinity;
   const rows = new Map(), byId = new Map();
   for (const [kind, customer, eventId, id, state, attempts, recorded, settled] of alerts) {
     if (kind !== 'alert') continue;
-    const row = {customer, state, attempts, at: recorded, recorded: toLoader(recorded), settled: settled === null ? null : toLoader(settled)};
+    const row = {customer, state, attempts, at: recorded, recorded: toLoader(recorded), settled};
     rows.set(customer + ' ' + eventId, row);
     byId.set(id, row);
   }
   checkSuppressed([...rows.values()], cooldownSeconds * 1000);
   for (const [customer, id, first, last, requests, confirmed, confirmations] of arrived) {
     const row = byId.get(id);
+    firstArrival = Math.min(firstArrival, first);
     if (kindOf(customer) === 'unapproved') breaches.push('An alert reached the unapproved customer ' + customer);
     if (!row) {
       if (before(first)) breaches.push(customer + ' received an alert that is not in the database');
@@ -64,7 +70,8 @@ export function scoreDelivery({settings, joined, alerts, receipts, receiverClock
     }
     if (row.customer !== customer) breaches.push(`${customer} received an alert that belongs to another customer`);
     if (before(last) && confirmations > row.attempts) breaches.push(customer + ' confirmed an alert more often than it was sent');
-    row.confirmed = confirmed === null ? null : toLoader(confirmed + offset);
+    row.confirmedAt = confirmed;
+    row.confirmed = confirmed === null ? null : toLoader(confirmed + clock.offset(confirmed));
     row.confirmations = confirmations;
     row.requests = requests;
   }
@@ -80,7 +87,7 @@ export function scoreDelivery({settings, joined, alerts, receipts, receiverClock
   }));
   if (rows.size) throw Error('The database holds alerts that no sent event explains');
 
-  const check = {compared: 0, contradicted: 0, settledLate: 0, maxMsAfterConfirmation: null};
+  const check = {compared: 0, contradicted: 0, unchecked: 0, settledLate: 0, maxMsAfterConfirmation: null, mostAllowedMs: null};
   for (const a of expected) {
     if (!['delivered', 'partial'].includes(a.outcome)) continue;
     if (kindOf(a.customer) === 'unapproved') {
@@ -89,11 +96,18 @@ export function scoreDelivery({settings, joined, alerts, receipts, receiverClock
       // A partly delivered alert was confirmed on the one channel that is approved.
       breaches.push(a.customer + ' has a delivered alert without a confirmation of its receiver');
     } else if (a.confirmations === 1) {
-      const behind = a.settled - a.confirmed;
+      const allowed = clock.allowance(a.confirmedAt);
+      // Near a large step or without samples the comparison would excuse too much.
+      if (allowed === null || allowed > ALLOWANCE_LIMIT_MS) {
+        check.unchecked++;
+        continue;
+      }
+      const behind = a.settled - a.confirmedAt - clock.offset(a.confirmedAt);
       check.compared++;
+      check.mostAllowedMs = Math.max(check.mostAllowedMs ?? 0, Math.round(allowed * 100) / 100);
       check.maxMsAfterConfirmation = Math.max(check.maxMsAfterConfirmation ?? -Infinity, round(behind));
-      if (behind < -error) check.contradicted++;
-      else if (behind > SETTLE_LIMIT_MS + error) check.settledLate++;
+      if (a.settled < clock.earliest(a.confirmedAt)) check.contradicted++;
+      else if (a.settled > clock.latest(a.confirmedAt) + SETTLE_LIMIT_MS) check.settledLate++;
     }
   }
 
@@ -111,6 +125,8 @@ export function scoreDelivery({settings, joined, alerts, receipts, receiverClock
   for (const [customer, own] of byCustomer) {
     const receiver = kindOf(customer);
     const phases = Object.fromEntries([...Map.groupBy(own, a => a.phase)].map(([phase, list]) => [phase, measure(list)]));
+    const early = own.filter(a => a.due < FIRST_MINUTE_MS);
+    if (early.length) phases.firstMinute = measure(early);
     customers[customer] = {receiver, alerts: own.length, ...outcomes(own),
       // What arrived at the receiver, whatever it answered.
       requests: sum(own.map(a => a.requests)),
@@ -136,7 +152,17 @@ export function scoreDelivery({settings, joined, alerts, receipts, receiverClock
   const unexplained = count(expected, 'wronglySuppressed');
   if (unexplained) missed.push(`${unexplained} alerts were suppressed without a cooldown that explains it`);
   if (check.contradicted) unfit.push(`${check.contradicted} deliveries were recorded before the receiver confirmed them`);
-  if (!(error <= settings.limits.clockMs)) unfit.push(`The clocks of receivers and database can differ by ${round(error)} ms more at the end than at the start`);
+  const {summary} = clock;
+  const apart = summary.highestOffsetMs - summary.lowestOffsetMs;
+  const compared = 'The clocks of receivers and database were ';
+  if (summary.broken) unfit.push(`${summary.broken} comparisons of the clocks are broken`);
+  if (summary.longestGapMs === null) unfit.push(compared + 'never compared during the run');
+  else {
+    if (summary.longestGapMs > GAP_LIMIT_MS) unfit.push(compared + `not compared for ${round(summary.longestGapMs / 1000)} s`);
+    if (!clock.covers(firstArrival, readAt)) unfit.push(compared + 'not compared from the first alert to the reading of the database');
+    if (check.unchecked) unfit.push(`${check.unchecked} deliveries cannot be checked, because a clock moved too far near them or was not compared`);
+  }
+  if (apart > settings.limits.clockMs) unfit.push(`The clocks of receivers and database moved ${round(apart)} ms apart`);
 
   // The run waits for these. An unreliable receiver can keep its alerts waiting for the whole retry time.
   const waitsFor = expected.filter(a => a.outcome === 'notRecorded' || a.outcome === 'pending' && reliable(kindOf(a.customer)));
@@ -144,7 +170,11 @@ export function scoreDelivery({settings, joined, alerts, receipts, receiverClock
   return {
     missed, unfit, breaches, waiting: waitsFor.length,
     arrivals: expected.filter(a => a.confirmed !== null && reliable(kindOf(a.customer))).map(a => a.confirmed),
+    // What was given up or suppressed waits for nothing. An unreliable receiver decides itself how long its alerts wait.
+    queued: expected.filter(a => ['delivered', 'partial', 'pending'].includes(a.outcome) && reliable(kindOf(a.customer)))
+      .map(a => ({customer: a.customer, due: a.due, recorded: a.recorded, confirmed: a.outcome === 'pending' ? null : a.confirmed})),
     result: {limitMs, healthy, faulty, unapproved: group(kind => kind === 'unapproved'), waiting: waitsFor.length,
-      check, breaches: [...new Set(breaches)], receiverClocks, customers}
+      check, breaches: [...new Set(breaches)],
+      clock: {...summary, changes: summary.changes.map(({at, byMs}) => ({atMs: round(toLoader(at)), byMs}))}, customers}
   };
 }
