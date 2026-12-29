@@ -7,7 +7,7 @@ import { createInterface } from 'node:readline';
 import { now } from './clock.mjs';
 import { gateways, share } from './copies.mjs';
 import { consistent } from './delivery.mjs';
-import { settings } from './schedule.mjs';
+import { READER_ENDS_EARLY_MS, READER_REQUEST_MS, settings } from './schedule.mjs';
 
 const mode = process.argv[2] ?? 'final';
 // A separate pair reader has neither a signing key nor a fixture clock.
@@ -112,7 +112,7 @@ let nextRequest = 0;
 async function request(tenant, path, { groups, headers = {}, post, method, status = [200], csv = false } = {}) {
   for (let attempt = 0; ; attempt++) {
     const slot = Math.max(performance.now(), nextRequest);
-    nextRequest = slot + (mode === 'pairs' ? 55 : 65);
+    nextRequest = slot + (mode === 'pairs' ? 55 : READER_REQUEST_MS);
     await sleep(slot - performance.now());
     metrics.requests++;
     const copy = turns.next();
@@ -127,7 +127,7 @@ async function request(tenant, path, { groups, headers = {}, post, method, statu
       },
       body: post && JSON.stringify(post),
     });
-    turns.answered(copy);
+    turns.answered(copy, response.status);
     if ((response.status === 429 || response.status === 503) && attempt < 5) {
       onlyTenant(null, await response.text(), 'retry response');
       metrics.retries++;
@@ -469,7 +469,7 @@ async function awaitPhase({ atSeconds, seconds }) {
   }
   const begin = load + 1000 * atSeconds;
   await sleep(Math.max(0, Math.ceil(begin - now())));
-  liveUntil = performance.now() + begin + 1000 * seconds - 3000 - now();
+  liveUntil = performance.now() + begin + 1000 * seconds - READER_ENDS_EARLY_MS - now();
   return load;
 }
 

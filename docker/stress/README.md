@@ -163,7 +163,9 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 
 The warm-up must be long enough for the smallest customer to send its first
 500 events and repeat them. The runner refuses a shorter one. With less than
-60 seconds the summary says that part of the first minute was scored. A larger `RATE`
+60 seconds the summary says that part of the first minute was scored. The live
+reader also needs time to find its first events, 10 seconds with 16 customers and
+15 with 100. The runner refuses a shorter phase for it. A larger `RATE`
 needs a larger `BATCH`, because all senders share the request limit of one address.
 
 ### Read the result
@@ -258,9 +260,12 @@ with one of them. The loader therefore calls each copy by the name of its contai
   That keeps its events in order, and the final checks verify the order.
 - **Gateway.** The live reader, the look-ups and the final reads each take the
   copies in turn. The withdrawal of access is checked at every copy.
-- The result lists the share, answers and accepted events of each copy.
-  A run is unfit if a copy answered nothing or its share of the scored events
-  is more than 10 percentage points away from an equal one.
+- The result lists the share, answers, refusals and accepted events of each copy.
+  A run is unfit if a copy of intake accepted nothing in the scored time while
+  another one did, or if its share of the events, first sent or accepted, is more
+  than 10 percentage points away from an equal one. Otherwise a copy that refuses
+  everything would stay hidden, because the next copy accepts its batches.
+  A copy of the gateway must have given useful answers. Refusals and errors do not count.
 - The other checks follow the settings. All partitions must be assigned, and each
   copy of enrichment and alerting must have some, before the load and at the end.
   The number of containers must be exact, and none may have restarted.
@@ -329,10 +334,17 @@ machine affects all of them. Each run has its own folder with `run.log`,
 `exit` and its results. Run the same command again to continue an interrupted series.
 Runs that have finished are kept, and an interrupted one starts over. The series stops when less than
 `MIN_FREE_GB` (25) are free. Settings in the environment apply to every line that does not set them.
+Only the settings in the tables for measured runs and alert delivery are accepted, except `RESULTS`.
+Each run keeps its settings in `settings`. If they changed since a finished run, the series
+stops before its first run. Take another name or folder then.
 
 The table shows the median and the range. Times are those of the slowest customer. Only runs
 with exit code 0 or 3 count. The others are listed below the table with the reason.
 An event that never finished counts as `never`, which is slower than any time.
+A configuration whose runs used different settings gets no figures, and the exit code is 1.
+Two configurations with the same settings are pointed out.
+
+`bash docker/stress/series.test.sh` checks without Docker which lists are refused.
 
 ## Measure alert delivery
 

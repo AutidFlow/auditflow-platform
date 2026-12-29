@@ -12,8 +12,10 @@ test('one copy is reached by the name of its service, several by their own names
 test('requests without a schedule take the copies in turn', () => {
   const turns = share(3);
   assert.deepEqual([1, 2, 3, 4].map(() => turns.next()), [0, 1, 2, 0]);
-  turns.answered(0);
-  turns.answered(0);
-  turns.answered(2);
+  turns.answered(0, 200);
+  turns.answered(0, 404);
+  turns.answered(2, 403);
+  // A copy that only refuses or fails does no work.
+  for (const status of [429, 500, 503]) turns.answered(1, status);
   assert.deepEqual(turns.counts, [2, 0, 1]);
 });

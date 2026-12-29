@@ -117,7 +117,7 @@ async function lookUp() {
           {headers: headers.get(tenant), signal: AbortSignal.timeout(10000)});
         text = await response.text();
         kind = response.status;
-        gatewayTurns.answered(copy);
+        gatewayTurns.answered(copy, response.status);
       } catch (error) {
         kind = failureKind(error);
       }

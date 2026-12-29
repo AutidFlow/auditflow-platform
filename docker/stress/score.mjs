@@ -192,23 +192,30 @@ function copyShares({intake, gateway}, batches, lookups, reader) {
   const each = (copies, share) => Array.from({length: copies}, (_, copy) => share(copy));
   const events = list => sum(list.map(b => b.count));
   const sent = batches.filter(b => b.attempted !== null);
+  const accepted = events(batches.filter(b => b.acceptedBy !== null));
   const answers = each(gateway, copy => lookups[copy] + (reader?.byGateway[copy] ?? 0));
   const shares = {
-    intake: each(intake, copy => ({
-      firstSentPercent: percent(events(sent.filter(b => b.copy === copy)), events(sent)),
-      tried: sum(batches.map(b => b.tried[copy])), answered: sum(batches.map(b => b.answered[copy])),
-      acceptedEvents: events(batches.filter(b => b.acceptedBy === copy))
-    })),
+    intake: each(intake, copy => {
+      const own = batches.filter(b => b.acceptedBy === copy);
+      const answered = sum(batches.map(b => b.answered[copy]));
+      return {
+        firstSentPercent: percent(events(sent.filter(b => b.copy === copy)), events(sent)),
+        tried: sum(batches.map(b => b.tried[copy])), answered, refused: answered - own.length,
+        acceptedEvents: events(own), acceptedPercent: percent(events(own), accepted)
+      };
+    }),
     gateway: answers.map(answered => ({answered, percent: percent(answered, sum(answers))}))
   };
   const unfit = [];
-  shares.intake.forEach(({firstSentPercent, answered}, copy) => {
+  const uneven = share => Math.abs(share - 100 / intake) > SHARE_TOLERANCE_PERCENT;
+  shares.intake.forEach(({firstSentPercent, answered, refused, acceptedEvents, acceptedPercent}, copy) => {
     if (!answered) unfit.push(`Copy ${copy + 1} of intake answered nothing in the scored time`);
-    else if (Math.abs(firstSentPercent - 100 / intake) > SHARE_TOLERANCE_PERCENT) {
-      unfit.push(`Copy ${copy + 1} of intake got ${firstSentPercent}% of the scored events first`);
-    }
+    else if (uneven(firstSentPercent)) unfit.push(`Copy ${copy + 1} of intake got ${firstSentPercent}% of the scored events first`);
+    // The next copy accepts what one refuses, so the limits can hide a copy that does no work.
+    else if (accepted && !acceptedEvents) unfit.push(`Copy ${copy + 1} of intake accepted nothing in the scored time and refused ${refused} batches`);
+    else if (accepted && uneven(acceptedPercent)) unfit.push(`Copy ${copy + 1} of intake accepted ${acceptedPercent}% of the accepted events`);
   });
-  answers.forEach((answered, copy) => { if (!answered) unfit.push(`Copy ${copy + 1} of the gateway answered nothing`); });
+  answers.forEach((answered, copy) => { if (!answered) unfit.push(`Copy ${copy + 1} of the gateway gave no useful answer`); });
   return {shares, unfit};
 }
 

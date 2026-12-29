@@ -81,8 +81,8 @@ for (const [stage, text] of stages) {
 }
 const {copies, reader, publication: q} = result;
 copies.intake.forEach((c, i) => console.log(`Intake copy ${i + 1}: ${c.firstSentPercent}% of the scored events first, ` +
-  `${c.answered} of ${c.tried} attempts answered, ${c.acceptedEvents} events accepted.`));
-copies.gateway.forEach((c, i) => console.log(`Gateway copy ${i + 1}: ${c.answered} answers to the live reader and the look-ups, ${c.percent}%.`));
+  `${c.answered} of ${c.tried} attempts answered, ${c.refused} refused, ${c.acceptedEvents} events accepted, ${c.acceptedPercent}%.`));
+copies.gateway.forEach((c, i) => console.log(`Gateway copy ${i + 1}: ${c.answered} useful answers to the live reader and the look-ups, ${c.percent}%.`));
 console.log(reader ? `Live reader from ${seconds(reader.fromMs)} to ${seconds(reader.toMs)} s, ${reader.requests} requests.` : 'No live reader.');
 if (q) {
   console.log('\nPublication queue');

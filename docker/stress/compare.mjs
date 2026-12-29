@@ -41,6 +41,11 @@ export function spread(values) {
 
 export function compare(runs) {
   const excluded = [];
+  const used = Map.groupBy(runs.filter(r => r.result), r => r.name);
+  const settingsOf = own => [...new Set(own.map(r => JSON.stringify(r.result.settings)))];
+  const mixed = [...used].filter(([, own]) => settingsOf(own).length > 1).map(([name]) => name);
+  const same = [...Map.groupBy([...used.keys()].filter(name => !mixed.includes(name)), name => settingsOf(used.get(name))[0]).values()]
+    .filter(names => names.length > 1);
   const rows = [...Map.groupBy(runs, r => r.name)].map(([name, own]) => {
     // Anything but met and missed limits says nothing about the speed.
     const scored = own.filter(r => r.result && [0, 3].includes(r.exit));
@@ -48,16 +53,17 @@ export function compare(runs) {
       const reason = !r.result ? 'no result' : r.exit === 4 ? r.result.unfit.join(', ') : 'a check failed';
       excluded.push(`${name}, run ${r.n}: exit ${r.exit}, ${reason}`);
     }
-    const all = scored.map(r => figures(r.result));
+    // Figures of different loads have no common median.
+    const all = mixed.includes(name) ? [] : scored.map(r => figures(r.result));
     const column = key => all.map(f => f[key]).filter(v => v !== undefined);
     return {name, runs: own.length, scored: scored.length, met: scored.filter(r => r.exit === 0).length,
       notes: [...new Set(scored.flatMap(r => r.result.notes))],
       figures: Object.fromEntries(COLUMNS.map(([key]) => [key, column(key).length ? spread(column(key)) : null]))};
   });
-  return {rows, excluded, revisions: [...new Set(runs.filter(r => r.result).map(r => r.result.revision))]};
+  return {rows, excluded, mixed, same, revisions: [...new Set(runs.filter(r => r.result).map(r => r.result.revision))]};
 }
 
-function print({rows, excluded, revisions}) {
+function print({rows, excluded, mixed, same, revisions}) {
   const cell = (value, text) => value === null ? '-' : value.low === value.high ? text(value.median)
     : `${text(value.median)} (${text(value.low)} to ${text(value.high)})`;
   const used = COLUMNS.filter(([key]) => rows.some(r => r.figures[key]));
@@ -71,6 +77,8 @@ function print({rows, excluded, revisions}) {
   for (const l of lines.slice(1)) console.log(row(l));
   console.log(`\nRevision ${revisions.join(' and ') || 'unknown'}.${revisions.length > 1 ? ' These runs do not compare one build.' : ''}`);
   for (const r of rows) for (const note of r.notes) console.log(`${r.name}: ${note}`);
+  for (const names of same) console.log(`${names.join(' and ')} used the same settings.`);
+  for (const name of mixed) console.log(`${name}: no figures, because its runs used different settings.`);
   for (const line of excluded) console.log('Left out.', line);
 }
 
@@ -81,5 +89,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     runs.push({name, n: Number(n), exit: Number(exit), result: json.join('\t') ? JSON.parse(json.join('\t')) : null});
   }
   if (!runs.length) throw Error('There are no saved runs');
-  print(compare(runs));
+  const table = compare(runs);
+  print(table);
+  if (table.mixed.length) process.exitCode = 1;
 }

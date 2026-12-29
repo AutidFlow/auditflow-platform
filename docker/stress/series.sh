@@ -17,6 +17,13 @@ cd "$(dirname "$0")/../.."
 repeats=${REPEATS:-3} min_free_gb=${MIN_FREE_GB:-25}
 [[ "$repeats" =~ ^[1-9][0-9]?$ && "$min_free_gb" =~ ^[0-9]{1,4}$ ]] || { echo "REPEATS must be 1..99 and MIN_FREE_GB a number" >&2; exit 2; }
 
+# What a measured run takes. It discards or sets all others itself, such as LARGEST.
+known=(TENANTS RATE BATCH LARGEST_PERCENT WARMUP_SECONDS MEASURE_SECONDS BURST_RATE BURST_SECONDS DRAIN_SECONDS
+  INTAKE_COPIES ENRICHMENT_COPIES ALERTING_COPIES GATEWAY_COPIES LIVE_READER DIAGNOSE ANALYZE_AT ANALYZE_TABLES
+  PAUSE_STAGE PAUSE_AT PAUSE_SECONDS ACCEPT_LIMIT_MS SCHEDULE_LIMIT_MS SEARCH_LIMIT_MS EMPTY_LIMIT_SECONDS
+  CLOCK_LIMIT_MS OWN_DELAY_LIMIT_MS OTHER_CPU_LIMIT_PERCENT DELIVERY DELIVERY_LIMIT_MS COOLDOWN_SECONDS
+  RECEIVERS RECEIVER_SLOW_MS RECEIVER_RETRY_AFTER_SECONDS)
+
 # Fills settings with the words of a line. Quotes keep a value with spaces together.
 read_settings() {
   local words setting
@@ -25,10 +32,16 @@ read_settings() {
   while IFS= read -r setting; do
     [[ -n "$setting" ]] || continue
     # A misspelt setting would silently compare a configuration with itself.
-    [[ "$setting" =~ ^([A-Z_]+)=(.*)$ ]] && grep -Fq "\${${BASH_REMATCH[1]}:-" docker/stress/{compose,measured,delivery}.yml ||
+    [[ "$setting" =~ ^([A-Z_]+)=(.*)$ && " ${known[*]} " = *" ${BASH_REMATCH[1]} "* ]] ||
       { echo "Unknown setting $setting" >&2; return 1; }
     settings+=("$setting")
   done <<<"$words"
+}
+
+# The settings of a line together with those of the environment, sorted.
+effective() {
+  read_settings "$1"
+  env ${settings[@]+"${settings[@]}"} bash -c 'for name; do if [[ -n "${!name-}" ]]; then echo "$name=${!name}"; fi; done' _ "${known[@]}" | sort
 }
 
 names=() lines=()
@@ -45,6 +58,16 @@ if [[ -n "$list" ]]; then
   (( ${#names[@]} )) || { echo "The list is empty" >&2; exit 2; }
 fi
 
+# A finished run is kept only if it belongs to the same configuration.
+for i in "${!names[@]}"; do
+  for ((n=1; n<=repeats; n++)); do
+    results="$folder/${names[i]}/$n"
+    [[ -f "$results/exit" ]] || continue
+    [[ -f "$results/settings" && "$(sort "$results/settings")" = "$(effective "${lines[i]}")" ]] ||
+      { echo "${names[i]}, run $n used other settings. Take another name or folder." >&2; exit 2; }
+  done
+done
+
 # Every configuration once, then every one again. A slow change of the machine
 # then affects all of them and not only the last.
 for ((n=1; n<=repeats; n++)); do
@@ -55,6 +78,7 @@ for ((n=1; n<=repeats; n++)); do
     if (( free < min_free_gb )); then echo "Only $free GB are free, so the series stops here" >&2; exit 1; fi
     mkdir -p "$results"
     rm -f "$results/result.json"
+    effective "${lines[i]}" > "$results/settings"
     read_settings "${lines[i]}"
     echo "${names[i]}, run $n of $repeats: ${settings[*]-}"
     code=0

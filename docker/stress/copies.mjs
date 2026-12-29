@@ -7,11 +7,12 @@ export function hosts(service, copies, project) {
   return Array.from({length: copies}, (_, i) => `${project}-${service}-${i + 1}`);
 }
 
-// Takes the copies in turn and counts what each of them answered.
+// Takes the copies in turn and counts the useful answers of each. A copy that
+// only refuses or fails does no work, although the next one hides that.
 export function share(copies) {
   let turn = 0;
   const counts = Array(copies).fill(0);
-  return {counts, next: () => turn++ % copies, answered: copy => { counts[copy]++; }};
+  return {counts, next: () => turn++ % copies, answered: (copy, status) => { if (status !== 429 && status < 500) counts[copy]++; }};
 }
 
 // Only a measured run sets these. Every other run has one copy.

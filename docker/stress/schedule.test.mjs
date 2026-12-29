@@ -102,6 +102,16 @@ test('the live reader runs in the warm-up, in the scored time or not at all', ()
   assert.throws(() => settings({LIVE_READER: 'yes'}), /LIVE_READER must be off, warmup or scored/);
 });
 
+test('a phase that is too short for the live reader is refused', () => {
+  const short = {RATE: '8000', BATCH: '500', WARMUP_SECONDS: '3'};
+  assert.throws(() => plan(settings(short)), /WARMUP_SECONDS must be at least 10 for the live reader, or LIVE_READER must be off/);
+  assert.doesNotThrow(() => plan(settings({...short, WARMUP_SECONDS: '10'})));
+  assert.doesNotThrow(() => plan(settings({...short, LIVE_READER: 'off'})));
+  // The checks before its first sample take longer with more customers.
+  const scored = {RATE: '8000', BATCH: '500', TENANTS: '100', MEASURE_SECONDS: '10', LIVE_READER: 'scored'};
+  assert.throws(() => plan(settings(scored)), /MEASURE_SECONDS must be at least 15 for the live reader/);
+});
+
 test('statistics are refreshed on purpose only when a time is given', () => {
   assert.equal(settings({}).analyze, null);
   assert.deepEqual(settings({ANALYZE_AT: '20'}).analyze, {atSeconds: 20, tables: ['event_publications', 'audit_events']});

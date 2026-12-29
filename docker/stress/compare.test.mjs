@@ -6,7 +6,7 @@ const phase = (accepted, searchable) => ({steady: {accepted: {fromFirstAttempt: 
   searchable: {fromFirstAttempt: {p95: searchable}}, storedToPublished: {p95: 700}}});
 const queue = (count, oldestMs) => ({unpublished: {count, oldestMs}});
 const result = (search, change = {}) => ({
-  verdict: 'pass', revision: 'abc', notes: [], unfit: [], unfinished: {total: 0}, emptyAfterMs: 500,
+  verdict: 'pass', revision: 'abc', settings: {rate: 1000, delivery: null}, notes: [], unfit: [], unfinished: {total: 0}, emptyAfterMs: 500,
   customers: {'load-01': {refusals: {'429-event-capacity': 2}, ...phase(40, search)}, 'load-02': {refusals: {}, ...phase(90, 300)}},
   queues: [queue(10, 100), queue(900, 4000), queue(3, 6000)], hardware: {services: {postgres: {cpuPercentMean: 120}}}, ...change
 });
@@ -41,6 +41,20 @@ test('the median and the range come from all runs that could be scored', () => {
   assert.deepEqual(excluded, ['base, run 4: exit 4, The clocks differ', 'base, run 5: exit 1, a check failed', 'base, run 6: exit 1, no result']);
   assert.deepEqual(revisions, ['abc', 'def']);
   assert.deepEqual(rows[1].notes, ['Refreshed']);
+});
+
+test('runs with different settings are never one row of figures', () => {
+  const faster = result(9000, {settings: {rate: 8000, delivery: null}});
+  const {rows, mixed} = compare([run('base', 1, 0, result(10)), run('base', 2, 0, faster), run('other', 1, 0, result(10))]);
+  assert.equal(rows[0].figures.searchable, null);
+  assert.equal(rows[1].figures.searchable.median, 300);
+  assert.deepEqual(mixed, ['base']);
+  assert.deepEqual(compare([run('base', 1, 0, result(10)), run('base', 2, 1, null)]).mixed, []);
+});
+
+test('two configurations with the same settings are pointed out', () => {
+  const skewed = result(10, {settings: {rate: 1000, delivery: null, largestShare: 0.4}});
+  assert.deepEqual(compare([run('even', 1, 0, result(10)), run('skewed', 1, 0, result(10)), run('real', 1, 0, skewed)]).same, [['even', 'skewed']]);
 });
 
 test('a configuration without a scored run has no figures', () => {

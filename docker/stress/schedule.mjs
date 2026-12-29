@@ -12,6 +12,11 @@ export const EVENTS_PER_ALERT = 100;
 export const MIN_ALERTS = 20;
 // The receiver keeps one small record for each alert.
 export const MAX_ALERTS = 100000;
+// The live reader makes one request in this time, and starts no new sample shortly before its end.
+export const READER_REQUEST_MS = 65;
+export const READER_ENDS_EARLY_MS = 3000;
+// In this time the first events must become searchable and a sample must find one.
+const READER_SAMPLE_MS = 5000;
 const FAULTS = ['slow', 'refuse', 'fail', 'hang', 'partial'];
 const UNAPPROVED = 2;
 // What the publication queue reads. A refresh of anything else would explain nothing.
@@ -144,6 +149,13 @@ export function plan(s) {
   if (other < replayedBatches || dueMs(s.customers - 1, replayedBatches - 1) >= warmup) {
     const seconds = Math.ceil(REPLAYED * (s.customers - 1) / (s.rate * (1 - s.largestShare))) + 1;
     throw Error(`WARMUP_SECONDS must be at least ${seconds}, so that the deliberate repeats stay out of the scored time`);
+  }
+  if (s.reader) {
+    // Before its first sample the reader makes two requests and one for each customer.
+    const first = Math.ceil((s.customers + 2) * READER_REQUEST_MS / 1000);
+    const seconds = first + (READER_SAMPLE_MS + READER_ENDS_EARLY_MS) / 1000;
+    const setting = s.reader.during === 'warmup' ? 'WARMUP_SECONDS' : 'MEASURE_SECONDS';
+    if (s.reader.seconds < seconds) throw Error(`${setting} must be at least ${seconds} for the live reader, or LIVE_READER must be off`);
   }
   const phase = due => due < warmup ? 'warmup' : due < steadyEnd ? 'steady' : 'burst';
   if (s.delivery) {

@@ -239,14 +239,32 @@ test('the result says what each copy got, answered and accepted', () => {
   const r = two();
   assert.equal(r.verdict, 'pass');
   assert.deepEqual(r.copies.intake, [
-    {firstSentPercent: 50, tried: 10, answered: 10, acceptedEvents: 900},
-    {firstSentPercent: 50, tried: 11, answered: 11, acceptedEvents: 1100}]);
+    {firstSentPercent: 50, tried: 10, answered: 10, refused: 1, acceptedEvents: 900, acceptedPercent: 45},
+    {firstSentPercent: 50, tried: 11, answered: 11, refused: 0, acceptedEvents: 1100, acceptedPercent: 55}]);
   assert.deepEqual(r.copies.gateway, [{answered: 12, percent: 54.5}, {answered: 10, percent: 45.5}]);
   // A copy without load would make two copies look like one.
   const idle = two(({run}) => { for (const b of run.batches) b.answered = [1, 0]; });
   assert.deepEqual(idle.unfit, ['Copy 2 of intake answered nothing in the scored time']);
-  assert.match(two(({run, reader}) => { run.lookupsByGateway = [3, 0]; reader.byGateway = [19, 0]; }).unfit.join(), /Copy 2 of the gateway answered nothing/);
+  assert.match(two(({run, reader}) => { run.lookupsByGateway = [3, 0]; reader.byGateway = [19, 0]; }).unfit.join(), /Copy 2 of the gateway gave no useful answer/);
   assert.match(two(({run}) => { for (const b of run.batches) b.copy = 0; }).unfit.join(), /Copy 1 of intake got 100% of the scored events/);
+  // The second copy refuses these batches, and the first one accepts each a little later.
+  const refusing = refused => two(({run}) => {
+    Object.assign(run.batches[0], {tried: [1, 0], answered: [1, 0], acceptedBy: 0, attempts: 1});
+    for (const b of run.batches.filter(b => b.copy === 1).slice(0, refused)) {
+      Object.assign(b, {tried: [1, 1], answered: [1, 1], acceptedBy: 0, attempts: 2, accepted: b.attempted + 1200});
+    }
+  });
+  const useless = refusing(10);
+  assert.equal(useless.verdict, 'unfit');
+  assert.deepEqual(useless.unfit, ['Copy 1 of intake accepted 100% of the accepted events', 'Copy 2 of intake accepted nothing in the scored time and refused 10 batches']);
+  assert.deepEqual(useless.missed, []);
+  assert.match(refusing(6).unfit.join(), /Copy 2 of intake accepted 20% of the accepted events/);
+  // If no copy accepts anything, the limits say so.
+  const none = two(({run, stored, lookups}) => {
+    for (const b of run.batches) Object.assign(b, {accepted: null, acceptedBy: null});
+    stored.length = lookups.length = 0;
+  });
+  assert.deepEqual([none.verdict, none.unfit], ['missed', []]);
 });
 
 test('a live reader outside its phase makes the comparison worthless', () => {
