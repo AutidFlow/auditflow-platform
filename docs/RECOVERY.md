@@ -272,12 +272,14 @@ alerting has caught up. Take a new one then. If there is no other, "the backup" 
 that was restored before it, with its time and its lag.
 
 **Losses that somebody put on record exist nowhere else either.** Without them a
-restored database calls the period complete. So save them right after every act that
+restored database calls the period complete. The same goes for an open [dispute](#damaged-records). So
+save them as soon as `auditflow.enrichment.disputed` goes up or enrichment logs that records
+`expired before they were stored`, and right after every act that
 [the table below](#what-an-owner-puts-on-record) says to save, and write down
 the act, the reason and the time, all apart from the database. With `psql` as the owner:
 
 ```sql
-\copy (SELECT topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at FROM accepted_batches WHERE lost) TO 'lost-<time>.csv' CSV
+\copy (SELECT topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at FROM accepted_batches WHERE lost OR disputed) TO 'lost-<time>.csv' CSV
 \copy (TABLE processing_interruptions) TO 'interruptions-<time>.csv' CSV
 ```
 
@@ -340,7 +342,8 @@ show one customer the line of another.
    refused event can be dated long before the backup, and its period would read
    complete again. Take only `occurredAt` from each line of the collector's
    quarantine file and run this with `psql` as the database owner. It changes nothing for a
-   refusal that is still inside a known gap:
+   refusal that is still inside a known gap. A refused event that is dated in the future counts as
+   refused now:
 
    ```sql
    WITH gaps AS (
@@ -350,8 +353,8 @@ show one customer the line of another.
    SELECT record_source_coverage(
        (SELECT verifier FROM ingestion_credentials WHERE source_id = :'source'
            AND revoked_at IS NULL AND expires_at > now() ORDER BY issued_at DESC LIMIT 1),
-       :'at', :'at', 'EVENTS_REFUSED')
-   WHERE NOT EXISTS (SELECT FROM gaps WHERE opened_because = 'EVENTS_REFUSED' AND :'at' BETWEEN gap_from AND gap_to);
+       least(:'at', now()), least(:'at', now()), 'EVENTS_REFUSED')
+   WHERE NOT EXISTS (SELECT FROM gaps WHERE opened_because = 'EVENTS_REFUSED' AND least(:'at', now()) BETWEEN gap_from AND gap_to);
    ```
 
 8. List the objects in the evidence bucket that have no row in
@@ -415,9 +418,12 @@ show one customer the line of another.
       \copy noted_interruptions FROM 'interruptions-<time>.csv' CSV
       INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at, lost)
         SELECT n.*, true FROM (TABLE noted EXCEPT SELECT topic, topic_id, partition, offsets, customer_id, source_id,
-                                                         earliest, latest, accepted_at FROM accepted_batches WHERE lost) n;
+                                                         earliest, latest, accepted_at FROM accepted_batches WHERE lost OR disputed) n;
       INSERT INTO processing_interruptions TABLE noted_interruptions ON CONFLICT DO NOTHING;
       ```
+
+      A dispute that was open comes back as a lost event for everybody who claimed the position. If it is
+      proven which of them is stored, delete the lost row of that one, and write down the proof.
 
     - **For every time that the raw topic lost its log after the backup**, whether
       enrichment has found that again or not, run this with the time that you gave to
@@ -455,6 +461,7 @@ would do to that report if nobody repeated it.
 
 | Act | Save | After a restore to before it |
 | --- | --- | --- |
+| None: a dispute is open | yes, as soon as the counter goes up or records expired | **can read complete** for whoever made a claim before the backup, step 11 |
 | Mark or add a lost event by hand | yes | **reads complete**, step 11 |
 | `note_interruption` | yes | **reads complete** for everybody, step 11 |
 | `accept_lost_log`, `accept_replaced_topic` | yes, with the time you gave | **can read complete**: the events are gone from the topic. The worker always finds a replaced topic again, step 10, but a lost log only if its older position is affected. So note an interruption for each lost log, step 11 |
@@ -566,7 +573,9 @@ one customer to the other. A claim that does not match the receipt stays in the
 ledger as `disputed`, and so do all claims on a position that has more than one, also if its record is stored.
 The event is pending in the reports of whoever made the claim, unless the receipt is of that very event.
 The counter `auditflow.enrichment.disputed` goes up and the log has an error.
-Create an alarm for it too.
+Create an alarm for it too, and [save what is on record](#5-database-lost-restore-from-a-backup) at once.
+If records expire while only one of two claims counts as stored, both become disputed without the counter.
+The log then has the error `Records … expired before they were stored`. Save after that one too.
 
 An entry that was made more than a minute after the receipt is
 disputed as well. Intake needs only seconds, so the entry can be about another
@@ -588,7 +597,8 @@ too. If the record can be the one of that row, or before step 4, wait until it i
 the only other claim is gone.
 
 If the topic loses its log, the dispute is about a record that is gone. When
-[the owner accepts that](PUBLICATION.md#a-raw-topic-that-lost-its-log), the event
+[the owner accepts that](PUBLICATION.md#a-raw-topic-that-lost-its-log), or that the topic was
+[recreated](PUBLICATION.md#a-recreated-raw-topic), the event
 counts as lost for everybody who claimed it, and the rows are not disputed any more.
 
 1. **Check the partition for a loss first**, before you withdraw a source or delete a

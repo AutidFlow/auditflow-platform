@@ -972,6 +972,91 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         }
     }
 
+    /** The records are gone, but storage can have either of the two events. No sweep came in between. */
+    @ParameterizedTest
+    @CsvSource({"third, {5}, 10", "first, {5}, 10", "third, '{5,8}', 8"})
+    void anExpiryDoesNotDecideWhichOfTwoClaimsIsStored(String other, String claimed, int firstLeft) throws Exception {
+        byte[] first = theLedgerIsKept();
+        byte[] second = other.equals("first") ? first : covered(other);
+        Instant early = T.minusSeconds(5400);
+        accept(login("ingestion"), first, TOPIC, claimed, early, early);
+        progress(TOPIC, 7);
+        accept(second, TOPIC, "{5}");
+        expired(firstLeft, "2026-09-01T12:00:00Z");
+        progress(TOPIC, 12);
+        for (int sweep = 0; sweep < 2; sweep++) {
+            sweep();
+            assertThat(report("first", early)).isEqualTo("UNVERIFIED pending=1");
+            assertThat(report(other)).isEqualTo("UNVERIFIED pending=1");
+        }
+        give("first", 5, early);
+        assertThat(report("first", early)).isEqualTo("COMPLETE");
+        assertThat(report(other)).isEqualTo("INCOMPLETE lost=1");
+    }
+
+    /** Nobody can decide it any more, because the old topic is gone. */
+    @ParameterizedTest
+    @CsvSource({"{5}, 1", "'{5,9}', 2"})
+    void aReplacedTopicEndsItsDisputes(String claimed, int lost) {
+        accept(source("first"), TOPIC, claimed);
+        accept(source("second"), TOPIC, claimed);
+        progress(TOPIC, 7);
+        sweep();
+        assertThat(jdbc.queryForObject("SELECT accept_replaced_topic('audit-events', ?, now())", Long.class, NEW_TOPIC))
+                .as("at most").isEqualTo(2L * lost);
+        for (String customer : List.of("first", "second")) {
+            assertThat(outstanding(customer)).isEqualTo("0/" + lost + " 0");
+        }
+    }
+
+    /** The record proves its customer, but neither its event ID nor its source is valid. */
+    @ParameterizedTest
+    @CsvSource({"first, 0/0 -, 0/1 0", "second, 0/1 0, 0/0 -"})
+    void aReceiptWithoutASourceCanBeGivenToo(String owner, String first, String second) {
+        accept(source("first"), TOPIC, "{5}");
+        accept(source("second"), TOPIC, "{5}");
+        setAside(TOPIC, 5, "first", null);
+        progress(TOPIC, 6);
+        sweep();
+        assertThat(give(owner, 5)).as("its claim was still there").isNull();
+        assertThat(jdbc.queryForObject(RECEIPT, String.class, 5)).isEqualTo(owner);
+        assertThat(outstanding("first")).isEqualTo(first);
+        assertThat(outstanding("second")).isEqualTo(second);
+    }
+
+    @Test
+    void theHolderOfAReceiptWithoutASourceIsNotForgotten() {
+        accept(source("second"), TOPIC, "{5}");
+        source("first");
+        setAside(TOPIC, 5, "first", null);
+        progress(TOPIC, 6);
+        sweep();
+        assertThat(give("second", 5)).isNotNull();
+        assertThat(outstanding("first")).startsWith("0/1 ");
+        assertThat(outstanding("second")).isEqualTo("0/0 -");
+    }
+
+    /** The backup has only the first claim. As in RECOVERY.md, the open dispute was saved, and comes back as lost. */
+    @Test
+    void anOpenDisputeIsNotForgottenByARestore() throws Exception {
+        byte[] first = theLedgerIsKept();
+        accept(first, TOPIC, "{5}");
+        String backup = copy("COPY accepted_batches (" + NOTED + ") TO STDOUT CSV", null);
+        accept(covered("third"), TOPIC, "{5}");
+        progress(TOPIC, 6);
+        sweep();
+        String saved = copy("COPY (SELECT " + NOTED + " FROM accepted_batches WHERE lost OR disputed) TO STDOUT CSV", null);
+
+        jdbc.update("DELETE FROM accepted_batches");
+        copy("COPY accepted_batches (" + NOTED + ") FROM STDIN CSV", backup);
+        jdbc.execute("SELECT forget_ledger()");
+        assertThat(sweep()).as("nothing contradicts it").isOne();
+        reports("COMPLETE", "COMPLETE");
+        readBack(saved);
+        reports("INCOMPLETE lost=1", "COMPLETE");
+        assertThat(report("third")).isEqualTo("INCOMPLETE lost=1");
+    }
+
     /** Requests of many customers are on their way at once, so their positions alternate. */
     @Test
     void entriesThatOnlyOverlapAreNotDisputed() {
@@ -1198,18 +1283,14 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         theLedgerIsKept();
         putOnRecordAsLost("db-first");
         reports("INCOMPLETE lost=1", "COMPLETE");
-        String lost = copy("COPY (SELECT " + NOTED + " FROM accepted_batches WHERE lost) TO STDOUT CSV", null);
+        String lost = copy("COPY (SELECT " + NOTED + " FROM accepted_batches WHERE lost OR disputed) TO STDOUT CSV", null);
 
         jdbc.update("DELETE FROM accepted_batches");
         jdbc.execute("SELECT forget_ledger()");
         reports("COMPLETE", "COMPLETE");
 
         for (int time = 0; time < 2; time++) {
-            jdbc.execute("CREATE TABLE noted AS SELECT " + NOTED + " FROM accepted_batches WHERE false");
-            copy("COPY noted FROM STDIN CSV", lost);
-            jdbc.update("INSERT INTO accepted_batches (" + NOTED + ", lost) SELECT n.*, true FROM (TABLE noted EXCEPT SELECT "
-                    + NOTED + " FROM accepted_batches WHERE lost) n");
-            jdbc.execute("DROP TABLE noted");
+            readBack(lost);
             reports("INCOMPLETE lost=1", "COMPLETE");
         }
     }
@@ -1265,6 +1346,14 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     }
 
     private static final String NOTED = "topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at";
+
+    private void readBack(String saved) {
+        jdbc.execute("CREATE TABLE noted AS SELECT " + NOTED + " FROM accepted_batches WHERE false");
+        copy("COPY noted FROM STDIN CSV", saved);
+        jdbc.update("INSERT INTO accepted_batches (" + NOTED + ", lost) SELECT n.*, true FROM (TABLE noted EXCEPT SELECT "
+                + NOTED + " FROM accepted_batches WHERE lost OR disputed) n");
+        jdbc.execute("DROP TABLE noted");
+    }
 
     /** What psql does with a file. */
     private String copy(String sql, String in) {
@@ -1365,6 +1454,12 @@ class AcceptedEventsTest extends RuntimeLoginTest {
     /** The owner has proven that the disputed record is this customer's. */
     private Long give(String customer, long offset) {
         return jdbc.queryForObject("SELECT give_disputed_record(?, ?)", Long.class, disputed(customer), offset);
+    }
+
+    /** For a customer with several disputed claims: the one of this time. */
+    private void give(String customer, long offset, Instant at) {
+        jdbc.queryForList("SELECT give_disputed_record(id, ?) FROM accepted_batches WHERE disputed AND customer_id = ? AND earliest = ?::timestamptz",
+                offset, customer, at.toString());
     }
 
     private void reports(String first, String foreign) throws Exception {

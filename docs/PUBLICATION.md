@@ -261,7 +261,7 @@ does not carry. These are the steps that concern publication:
    rows left except those marked `lost` or `disputed`. The restored ledger does not know what
    was accepted after the backup.
 6. With the gateway still closed, put every loss on record again that somebody recorded
-   after the backup: lost events, interruptions, and what `accept_lost_log`,
+   after the backup: lost events, open disputes, interruptions, and what `accept_lost_log`,
    `accept_replaced_topic` and `give_disputed_record` found. Note an interruption for every
    time that the topic lost its log after the backup, because enrichment may not find that
    again. Then compare what the senders

@@ -318,7 +318,9 @@ says. It can make the first entry of a partition, and it can leave entries out. 
 also name the position of another customer's record. It learns nothing of the record. If that is damaged, the false
 claim can get the receipt. The true claim then stays pending as
 [disputed](RECOVERY.md#damaged-records) instead of getting lost. A restore forgets every
-claim that is newer than the backup. So everybody is told that a damaged record may be theirs if it was set aside
+claim that is newer than the backup, and with it an open dispute, also one about a record that is not
+damaged. Only the [saved list](RECOVERY.md#5-database-lost-restore-from-a-backup) puts that on record again. For a damaged
+record everybody is told that it may be theirs if it was set aside
 in the last hour before the backup (`forget_ledger()` does that) or is read after the restore, however
 many claims on it are left. A claim is still forgotten in silence if it came more than an hour after the
 receipt, and after the backup. Intake makes a true one within seconds, unless the broker had lost its log and

@@ -293,8 +293,8 @@ WITH gaps AS (
 SELECT record_source_coverage(
     (SELECT verifier FROM ingestion_credentials WHERE source_id = :'source'
         AND revoked_at IS NULL AND expires_at > now() ORDER BY issued_at DESC LIMIT 1),
-    :'at', :'at', 'EVENTS_REFUSED')
-WHERE NOT EXISTS (SELECT FROM gaps WHERE opened_because = 'EVENTS_REFUSED' AND :'at' BETWEEN gap_from AND gap_to);
+    least(:'at', now()), least(:'at', now()), 'EVENTS_REFUSED')
+WHERE NOT EXISTS (SELECT FROM gaps WHERE opened_because = 'EVENTS_REFUSED' AND least(:'at', now()) BETWEEN gap_from AND gap_to);
 SQL
   done < <(compose exec -T "$1" sed -n 's/.*"occurredAt":"\([^"]*\)".*/\1/p' /data/enrolled.checkpoint.quarantine.jsonl)
 }
@@ -354,7 +354,7 @@ SELECT count(*) FROM noted
 SQL
   ) == 1 ]]
   loader drill.mjs wait "$quiet_from" "$quiet_to" load-02=UNVERIFIED load-03=INCOMPLETE:lost=1
-  noted=$(db -q -c "COPY (SELECT $columns FROM accepted_batches WHERE lost) TO STDOUT CSV")
+  noted=$(db -q -c "COPY (SELECT $columns FROM accepted_batches WHERE lost OR disputed) TO STDOUT CSV")
   # The list of changes that the runbook asks for
   withdrawals=$(db -qtA -c "SELECT format('UPDATE ingestion_sources SET retired_at=%L WHERE source_id=%L;', retired_at, source_id)
     FROM ingestion_sources WHERE retired_at > '${back}Z'")
@@ -408,7 +408,7 @@ SQL
   db -q -c "CREATE TABLE noted AS SELECT $columns FROM accepted_batches WHERE false"
   db -q -c 'COPY noted FROM STDIN CSV' <<< "$noted"
   db -q -c "INSERT INTO accepted_batches ($columns, lost)
-    SELECT n.*, true FROM (TABLE noted EXCEPT SELECT $columns FROM accepted_batches WHERE lost) n; DROP TABLE noted"
+    SELECT n.*, true FROM (TABLE noted EXCEPT SELECT $columns FROM accepted_batches WHERE lost OR disputed) n; DROP TABLE noted"
   [[ $(scalar "string_agg(customer_id, ' ') FROM accepted_batches WHERE lost") == load-03 ]]
   # Nor which sources sent events from before they were enrolled
   [[ $(scalar "earliest_event_at IS NULL FROM ingestion_sources WHERE source_id='api-before-load-02'") == t ]]

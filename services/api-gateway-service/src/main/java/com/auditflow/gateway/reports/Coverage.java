@@ -24,9 +24,10 @@ import java.util.List;
  *
  * <p>Complete has to be proven: at least one source, and every source
  * active in the period covered from its start to its end, and everything
- * accepted from it stored. A known gap, loss or doubt makes the period
- * incomplete. Anything else is unverified, and so is everything the ledger
- * says nothing about.
+ * accepted from it stored. A known gap or loss makes the period
+ * incomplete, and so does an interruption that could have cost anybody an
+ * event. Anything else is unverified, and so is everything the ledger says
+ * nothing about.
  */
 final class Coverage {
 
