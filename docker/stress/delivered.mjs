@@ -2,11 +2,14 @@
 // I/O, so tests need no stack. The result times are on the clock of the loader.
 import {reliable} from './delivery.mjs';
 import {ALLOWANCE_LIMIT_MS, GAP_LIMIT_MS, track} from './drift.mjs';
-import {plus, round, sum, waiting} from './percentiles.mjs';
+import {highest, plus, round, sum, waiting} from './percentiles.mjs';
 import {EVENTS_PER_ALERT, FIRST_MINUTE_MS, MIN_ALERTS} from './schedule.mjs';
 
 // The sender records a confirmation in a statement that may take this long.
 const SETTLE_LIMIT_MS = 2000;
+// Without samples around an arrival nobody knows its exact time on the clock of
+// the database. Clocks that were not compared may have moved apart by this much.
+const UNSAMPLED_MARGIN_MS = 5000;
 const STATES = {SENT: 'delivered', SUPPRESSED: 'suppressed', UNEXPLAINED: 'wronglySuppressed',
   FAILED: 'failed', PARTIAL: 'partial', PENDING: 'pending'};
 const OUTCOMES = [...Object.values(STATES), 'notRecorded'];
@@ -47,10 +50,8 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
 
   // The receiver was read after the database, so it can know more.
   const readAt = alerts.find(([kind]) => kind === 'taken')[1];
-  const before = receiverTime => {
-    const latest = clock.latest(receiverTime);
-    return latest !== null && latest <= readAt;
-  };
+  const before = receiverTime =>
+    (clock.latest(receiverTime) ?? receiverTime + clock.offset(receiverTime) + UNSAMPLED_MARGIN_MS) <= readAt;
   let firstArrival = Infinity;
   const rows = new Map(), byId = new Map();
   for (const [kind, customer, eventId, id, state, attempts, recorded, settled] of alerts) {
@@ -82,8 +83,10 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
     rows.delete(batch.customer + ' ' + eventId);
     const outcome = row ? STATES[row.state] : 'notRecorded';
     if (!outcome) throw Error('The database holds an unknown delivery state');
-    const {customer, phase, attempted, due} = batch;
-    return {confirmed: null, confirmations: 0, requests: 0, attempts: 0, recorded: null, settled: null, ...row, customer, phase, attempted, due, outcome};
+    const {customer, phase, attempted, due, groups} = batch;
+    // The groups do not say which of them held the event. Until the last one is published, the batch waits for that.
+    const published = groups.some(g => g.published === null) ? null : highest(groups.map(g => g.published));
+    return {confirmed: null, confirmations: 0, requests: 0, attempts: 0, recorded: null, settled: null, ...row, customer, phase, attempted, due, published, outcome};
   }));
   if (rows.size) throw Error('The database holds alerts that no sent event explains');
 
@@ -169,10 +172,13 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
   const faulty = group(kind => !['healthy', 'unapproved'].includes(kind));
   return {
     missed, unfit, breaches, waiting: waitsFor.length,
-    arrivals: expected.filter(a => a.confirmed !== null && reliable(kindOf(a.customer))).map(a => a.confirmed),
-    // What was given up or suppressed waits for nothing. An unreliable receiver decides itself how long its alerts wait.
-    queued: expected.filter(a => ['delivered', 'partial', 'pending'].includes(a.outcome) && reliable(kindOf(a.customer)))
-      .map(a => ({customer: a.customer, due: a.due, recorded: a.recorded, confirmed: a.outcome === 'pending' ? null : a.confirmed})),
+    // When the last work on each alert ended that the run waits for.
+    finished: expected.map(a => a.confirmed !== null && reliable(kindOf(a.customer)) ? Math.max(a.recorded, a.confirmed) : a.recorded).filter(at => at !== null),
+    // Every alert has to be recorded. What was given up or suppressed then waits for nothing, and
+    // an unreliable receiver decides itself how long its alerts wait.
+    queued: expected.map(a => ({customer: a.customer, due: a.due, published: a.published, recorded: a.recorded,
+      confirmed: a.outcome === 'pending' ? null : a.confirmed,
+      awaited: ['delivered', 'partial', 'pending'].includes(a.outcome) && reliable(kindOf(a.customer))})),
     result: {limitMs, healthy, faulty, unapproved: group(kind => kind === 'unapproved'), waiting: waitsFor.length,
       check, breaches: [...new Set(breaches)],
       clock: {...summary, changes: summary.changes.map(({at, byMs}) => ({atMs: round(toLoader(at)), byMs}))}, customers}

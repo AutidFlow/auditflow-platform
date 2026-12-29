@@ -1,7 +1,7 @@
 // Turns the records of a measured run into waiting times for each customer and
 // a verdict. No I/O, so tests need no stack. All times are in milliseconds
 // since the load began, on the clock of the loader.
-import {ALERT_QUEUE, EVENT_QUEUES, atStart, drained} from './backlog.mjs';
+import {ALERT_QUEUES, EVENT_QUEUES, atStart, drained, peaks} from './backlog.mjs';
 import {scoreDelivery} from './delivered.mjs';
 import {diskUse} from './disk.mjs';
 import {clockError, highest, plus, round, sum, waiting} from './percentiles.mjs';
@@ -262,12 +262,12 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const unfinished = {total: sum(Object.values(stages)), ...stages};
   const published = joined.flatMap(b => b.groups.map(g => g.published));
   const delivery = settings.delivery && scoreDelivery({settings, joined, alerts, receipts, clockSamples, toLoader});
-  const queued = delivery?.queued ?? [];
+  const queued = delivery?.queued ?? null;
   for (const customer of roster) {
-    customers[customer].atStart = atStart(joined.filter(b => b.customer === customer), queued.filter(a => a.customer === customer), settings.warmupSeconds * 1000);
+    customers[customer].atStart = atStart(joined.filter(b => b.customer === customer), queued && queued.filter(a => a.customer === customer), settings.warmupSeconds * 1000);
   }
   const emptyAfterMs = published.includes(null) || unfinished.total || delivery?.waiting ? null
-    : Math.max(0, round(highest([...published, ...delivery?.arrivals ?? []]) - run.endMs));
+    : Math.max(0, round(highest([...published, ...delivery?.finished ?? []]) - run.endMs));
 
   const missed = [];
   for (const [customer, result] of Object.entries(customers)) {
@@ -293,9 +293,12 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const drain = {after: burst ? 'burst' : 'load', fromMs: burst ? steadyEnd + settings.burstSeconds * 1000 : run.endMs, queues: {}};
   const left = drained(joined, queued, drain.fromMs);
   const since = series.filter(q => q.atMs >= (burst ? steadyEnd : settings.warmupSeconds * 1000));
-  for (const [queue, text] of Object.entries({...EVENT_QUEUES, ...delivery && ALERT_QUEUE})) {
+  // From the records, because the samples also count the alerts that nobody waits for.
+  const alertPeaks = delivery && (since.length ? peaks(queued, since.map(q => q.atMs))
+    : Object.fromEntries(Object.keys(ALERT_QUEUES).map(queue => [queue, {most: null, oldestMs: null}])));
+  for (const [queue, text] of Object.entries({...EVENT_QUEUES, ...delivery && ALERT_QUEUES})) {
     const peak = field => since.length ? highest(since.map(q => q[queue][field])) : null;
-    drain.queues[queue] = {most: peak('count'), oldestMs: peak('oldestMs'), ...left[queue]};
+    drain.queues[queue] = {...alertPeaks?.[queue] ?? {most: peak('count'), oldestMs: peak('oldestMs')}, ...left[queue]};
     // If the load ends with the burst, the limit for empty queues says the same.
     if (settings.afterBurstSeconds && left[queue].afterMs > limits.emptyMs) {
       missed.push(`${text} were drained ${left[queue].afterMs} ms after the burst, limit ${limits.emptyMs} ms`);

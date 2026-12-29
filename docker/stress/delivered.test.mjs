@@ -301,6 +301,25 @@ test('steps do not change what counts as before the reading of the database', ()
   assert.equal(around(39980).verdict, 'breach');
 });
 
+test('samples that end early or are missing do not hide a proven breach', () => {
+  const judge = (samples, change) => fixture(input => { input.clockSamples.splice(samples); change(input); });
+  // The database is read at 40 s. The samples end at 9 s, or there are none.
+  for (const samples of [10, 0]) {
+    const stranger = ms => judge(samples, ({receipts}) => {
+      const at = START + ms + RECEIVER;
+      receipts.push(['load-03', 'unknown', at, at, 1, at, 1]);
+    });
+    assert.equal(stranger(20000).verdict, 'breach');
+    assert.match(stranger(20000).delivery.breaches.join(), /not in the database/);
+    // So close to the reading nobody can tell which came first.
+    assert.equal(stranger(38000).verdict, 'unfit');
+    assert.equal(stranger(41000).verdict, 'unfit');
+    const again = judge(samples, ({receipt}) => { receipt('load-03', 15)[6] = 2; });
+    assert.match(again.delivery.breaches.join(), /more often than it was sent/);
+    assert.deepEqual([judge(samples, () => {}).verdict, judge(samples, () => {}).delivery.breaches], ['unfit', []]);
+  }
+});
+
 test('the first minute of the alerts is reported separately', () => {
   const r = fixture(({run}) => { for (const b of run.batches) if (b.first >= 1000) b.due += 60000; });
   assert.equal(r.delivery.customers['load-03'].firstMinute.required, 10);
@@ -317,6 +336,35 @@ test('alerts that wait when scoring begins are a backlog, and the last one ends 
   assert.deepEqual([r.customers['load-03'].atStart.backlog, r.customers['load-04'].atStart.backlog], [true, false]);
   assert.match(r.notes.join(), /load-03 had a backlog or was behind schedule when scoring began/);
   assert.equal(r.drain.queues.undelivered.afterMs, 700);
+});
+
+test('an alerting service that lags is a backlog, and it counts for the drain and the empty queues', () => {
+  // Every alert is recorded and delivered 9 s later. Its events were published in time.
+  const late = ({alerts, receipts, samples}) => {
+    for (const [i, a] of alerts.entries()) if (i) { a[6] += 9000; if (a[7] !== null) a[7] += 9000; }
+    for (const r of receipts.slice(1)) for (const i of [2, 3, 5]) r[i] += 9000;
+    samples.push({...samples.at(-1), at: samples.at(-1).at + 2000});
+  };
+  const r = fixture(late, {WARMUP_SECONDS: '11'});
+  // Those due from 1 s to 9 s were published by 10.5 s. The first of them is recorded at 11.6 s.
+  assert.deepEqual(r.customers['load-03'].atStart.unrecorded, {count: 9, oldestMs: 8500});
+  // Alerts are also recorded for a customer without an approved destination.
+  assert.equal(r.customers['load-02'].atStart.backlog, true);
+  assert.deepEqual(r.drain.queues.unrecorded, {most: 36, oldestMs: 8500, afterMs: 9600, customer: 'load-01'});
+  assert.equal(r.emptyAfterMs, 9700);
+  const burst = fixture(late, {MEASURE_SECONDS: '20', BURST_RATE: '3000', BURST_SECONDS: '4', AFTER_BURST_SECONDS: '10', EMPTY_LIMIT_SECONDS: '5'});
+  assert.match(burst.missed.join(), /Alerts to be recorded were drained 10600 ms after the burst, limit 5000 ms/);
+});
+
+test('the peak of the alert queue leaves out the same customers as its drain time', () => {
+  const r = fixture(({lose, samples}) => {
+    for (let i = 0; i < 25; i++) lose('load-04', i, 'PENDING', 2);
+    for (const s of samples) s.customers['load-04'] = [0, 0, 0, 0, 25, 20000];
+  }, {RECEIVERS: 'hang=4'});
+  const {most, oldestMs, afterMs} = r.drain.queues.undelivered;
+  assert.deepEqual([most, oldestMs, afterMs], [0, 0, 700]);
+  // The samples keep all of them.
+  assert.equal(r.queues[0].undelivered.count, 27);
 });
 
 test('an alert that no sent event explains stops the scoring', () => {

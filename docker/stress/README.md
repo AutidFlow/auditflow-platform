@@ -231,6 +231,8 @@ the kinds of refusal. The other files are the samples behind the result.
   numbers for every customer and the time until everything from before was done.
   A backlog does not change the verdict, but the summary has a note, because
   the scored times then include work from the warm-up.
+  Alerts are part of this only with `DELIVERY=1`. Their queues are
+  [described below](#measure-alert-delivery).
 - The worst customer is the one with the slowest 95% for search in the scored
   time. The verdict checks every customer.
 - Unfinished events are listed by the stage they reached: never accepted,
@@ -245,9 +247,9 @@ the kinds of refusal. The other files are the samples behind the result.
 - `drain` has the time each queue needed after the burst, or after the end of the load if
   there was no burst, and the customer that was last. A queue has drained when all events
   due before that moment have left it. If the load goes on, no later event may have waited more than
-  2 seconds in it either. `most` and `oldestMs` come from the samples since the
-  burst began. With `AFTER_BURST_SECONDS`, `EMPTY_LIMIT_SECONDS` applies to each queue
-  after the burst and also to the end of the load.
+  2 seconds in it either. `most` and `oldestMs` cover the times of the samples since the
+  burst began, or since scoring began if there was no burst. With `AFTER_BURST_SECONDS`,
+  `EMPTY_LIMIT_SECONDS` applies to each queue after the burst and also to the end of the load.
 - **Disk** covers the disk that holds the Docker volumes: throughput, the mean time of a read,
   a write and a flush with the slowest two-second sample, the share of time in which
   the disk was busy, and the share in which some process waited for a disk. The loader reads
@@ -435,6 +437,12 @@ Workers, attempts and waits between attempts are those of the product.
 - Failed, partly delivered and waiting alerts, and alerts that were never
   recorded, count as misses. One of them at a healthy receiver, at any time
   in the run, fails the run.
+- An alert waits in two queues. In `unrecorded` it waits from the publication of its event until the
+  alerting service has recorded it, whatever receiver its customer has. If a batch was
+  published in parts, the last part counts. In `undelivered` it waits from then until its
+  receiver confirmed it. `atStart` and `drain` take both from the records of the alerts.
+  They leave alerts of slow, refusing, failing and hanging receivers out of `undelivered`,
+  because the run does not wait for them. The samples in `queues` count those too and have no `unrecorded`.
 - Only healthy receivers are judged. Customers with a faulty receiver are
   listed with the same figures, and their undelivered alerts are counted as
   not judged. The run does not wait for alerts of slow, refusing, failing
@@ -458,7 +466,9 @@ Workers, attempts and waits between attempts are those of the product.
   The runner therefore compares both clocks about once a second for the whole run. A
   delivery is judged by the two samples around it. Between them the distance can have had
   any value from one to the other, plus the uncertainty of each. The same rule
-  decides whether a request came before the reading of the database.
+  decides whether a request came before the reading of the database. If there are no samples
+  around a request, it counts as earlier only if the nearest one says so with 5 seconds to spare.
+  An alert that is missing from the database is then still a failed check.
   `clock` in the file has the range and the changes of the distance. A change is listed when no
   single distance fits all samples since the last one, so a step smaller than
   the uncertainty of two samples is not. Two steps between two samples that cancel out are not seen.

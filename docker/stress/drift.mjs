@@ -74,7 +74,7 @@ export function track(samples) {
     // Something that happened at or before this time cannot carry a later one.
     latest,
     allowance: time => partAt(time) < 0 ? null : latest(time) - earliest(time),
-    // For the reported times. Outside the samples the nearest one has to do.
+    // For the reported times. Outside the samples the nearest one has to do, and without any the clocks count as equal.
     offset(time) {
       const i = partAt(time);
       if (i >= 0) return (parts[i].low + parts[i].high) / 2;

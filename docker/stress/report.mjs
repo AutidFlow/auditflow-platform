@@ -1,6 +1,7 @@
 // Scores a measured run inside the loader and prints a summary. The full
 // result stays in /tmp/result.json until the runner copies it.
 import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+import {reliable} from './delivery.mjs';
 import {settings} from './schedule.mjs';
 import {exitCode, score} from './score.mjs';
 
@@ -105,6 +106,9 @@ console.log(result.drain.after === 'burst' ? `Queues after the burst, which ende
 for (const [queue, w] of Object.entries(result.drain.queues)) {
   console.log(`  ${queue.padEnd(12)} most ${w.most}, oldest ${w.oldestMs === null ? 'unknown' : seconds(w.oldestMs) + ' s'}, ` +
     (w.afterMs === null ? 'did not drain' : `drained after ${seconds(w.afterMs)} s`) + (w.customer ? `, last ${w.customer}.` : '.'));
+}
+if (d && Object.values(d.customers).some(c => !reliable(c.receiver))) {
+  console.log('  undelivered leaves out customers with a slow, refusing, failing or hanging receiver.');
 }
 const {copies, reader, publication: q} = result;
 copies.intake.forEach((c, i) => console.log(`Intake copy ${i + 1}: ${c.firstSentPercent}% of the scored events first, ` +
