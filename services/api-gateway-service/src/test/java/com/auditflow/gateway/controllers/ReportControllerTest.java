@@ -94,6 +94,7 @@ class ReportControllerTest extends DatabaseTest {
         report("SOC2")
                 .andExpect(status().isOk())
                 .andExpect(content().contentType("text/plain;charset=UTF-8"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
                 .andExpect(header().string("Content-Disposition", "attachment; filename=\"soc2-acme-2026-08-01.txt\""))
                 .andExpect(content().string(containsString("SOC 2 Evidence Report\n")))
                 .andExpect(content().string(containsString("Customer: acme\nPeriod: 2026-08-01T00:00:00Z - 2026-09-01T00:00:00Z\nEvents: 2\n")))
@@ -129,6 +130,7 @@ class ReportControllerTest extends DatabaseTest {
                         .param("from", FROM.toString()).param("to", TO.toString()))
                 .andExpect(status().isOk())
                 .andExpect(content().contentType("text/csv;charset=UTF-8"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
                 .andExpect(header().string("Content-Disposition", containsString("soc2-acme-2026-08-01-unverified.csv")))
                 .andReturn().getResponse().getContentAsString();
         assertThat(csv).startsWith("record,occurred_at,event_id,")
