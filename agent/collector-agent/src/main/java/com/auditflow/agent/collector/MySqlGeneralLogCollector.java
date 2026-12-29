@@ -53,7 +53,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             FROM auditflow_fixture.synthetic_source LIMIT 2""";
     private static final String READ = """
             SELECT event_time, UNIX_TIMESTAMP(event_time) AS written, user_host, thread_id, @@global.server_uuid AS instance_id,
-                   thread_id = CONNECTION_ID() AS ours, command_type, LEFT(argument, ?) AS argument
+                   thread_id = CONNECTION_ID() AS ours, USER() AS reader, command_type, LEFT(argument, ?) AS argument
             FROM mysql.general_log LIMIT ?, ?""";
     private static final String COUNT = "SELECT COUNT(*) FROM mysql.general_log";
     private static final String TIMES =
@@ -216,7 +216,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                     page.matches = false;
                     return page;
                 }
-                page.last = row(rows).id();
+                page.last = row(rows, serverStart).id();
                 if (start.lastRow() != null && !start.lastRow().equals(page.last)) {
                     page.matches = false;
                     return page;
@@ -224,7 +224,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             }
             int watched = 0;
             while (watched < batchSize && rows.next()) {
-                LogRow row = row(rows);
+                LogRow row = row(rows, serverStart);
                 if (!row.own()) {
                     watched++;
                 }
@@ -237,7 +237,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         }, MAX_STATEMENT, overlap ? start.position() - 1 : 0L, batchSize + 32 + (overlap ? 1 : 0));
     }
 
-    private LogRow row(ResultSet rows) throws SQLException {
+    private LogRow row(ResultSet rows, Instant serverStart) throws SQLException {
         if (!binding.instance().equals(rows.getString("instance_id"))) {
             throw new IllegalStateException("MySQL identity changed while collecting");
         }
@@ -247,10 +247,30 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         String id = LogRow.id(rows.getTimestamp("event_time").toInstant(), thread, text.trim());
         id = "mysql-" + Hash.of(16, binding.source(), "|", binding.instance(), "|", id);
         String command = rows.getString("command_type");
-        boolean ours = rows.getBoolean("ours") && (!command.equals("Query") && !command.equals("Execute")
-                || OWN.contains(SqlRedactor.MYSQL.redact(text)));
-        return new LogRow(id, LogSettings.instant(rows.getBigDecimal("written")),
-                rows.getString("user_host"), thread, ours, command, text);
+        Instant written = LogSettings.instant(rows.getBigDecimal("written"));
+        String userHost = rows.getString("user_host");
+        boolean own = rows.getBoolean("ours") && isOfReader(userHost, rows.getString("reader"))
+                && (serverStart == null || !written.isBefore(serverStart)) && isOwn(command, text);
+        return new LogRow(id, written, userHost, thread, own, command, text);
+    }
+
+    /**
+     * What the session that reads can have logged itself. Its number is not
+     * enough to tell: after a restart the server hands out the same ones, and
+     * the rows of whoever had it before can still be unread. This session was
+     * let in and is still there, so a refusal or an end is never its own.
+     */
+    private static boolean isOwn(String command, String text) {
+        return switch (command) {
+            case "Query", "Execute" -> OWN.contains(SqlRedactor.MYSQL.redact(text));
+            case "Change user", "Quit" -> false;
+            default -> !LogInterpreter.refused(command, text);
+        };
+    }
+
+    /** @param reader as {@code USER()} gives it, which is the login and the host */
+    private static boolean isOfReader(String userHost, String reader) {
+        return Account.of(userHost).user().equals(Account.fitting(reader.substring(0, reader.lastIndexOf('@'))));
     }
 
     private final class Page {

@@ -87,12 +87,16 @@ final class LogInterpreter {
 
     void add(LogRow row) {
         if (row.own()) {
+            if (row.command().equals("Connect")) {
+                // From here on the number is that of the collector. What it does says nothing about who had it before
+                attempts.remove(row.threadId());
+                earlier.remove(row.threadId());
+            }
             return;
         }
         String command = row.command();
         boolean connects = command.equals("Connect") || command.equals("Change user");
-        boolean refused = connects ? !row.text().isEmpty() && !ATTEMPT.matcher(row.text()).matches()
-                : command.equals("Init DB") && row.text().contains("'@'");
+        boolean refused = refused(command, row.text());
         if (connects && !refused) {
             earlier.remove(row.threadId());
             attempts.put(row.threadId(), events.size());
@@ -105,6 +109,13 @@ final class LogInterpreter {
                 reportUse(row);
             }
         }
+    }
+
+    /** Whether the server says no to somebody who connects, changes the user or opens a database. */
+    static boolean refused(String command, String text) {
+        return command.equals("Connect") || command.equals("Change user")
+                ? !text.isEmpty() && !ATTEMPT.matcher(text).matches()
+                : command.equals("Init DB") && text.contains("'@'");
     }
 
     private boolean awaitsOutcome(LogRow row) {

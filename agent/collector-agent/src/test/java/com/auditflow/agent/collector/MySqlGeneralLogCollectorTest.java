@@ -285,6 +285,22 @@ class MySqlGeneralLogCollectorTest {
     }
 
     @Test
+    void theCollectorNeverConfirmsAnOlderLoginWithItsOwnSessionNumber() {
+        for (boolean sameRead : new boolean[] {true, false}) {
+            var rows = interpreter(sameRead ? Map.of() : afterALogin(), NOW.minusSeconds(3600));
+            if (sameRead) {
+                rows.add(row("Connect", "user@host on db using TCP/IP"));
+            }
+            int before = rows.events().size();
+            rows.add(new LogRow("mysql-own", NOW, "agent[agent] @ localhost []", 42, true, "Connect",
+                    "agent@localhost on mysql using TCP/IP"));
+            rows.add(new LogRow("mysql-driver", NOW, "agent[agent] @ localhost []", 42, false, "Query", "SET autocommit=1"));
+            assertThat(rows.events()).hasSize(before).allMatch(event -> event.getAction().equals("LOGIN_ATTEMPT"));
+            assertThat(rows.openLogins()).isEmpty();
+        }
+    }
+
+    @Test
     void loginsThatNobodyAnswersCannotFillTheCheckpoint() {
         Map<Long, OpenLogin> many = new HashMap<>();
         for (long session = 100; session < 100 + LogInterpreter.MAX_OPEN; session++) {
