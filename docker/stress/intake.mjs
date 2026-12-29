@@ -1,8 +1,9 @@
 // The synthetic events, and how both load profiles submit them.
 import {renameSync, writeFileSync} from 'node:fs';
+import {intakes, share} from './copies.mjs';
 import {ingestionToken, timestamp} from './fixture.mjs';
 
-const endpoint = 'http://ingestion-service:8081/api/v1/events/batch';
+const turns = share(intakes.length);
 
 // The runner compares these receipts with what is stored.
 export function saveReceipts(receipts) {
@@ -22,7 +23,8 @@ export function event(tenant,n) {
     query: type==='DATABASE_QUERY' ? "SELECT id FROM events WHERE marker='hide-this-literal'" : undefined
   };
 }
-export function post(tenant, body, remainingMs) {
-  return fetch(endpoint, {method:'POST',headers:{'Content-Type':'application/json','X-Audit-Token':ingestionToken(tenant)},
+// Without a copy, the copies take turns.
+export function post(tenant, body, remainingMs, copy = turns.next()) {
+  return fetch(intakes[copy] + '/batch', {method:'POST',headers:{'Content-Type':'application/json','X-Audit-Token':ingestionToken(tenant)},
     body, signal:AbortSignal.timeout(Math.min(30000, Math.ceil(remainingMs)))});
 }

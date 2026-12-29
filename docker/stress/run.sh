@@ -30,6 +30,8 @@ export PER_TENANT=${PER_TENANT:-125000}
 largest=$((4*PER_TENANT+EXTRA_EVENTS))
 replays=$((TENANTS*500))
 containers_expected=8
+# Only a measured run can have more copies.
+enrichment_copies=1 alerting_copies=1 gateway_copies=1
 verify_options=()
 # Customers whose receiver is faulty on purpose. Their alerts can stay undelivered.
 unreliable=
@@ -40,6 +42,13 @@ db() { compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -v tenants="$TENANTS"
 loader() { compose exec -T loader node "$@"; }
 kafka() { compose exec -T -e KAFKA_HEAP_OPTS=-Xmx96m kafka "/opt/kafka/bin/$1.sh" --bootstrap-server kafka:19092 "${@:2}"; }
 loader_tests() { compose run --rm --no-deps -T loader sh -c 'node --test --test-reporter=dot *.test.mjs'; }
+# Every partition has a consumer, and every copy has partitions.
+assigned() {
+  awk -v enrichment="$enrichment_copies" -v alerting="$alerting_copies" '
+    $1=="enrichment-service" && $2=="audit-events" && $7!="-" {raw++; if (!seen[$1 $8]++) rawCopies++}
+    $1=="alerting-service" && $2=="audit-events-enriched" && $7!="-" {enriched++; if (!seen[$1 $8]++) enrichedCopies++}
+    END {exit !(raw==24 && enriched==6 && rawCopies==enrichment && enrichedCopies==alerting)}' <<<"$1"
+}
 pair_readers() (
   jobs_to_check=()
   readers=10
@@ -50,6 +59,7 @@ pair_readers() (
     # The standalone readers have no access to the evidence volume.
     (loader read.mjs manifest "$i" "$readers" |
       docker run --rm -i --pull=never --network "$network" --user node --read-only \
+        -e PROJECT="$project" -e GATEWAY_COPIES="$gateway_copies" \
         --security-opt no-new-privileges --cap-drop ALL --memory 128m \
         "$reader_image" node read.mjs pairs) &
     jobs_to_check+=("$!")
@@ -63,7 +73,11 @@ pair_readers() (
 )
 finish() {
   local code=$?
-  if (( measured )); then stop_samplers; fi
+  if (( measured )); then
+    stop_samplers
+    # psql and others use the same codes as the verdicts.
+    if (( ! concluded && (code == 3 || code == 4) )); then echo "A check failed with code $code"; code=1; fi
+  fi
   if (( code != 0 )); then compose ps -a || true; fi
   if (( code != 0 )) && [[ "${KEEP_ON_FAILURE:-0}" = 1 ]]; then
     echo "Retained isolated Docker project $project for diagnosis."
@@ -89,6 +103,7 @@ if (( delivery )); then start_receivers; fi
 # RuleBook loads synchronously on startup. Ensure it sees all rules on its first read.
 db < docker/stress/seed.sql
 if (( delivery )); then approve_destinations; fi
+if (( measured && diagnose )); then prepare_diagnosis; fi
 # Provision direct to the writer's private tmpfs. Keep secrets off argv, disk and logs.
 db -qtA -c "SELECT json_object_agg(s.source_id, c.token)
             FROM ingestion_sources s CROSS JOIN LATERAL issue_ingestion_credential(s.source_id) c" |
@@ -100,9 +115,7 @@ published=$(compose ps --format '{{.Ports}}')
 if grep -q -- '->' <<<"$published"; then echo "Unexpected host port"; exit 1; fi
 for i in $(seq 1 10); do
   groups=$(kafka kafka-consumer-groups --describe --all-groups)
-  if awk '$1=="enrichment-service" && $2=="audit-events" && $7!="-" {raw++}
-          $1=="alerting-service" && $2=="audit-events-enriched" && $7!="-" {enriched++}
-          END {exit !(raw==24 && enriched==6)}' <<<"$groups"; then break; fi
+  if assigned "$groups"; then break; fi
   if (( i == 10 )); then echo "Missing consumer assignments"; exit 1; fi
   sleep 3
 done
@@ -114,11 +127,13 @@ started=$SECONDS
 if (( measured )); then
   start_measurement
   loader measure.mjs &
+  writer=$!
+  live_reader &
 else
   loader write.mjs &
+  writer=$!
+  loader read.mjs live &
 fi
-writer=$!
-loader read.mjs live &
 reader=$!
 sweep=
 peak=0
@@ -152,12 +167,14 @@ if (( measured )); then
   failed=0
   wait "$writer" || failed=1
   loader -e 'require("fs").accessSync("/tmp/run.json")'
+  # Its time is part of the result.
+  wait "$reader" || failed=1
   finish_measurement
-  (( failed == 0 )) || { echo "A check of the loader failed, see above" >&2; exit 1; }
+  (( failed == 0 )) || { echo "A check of the loader or of the live reader failed, see above" >&2; exit 1; }
 else
   wait "$writer"
+  wait "$reader"
 fi
-wait "$reader"
 if (( measured )); then require_all_finished; fi
 read -r accepted replayed < <(loader -e 'const result = require("/tmp/intake.json"); console.log(result.accepted,result.replayed)')
 [[ "$accepted" = "$expected" && "$replayed" = "$replays" ]]
@@ -194,7 +211,7 @@ for i in $(seq 1 10); do
             if ($1=="enrichment-service" && $2=="audit-events") raw++
             if ($1=="alerting-service" && $2=="audit-events-enriched") enriched++
             if ($7=="-" || !(($6=="0" && $4==$5) || ($4=="-" && $5=="0" && $6=="-"))) bad++
-          } END {exit !(raw==24 && enriched==6 && !bad)}' <<<"$lag"; then break; fi
+          } END {exit !(raw==24 && enriched==6 && !bad)}' <<<"$lag" && assigned "$lag"; then break; fi
   if (( i == 10 )); then echo "Consumers still behind"; exit 1; fi
   sleep 3
 done
@@ -252,4 +269,4 @@ docker inspect --format '{{.Name}} {{.State.OOMKilled}} {{.RestartCount}} {{.Sta
   awk -v expected="$containers_expected" '$2!="false" || $3!=0 || $4!="true" {print; bad++} END {exit !(NR==expected && !bad)}'
 if (( delivery )); then check_receivers; fi
 echo "Verified $expected events and $alerts alerts. No cross-customer markers detected."
-if (( measured )); then exit "$verdict"; fi
+if (( measured )); then conclude; fi

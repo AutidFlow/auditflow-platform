@@ -5,13 +5,15 @@ import {readFileSync, writeFileSync} from 'node:fs';
 import {availableParallelism} from 'node:os';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {now} from './clock.mjs';
+import {gateways, intakes, share} from './copies.mjs';
 import {countFor, tenants, token} from './fixture.mjs';
 import {event, post, saveReceipts} from './intake.mjs';
 import {isRefusal, refusalKind, retryDelay} from './refusal.mjs';
-import {plan, settings} from './schedule.mjs';
+import {copyFor, plan, settings} from './schedule.mjs';
 
 const s = settings(process.env);
 const p = plan(s);
+if (intakes.length !== s.copies.intake || gateways.length !== s.copies.gateway) throw Error('Addresses and copies differ');
 if (countFor(tenants[0]) !== p.largest || countFor(tenants[1]) !== p.perTenant) throw Error('Fixture and schedule differ');
 
 const startedAtMs = now() + 1000;
@@ -36,8 +38,11 @@ async function send(tenant, record, planned) {
     record.attempted ??= attempted;
     record.attempts++;
     let response, text, receipt, kind;
+    // The next attempt goes to the next copy, as behind a load balancer.
+    const copy = (record.copy + record.attempts - 1) % intakes.length;
+    record.tried[copy]++;
     try {
-      response = await post(tenant, body, deadline - attempted);
+      response = await post(tenant, body, deadline - attempted, copy);
       text = await response.text();
       if (response.status === 200) receipt = JSON.parse(text);
     } catch (error) {
@@ -45,10 +50,12 @@ async function send(tenant, record, planned) {
     }
     const answered = at();
     if (text !== undefined) {
+      record.answered[copy]++;
       if (/load-\d+|must-never-appear/.test(text)) violations.push('customer marker in an intake response');
       if (response.status === 200) {
         if (receipt?.accepted === record.count && !receipt.rejected.length) {
           record.accepted = answered;
+          record.acceptedBy = copy;
           receipts[record.kind === 'replay' ? 'replayed' : 'accepted'] += record.count;
           return;
         }
@@ -66,8 +73,10 @@ async function send(tenant, record, planned) {
 
 async function run(tenant, customer) {
   // Record everything that is due first. What is never sent is listed too.
-  const own = [...p.sends(customer)].map(({kind, first, count, due}) => ({customer: tenant, kind, first, count, due,
-    phase: p.phase(due), attempted: null, accepted: null, attempts: 0, refusals: {}, ownDelay: 0}));
+  const own = [...p.sends(customer)].map(({kind, first, count, due}, n) => ({customer: tenant, kind, first, count, due,
+    phase: p.phase(due), attempted: null, accepted: null, attempts: 0, refusals: {}, ownDelay: 0,
+    // The copy of the first attempt, and how often each copy was tried and answered.
+    copy: copyFor(customer, n, intakes.length), tried: intakes.map(() => 0), answered: intakes.map(() => 0), acceptedBy: null}));
   for (const record of own) batches.push(record);
   let free = 0;
   for (const record of own) {
@@ -83,6 +92,7 @@ async function run(tenant, customer) {
 // A few look-ups through the gateway check the commit times that the result
 // uses. They stay far below the request limit that they share with the live reader.
 const lookups = [];
+const gatewayTurns = share(gateways.length);
 async function lookUp() {
   const order = [tenants[0], tenants.at(-1), ...tenants.slice(1, -1)];
   const headers = new Map(order.map(t => [t, {Authorization: 'Bearer ' + token(t)}]));
@@ -100,12 +110,14 @@ async function lookUp() {
     const giveUp = at() + 20000;
     for (let asks = 0; at() < Math.min(giveUp, deadline); asks++) {
       const asked = at();
+      const copy = gatewayTurns.next();
       let kind, text;
       try {
-        const response = await fetch('http://api-gateway-service:8080/api/v1/audit-logs/evt-' + (batch.first + batch.count - 1),
+        const response = await fetch(gateways[copy] + '/audit-logs/evt-' + (batch.first + batch.count - 1),
           {headers: headers.get(tenant), signal: AbortSignal.timeout(10000)});
         text = await response.text();
         kind = response.status;
+        gatewayTurns.answered(copy);
       } catch (error) {
         kind = failureKind(error);
       }
@@ -148,7 +160,7 @@ const progress = setInterval(() => console.log(JSON.stringify({seconds: Math.rou
 await Promise.all([lookUp(), ...tenants.map(run)]);
 [sampler, heartbeat, progress].forEach(clearInterval);
 snapshot();
-writeFileSync('/tmp/run.json', JSON.stringify({startedAtMs, endMs: p.endMs, batches, lookups, machine}), {mode: 0o600});
+writeFileSync('/tmp/run.json', JSON.stringify({startedAtMs, endMs: p.endMs, batches, lookups, lookupsByGateway: gatewayTurns.counts, machine}), {mode: 0o600});
 console.log(`Accepted ${receipts.accepted} events and ${receipts.replayed} repeats in ${(at() / 1000).toFixed(1)} s.`);
 if (violations.length) {
   console.error('Intake or isolation check failed:', [...new Set(violations)].join(', '));

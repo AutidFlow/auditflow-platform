@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {plan, settings} from './schedule.mjs';
+import {copyFor, plan, settings} from './schedule.mjs';
 
 const sends = (p, customer) => [...p.sends(customer)];
 const ordinary = (p, customer) => sends(p, customer).filter(b => b.kind === 'ordinary');
@@ -66,4 +66,49 @@ test('settings that cannot be kept are refused', () => {
 
 test('by default the first minute on an empty database is not scored', () => {
   assert.equal(plan(settings({})).phase(59999), 'warmup');
+});
+
+test('every copy of intake gets its share of each customer', () => {
+  for (const copies of [1, 2, 3]) {
+    const p = plan(settings({RATE: '1000', LARGEST_PERCENT: '40', INTAKE_COPIES: String(copies)}));
+    const all = Array(copies).fill(0);
+    for (let customer = 0; customer < 16; customer++) {
+      const own = Array(copies).fill(0);
+      sends(p, customer).forEach((b, n) => {
+        if (b.kind === 'ordinary' && p.phase(b.due) === 'steady') own[copyFor(customer, n, copies)] += b.count;
+      });
+      assert.ok(Math.max(...own) - Math.min(...own) <= 100, `customer ${customer} with ${copies} copies: ${own}`);
+      own.forEach((n, copy) => { all[copy] += n; });
+    }
+    // Small customers do not all begin at the same copy.
+    assert.ok(Math.max(...all) - Math.min(...all) <= 600, `${copies} copies: ${all}`);
+  }
+});
+
+test('the number of copies has limits', () => {
+  assert.deepEqual(settings({}).copies, {intake: 1, enrichment: 1, alerting: 1, gateway: 1});
+  assert.deepEqual(settings({INTAKE_COPIES: '3', ENRICHMENT_COPIES: '2', ALERTING_COPIES: '2', GATEWAY_COPIES: '2'}).copies,
+    {intake: 3, enrichment: 2, alerting: 2, gateway: 2});
+  assert.throws(() => settings({INTAKE_COPIES: '4'}), /INTAKE_COPIES must be 1..3/);
+  assert.throws(() => settings({ENRICHMENT_COPIES: '3'}), /ENRICHMENT_COPIES must be 1..2/);
+  assert.throws(() => settings({GATEWAY_COPIES: '0'}), /GATEWAY_COPIES must be 1..2/);
+});
+
+test('the live reader runs in the warm-up, in the scored time or not at all', () => {
+  const env = {WARMUP_SECONDS: '40', MEASURE_SECONDS: '90', BURST_RATE: '2000', BURST_SECONDS: '10'};
+  assert.deepEqual(settings(env).reader, {during: 'warmup', atSeconds: 0, seconds: 40});
+  assert.deepEqual(settings({...env, LIVE_READER: 'scored'}).reader, {during: 'scored', atSeconds: 40, seconds: 90});
+  assert.equal(settings({...env, LIVE_READER: 'off'}).reader, null);
+  assert.throws(() => settings({LIVE_READER: 'yes'}), /LIVE_READER must be off, warmup or scored/);
+});
+
+test('statistics are refreshed on purpose only when a time is given', () => {
+  assert.equal(settings({}).analyze, null);
+  assert.deepEqual(settings({ANALYZE_AT: '20'}).analyze, {atSeconds: 20, tables: ['event_publications', 'audit_events']});
+  assert.deepEqual(settings({ANALYZE_AT: '0', ANALYZE_TABLES: 'audit_events'}).analyze, {atSeconds: 0, tables: ['audit_events']});
+  assert.throws(() => settings({ANALYZE_AT: '121'}), /ANALYZE_AT must be 0..120/);
+  assert.throws(() => settings({ANALYZE_AT: '1', ANALYZE_TABLES: 'customers'}), /ANALYZE_TABLES/);
+  assert.throws(() => settings({ANALYZE_TABLES: 'audit_events'}), /ANALYZE_TABLES needs ANALYZE_AT/);
+  assert.equal(settings({}).diagnose, false);
+  assert.equal(settings({DIAGNOSE: '1'}).diagnose, true);
 });

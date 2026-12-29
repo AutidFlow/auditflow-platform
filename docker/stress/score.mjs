@@ -3,6 +3,7 @@
 // since the load began, on the clock of the loader.
 import {scoreDelivery} from './delivered.mjs';
 import {clockError, highest, plus, round, sum, waiting} from './percentiles.mjs';
+import {publication, WORKERS_PER_COPY} from './publication.mjs';
 
 const OWN_DELAY_SHARE = 0.01;
 const STOLEN_PERCENT = 5;
@@ -14,6 +15,11 @@ const LOOKUP_LIMIT_MS = 2000;
 const QUEUE_GAP_MS = 10000;
 const HARDWARE_GAP_MS = 30000;
 const FIRST_MINUTE_MS = 60000;
+// A request that began in time can end a little later.
+const READER_OVERLAP_MS = 5000;
+const READER_COVERS = 0.9;
+// The schedule gives equal shares, except that whole batches do not divide evenly.
+const SHARE_TOLERANCE_PERCENT = 10;
 const PHASES = ['warmup', 'steady', 'burst'];
 const STAGES = ['neverAccepted', 'acceptedNotStored', 'storedNotPublished', 'setAside'];
 
@@ -179,7 +185,46 @@ function checkLookups(lookups, joined) {
   return {confirmed, contradicted, tooSlow, late, unseen, errors, maxMsAfterCommit: behindCommit.length ? round(highest(behindCommit)) : null};
 }
 
-export function score({settings, run, stored, aside, samples, clocks, stats, project, machine, lookups, alerts, receipts, receiverClocks}) {
+// What the loader sent to each copy of intake in the scored time, and what the
+// copies of the gateway answered to the live reader and the look-ups.
+function copyShares({intake, gateway}, batches, lookups, reader) {
+  const percent = (n, all) => all ? Math.round(1000 * n / all) / 10 : 0;
+  const each = (copies, share) => Array.from({length: copies}, (_, copy) => share(copy));
+  const events = list => sum(list.map(b => b.count));
+  const sent = batches.filter(b => b.attempted !== null);
+  const answers = each(gateway, copy => lookups[copy] + (reader?.byGateway[copy] ?? 0));
+  const shares = {
+    intake: each(intake, copy => ({
+      firstSentPercent: percent(events(sent.filter(b => b.copy === copy)), events(sent)),
+      tried: sum(batches.map(b => b.tried[copy])), answered: sum(batches.map(b => b.answered[copy])),
+      acceptedEvents: events(batches.filter(b => b.acceptedBy === copy))
+    })),
+    gateway: answers.map(answered => ({answered, percent: percent(answered, sum(answers))}))
+  };
+  const unfit = [];
+  shares.intake.forEach(({firstSentPercent, answered}, copy) => {
+    if (!answered) unfit.push(`Copy ${copy + 1} of intake answered nothing in the scored time`);
+    else if (Math.abs(firstSentPercent - 100 / intake) > SHARE_TOLERANCE_PERCENT) {
+      unfit.push(`Copy ${copy + 1} of intake got ${firstSentPercent}% of the scored events first`);
+    }
+  });
+  answers.forEach((answered, copy) => { if (!answered) unfit.push(`Copy ${copy + 1} of the gateway answered nothing`); });
+  return {shares, unfit};
+}
+
+function checkReader(planned, reader, warmup, scoredEnd) {
+  if (!planned) return [];
+  if (!reader) return ['The live reader did not finish'];
+  if (planned.during === 'warmup') {
+    const beyond = reader.toMs - warmup;
+    return beyond > READER_OVERLAP_MS ? [`The live reader of the warm-up ran ${round(beyond / 1000)} s into the scored time`] : [];
+  }
+  const covered = Math.min(reader.toMs, scoredEnd) - Math.max(reader.fromMs, warmup);
+  return covered < READER_COVERS * (scoredEnd - warmup)
+    ? [`The live reader covered ${round(covered / 1000)} of ${(scoredEnd - warmup) / 1000} scored seconds`] : [];
+}
+
+export function score({settings, run, stored, aside, samples, clocks, stats, project, machine, lookups, alerts, receipts, receiverClocks, reader, analyzed, diagnosis}) {
   const {limits} = settings;
   const offset = (clocks.before.offsetMs + clocks.after.offsetMs) / 2;
   const toLoader = ms => ms - offset - run.startedAtMs;
@@ -264,6 +309,14 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   // Whatever it measured, such a run says nothing about normal operation.
   if (settings.pause && !missed.length) unfit.push('A stage was paused on purpose');
 
+  const {shares, unfit: idle} = copyShares(settings.copies, run.batches.filter(b => b.phase === 'steady'), run.lookupsByGateway, reader);
+  unfit.push(...idle, ...checkReader(settings.reader, reader, window[0], window[0] + settings.steadySeconds * 1000));
+  const notes = [];
+  const refreshed = analyzed.length ? {fromMs: round(toLoader(analyzed[0].from)), toMs: round(toLoader(analyzed[0].to))} : null;
+  if (settings.analyze && !refreshed) unfit.push('The statistics were not refreshed as planned');
+  if (refreshed) notes.push(`The statistics of ${settings.analyze.tables.join(' and ')} were refreshed on purpose after ${round(refreshed.fromMs / 1000)} s. The product does not do that.`);
+  if (settings.diagnose) notes.push('The diagnosis of the publication queue took part of the time of the database.');
+
   const p95 = c => customers[c].steady?.searchable.fromFirstAttempt.p95;
   const slower = (a, b) => (p95(b) ?? Infinity) > (p95(a) ?? Infinity) ? b : a;
   return {
@@ -273,6 +326,8 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
     worst: roster.reduce(slower),
     smallest: roster.reduce((a, b) => volume[b] <= volume[a] ? b : a),
     largest: roster.reduce((a, b) => volume[b] > volume[a] ? b : a),
+    notes, analyzed: refreshed, reader, copies: shares,
+    ...diagnosis && {publication: publication({...diagnosis, toLoader, workers: WORKERS_PER_COPY * settings.copies.enrichment})},
     customers, ...delivery && {delivery: delivery.result},
     all: Object.fromEntries(PHASES.map(p => [p, joined.filter(b => b.phase === p)]).filter(([, b]) => b.length).map(([p, b]) => [p, measure(b)])),
     clocks: {...clocks, driftLimitMs: limits.clockMs}, ownDelay: {eventsTooLate: late, scoredEvents},

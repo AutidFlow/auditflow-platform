@@ -1,14 +1,16 @@
 // Burst against actual protected routes. Runs after ingestion and the final read checks.
 import assert from 'node:assert/strict';
 import {setTimeout as sleep} from 'node:timers/promises';
+import {gateways,share} from './copies.mjs';
 import {token,tenants,perTenant,from,timestamp} from './fixture.mjs';
 
-const api='http://api-gateway-service:8080/api/v1';
+// Several copies take turns. Each has its own limits, so more requests are admitted.
+const turns=share(gateways.length);
 const credentials=new Map(tenants.map(t=>[t,token(t,['customer-analysts'])]));
 async function preview(tenant) {
   const endpoint='/alert-rules/dry-run?'+new URLSearchParams({from,to:timestamp(50000)});
   const start=Date.now();
-  const response=await fetch(api+endpoint,{method:'POST',body:'{}',headers:{
+  const response=await fetch(gateways[turns.next()]+endpoint,{method:'POST',body:'{}',headers:{
     'Content-Type':'application/json', Authorization:'Bearer '+credentials.get(tenant)
   },signal:AbortSignal.timeout(60000)});
   const text=await response.text();

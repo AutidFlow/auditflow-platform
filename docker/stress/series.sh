@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# Runs a list of measured configurations one after another and compares the
+# saved results. The README next to this file explains the list.
+set -euo pipefail
+usage() { echo "Usage: [REPEATS=3] bash docker/stress/series.sh <list> <folder>, or series.sh --table <folder>" >&2; exit 2; }
+(( $# == 2 )) || usage
+export MSYS_NO_PATHCONV=1
+list=
+if [[ "$1" != --table ]]; then
+  [[ -f "$1" ]] || usage
+  list=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+  mkdir -p "$2"
+fi
+[[ -d "$2" ]] || usage
+folder=$(cd "$2" && pwd)
+cd "$(dirname "$0")/../.."
+repeats=${REPEATS:-3} min_free_gb=${MIN_FREE_GB:-25}
+[[ "$repeats" =~ ^[1-9][0-9]?$ && "$min_free_gb" =~ ^[0-9]{1,4}$ ]] || { echo "REPEATS must be 1..99 and MIN_FREE_GB a number" >&2; exit 2; }
+
+# Fills settings with the words of a line. Quotes keep a value with spaces together.
+read_settings() {
+  local words setting
+  words=$(xargs -n1 printf '%s\n' <<<"$1") || return 1
+  settings=()
+  while IFS= read -r setting; do
+    [[ -n "$setting" ]] || continue
+    # A misspelt setting would silently compare a configuration with itself.
+    [[ "$setting" =~ ^([A-Z_]+)=(.*)$ ]] && grep -Fq "\${${BASH_REMATCH[1]}:-" docker/stress/{compose,measured,delivery}.yml ||
+      { echo "Unknown setting $setting" >&2; return 1; }
+    settings+=("$setting")
+  done <<<"$words"
+}
+
+names=() lines=()
+if [[ -n "$list" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ "$line" =~ ^([a-z0-9][a-z0-9-]*):(.*)$ ]] || { echo "Each line is a name, a colon and settings: $line" >&2; exit 2; }
+    name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]}
+    [[ " ${names[*]-} " != *" $name "* ]] || { echo "$name is in the list twice" >&2; exit 2; }
+    read_settings "$rest" || exit 2
+    names+=("$name") lines+=("$rest")
+  done < "$list"
+  (( ${#names[@]} )) || { echo "The list is empty" >&2; exit 2; }
+fi
+
+# Every configuration once, then every one again. A slow change of the machine
+# then affects all of them and not only the last.
+for ((n=1; n<=repeats; n++)); do
+  for i in "${!names[@]}"; do
+    results="$folder/${names[i]}/$n"
+    if [[ -f "$results/exit" ]]; then echo "${names[i]}, run $n is there already"; continue; fi
+    free=$(df -Pk "$folder" | awk 'NR==2 {print int($4/1048576)}')
+    if (( free < min_free_gb )); then echo "Only $free GB are free, so the series stops here" >&2; exit 1; fi
+    mkdir -p "$results"
+    rm -f "$results/result.json"
+    read_settings "${lines[i]}"
+    echo "${names[i]}, run $n of $repeats: ${settings[*]-}"
+    code=0
+    env ${settings[@]+"${settings[@]}"} RESULTS="$results" bash docker/stress/run.sh --measured > "$results/run.log" 2>&1 </dev/null || code=$?
+    echo "$code" > "$results/exit"
+    echo "  exit $code"
+    # The other runs would end the same way.
+    if (( code == 2 )); then tail -n 3 "$results/run.log" >&2; exit 2; fi
+  done
+done
+
+image="auditflow-compare-$$-$RANDOM"
+docker build --quiet --tag "$image" docker/stress >/dev/null
+trap 'docker rmi "$image" >/dev/null' EXIT
+# One line for each run. JSON has no line breaks inside its values.
+for file in "$folder"/*/*/exit; do
+  [[ -f "$file" ]] || continue
+  results=$(dirname "$file")
+  printf '%s\t%s\t%s\t' "$(basename "$(dirname "$results")")" "$(basename "$results")" "$(cat "$file")"
+  if [[ -s "$results/result.json" ]]; then tr -d '\r\n' < "$results/result.json"; fi
+  echo
+done | docker run --rm -i --network none "$image" node compare.mjs | tee "$folder/table.txt"

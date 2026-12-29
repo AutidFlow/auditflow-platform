@@ -1,5 +1,14 @@
 # For measured runs only, on top of compose.yml.
 services:
+  # The loader calls each copy of intake and of the gateway by its own name.
+  ingestion-service:
+    scale: ${INTAKE_COPIES:-1}
+  enrichment-service:
+    scale: ${ENRICHMENT_COPIES:-1}
+  alerting-service:
+    scale: ${ALERTING_COPIES:-1}
+  api-gateway-service:
+    scale: ${GATEWAY_COPIES:-1}
   postgres:
     # The time at which a row became visible is not in the row. now() is the start of its transaction.
     command: ["postgres", "-c", "track_commit_timestamp=on"]
@@ -16,6 +25,14 @@ services:
       BURST_RATE: ${BURST_RATE:-}
       BURST_SECONDS: ${BURST_SECONDS:-}
       DRAIN_SECONDS: ${DRAIN_SECONDS:-}
+      INTAKE_COPIES: ${INTAKE_COPIES:-}
+      ENRICHMENT_COPIES: ${ENRICHMENT_COPIES:-}
+      ALERTING_COPIES: ${ALERTING_COPIES:-}
+      GATEWAY_COPIES: ${GATEWAY_COPIES:-}
+      LIVE_READER: ${LIVE_READER:-}
+      DIAGNOSE: ${DIAGNOSE:-}
+      ANALYZE_AT: ${ANALYZE_AT:-}
+      ANALYZE_TABLES: ${ANALYZE_TABLES:-}
       PAUSE_STAGE: ${PAUSE_STAGE:-}
       PAUSE_AT: ${PAUSE_AT:-}
       PAUSE_SECONDS: ${PAUSE_SECONDS:-}

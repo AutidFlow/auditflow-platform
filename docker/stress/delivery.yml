@@ -7,7 +7,6 @@ services:
       DELIVERY: ${DELIVERY:-}
       DELIVERY_LIMIT_MS: ${DELIVERY_LIMIT_MS:-}
       COOLDOWN_SECONDS: ${COOLDOWN_SECONDS:-}
-      ALERTING_COPIES: ${ALERTING_COPIES:-}
       RECEIVERS: ${RECEIVERS:-}
       RECEIVER_SLOW_MS: ${RECEIVER_SLOW_MS:-}
       RECEIVER_RETRY_AFTER_SECONDS: ${RECEIVER_RETRY_AFTER_SECONDS:-}
@@ -34,7 +33,6 @@ services:
       start_interval: 1s
 
   alerting-service:
-    scale: ${ALERTING_COPIES:-1}
     volumes: [tls:/tls:ro]
     environment:
       JAVA_TOOL_OPTIONS: "-Djavax.net.ssl.trustStore=/tls/trust.p12 -Djavax.net.ssl.trustStorePassword=disposable"

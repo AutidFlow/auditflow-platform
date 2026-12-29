@@ -29,14 +29,17 @@ function fixture(change = () => {}, env = {}) {
     for (let i = 0; i < 10; i++) {
       const due = 1000 + i * 1000;
       batches.push({customer, kind: 'ordinary', first: i * 100, count: 100, phase: 'steady', due,
-        attempted: due, accepted: due + 100, attempts: 1, refusals: {}, ownDelay: 1});
+        attempted: due, accepted: due + 100, attempts: 1, refusals: {}, ownDelay: 1,
+        copy: 0, tried: [1], answered: [1], acceptedBy: 0});
       // The database runs 40 ms ahead of the loader.
       stored.push([customer, i * 100, START + due + 1040, START + due + 1540, 100]);
     }
   }
   const input = {
     settings: s, project: 'p', stored, aside: [],
-    run: {startedAtMs: START, endMs: 11000, batches},
+    run: {startedAtMs: START, endMs: 11000, batches, lookupsByGateway: [2]},
+    // The reader of the warm-up ended before the scored time.
+    reader: {fromMs: 10, toMs: 990, requests: 20, retries: 0, byGateway: [20]}, analyzed: [],
     samples: [{at: START + 5140, customers: {'load-01': [300, 100, 500, 0], 'load-02': [400, 0, 0, 0]}}],
     clocks: {before: {offsetMs: 40, uncertaintyMs: 5}, after: {offsetMs: 40, uncertaintyMs: 5}},
     stats: `${(START + 5000) / 1000}\tp-postgres-1\t50.0%\t100MiB / 384MiB\n`,
@@ -218,4 +221,52 @@ test('hardware use adds up the copies of a service and separates other container
 
 test('each verdict has its own exit code', () => {
   assert.deepEqual(['pass', 'missed', 'unfit'].map(exitCode), [0, 3, 4]);
+});
+
+test('the result says what each copy got, answered and accepted', () => {
+  const two = change => fixture(input => {
+    input.run.batches.forEach((b, n) => {
+      b.copy = n % 2;
+      b.tried = b.answered = n % 2 ? [0, 1] : [1, 0];
+      b.acceptedBy = n % 2;
+    });
+    // One batch was refused by the first copy and accepted by the second one.
+    Object.assign(input.run.batches[0], {tried: [1, 1], answered: [1, 1], acceptedBy: 1, attempts: 2});
+    input.run.lookupsByGateway = [2, 1];
+    input.reader.byGateway = [10, 9];
+    change?.(input);
+  }, {INTAKE_COPIES: '2', GATEWAY_COPIES: '2'});
+  const r = two();
+  assert.equal(r.verdict, 'pass');
+  assert.deepEqual(r.copies.intake, [
+    {firstSentPercent: 50, tried: 10, answered: 10, acceptedEvents: 900},
+    {firstSentPercent: 50, tried: 11, answered: 11, acceptedEvents: 1100}]);
+  assert.deepEqual(r.copies.gateway, [{answered: 12, percent: 54.5}, {answered: 10, percent: 45.5}]);
+  // A copy without load would make two copies look like one.
+  const idle = two(({run}) => { for (const b of run.batches) b.answered = [1, 0]; });
+  assert.deepEqual(idle.unfit, ['Copy 2 of intake answered nothing in the scored time']);
+  assert.match(two(({run, reader}) => { run.lookupsByGateway = [3, 0]; reader.byGateway = [19, 0]; }).unfit.join(), /Copy 2 of the gateway answered nothing/);
+  assert.match(two(({run}) => { for (const b of run.batches) b.copy = 0; }).unfit.join(), /Copy 1 of intake got 100% of the scored events/);
+});
+
+test('a live reader outside its phase makes the comparison worthless', () => {
+  const at = (env, reader) => fixture(input => { input.reader = reader; }, env).unfit;
+  const ran = (fromMs, toMs) => ({fromMs, toMs, requests: 9, retries: 0, byGateway: [9]});
+  assert.deepEqual(at({}, ran(0, 5900)), []);
+  assert.match(at({}, ran(0, 6100)).join(), /live reader of the warm-up ran 5 s into the scored time/);
+  assert.match(at({}, null).join(), /live reader did not finish/);
+  const scored = {LIVE_READER: 'scored', MEASURE_SECONDS: '60'};
+  assert.ok(!at(scored, ran(1100, 58000)).join().includes('reader'));
+  assert.match(at(scored, ran(9000, 58000)).join(), /live reader covered 49 of 60 scored seconds/);
+  assert.deepEqual(at({LIVE_READER: 'off'}, null), []);
+});
+
+test('refreshed statistics are part of the result', () => {
+  const env = {ANALYZE_AT: '5'};
+  const r = fixture(input => { input.analyzed = [{from: START + 5040, to: START + 5100}]; }, env);
+  assert.deepEqual(r.analyzed, {fromMs: 5000, toMs: 5060});
+  assert.deepEqual(r.notes, ['The statistics of event_publications and audit_events were refreshed on purpose after 5 s. The product does not do that.']);
+  assert.match(fixture(undefined, env).unfit.join(), /statistics were not refreshed/);
+  assert.deepEqual(fixture().notes, []);
+  assert.match(fixture(undefined, {DIAGNOSE: '1'}).notes.join(), /diagnosis/);
 });

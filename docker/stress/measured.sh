@@ -7,6 +7,17 @@ files+=(-f docker/stress/measured.yml)
 results=${RESULTS:-target/stress/$project}
 stats_job=
 verdict=0
+concluded=0
+# Compose reads these before the loader can check all settings.
+[[ "${INTAKE_COPIES:-1}" =~ ^[123]$ ]] || { echo "INTAKE_COPIES must be 1, 2 or 3" >&2; exit 2; }
+for setting in ENRICHMENT_COPIES ALERTING_COPIES GATEWAY_COPIES; do
+  [[ "${!setting:-1}" =~ ^[12]$ ]] || { echo "$setting must be 1 or 2" >&2; exit 2; }
+done
+diagnose=${DIAGNOSE:-0}
+[[ "$diagnose" =~ ^[01]$ ]] || { echo "DIAGNOSE must be 0 or 1" >&2; exit 2; }
+enrichment_copies=${ENRICHMENT_COPIES:-1} alerting_copies=${ALERTING_COPIES:-1} gateway_copies=${GATEWAY_COPIES:-1}
+containers_expected=$((containers_expected + ${INTAKE_COPIES:-1} + enrichment_copies + alerting_copies + gateway_copies - 4))
+if (( diagnose )); then files+=(-f docker/stress/diagnosis.yml); fi
 if (( delivery )); then source docker/stress/delivery.sh; fi
 
 plan_measurement() {
@@ -35,16 +46,47 @@ stop_samplers() {
   if [[ -n "$stats_job" ]]; then kill "$stats_job" 2>/dev/null || true; stats_job=; fi
 }
 
+# Waits until the load has begun and this many seconds of it have passed.
+until_load() {
+  loader --input-type=module -e '
+    import {readFileSync} from "node:fs";
+    import {setTimeout as sleep} from "node:timers/promises";
+    let begin;
+    while (!begin) { try { begin = JSON.parse(readFileSync("/tmp/started.json")).startedAtMs } catch { await sleep(100) } }
+    await sleep(Math.max(0, begin + 1000 * process.argv[1] - Date.now()));' "$1"
+}
+planned() { loader --input-type=module -e "const s = (await import('/stress/schedule.mjs')).settings(process.env); console.log($1)"; }
+
+# Runs in the time that the schedule gives it. No file means that it did not finish.
+live_reader() {
+  if [[ "$(planned 's.reader ? 1 : 0')" = 1 ]]; then loader read.mjs live scheduled; else echo "No live reader in this run."; fi
+}
+
+# The product never does this itself. It shows what fresh statistics would change.
+refresh_statistics() {
+  local at tables time="SELECT extract(epoch FROM clock_timestamp()) * 1000"
+  read -r at tables < <(planned 's.analyze.atSeconds, s.analyze.tables.join()')
+  until_load "$at"
+  # The columns are the time before and after.
+  db -qtA -c "$time" -c "ANALYZE $tables" -c "$time" | paste -sd ' ' |
+    sed -E 's/^([0-9.]+) ([0-9.]+)$/{"from":\1,"to":\2}/' > "$results/analyzed.txt"
+  echo "Refreshed the statistics of $tables on purpose."
+}
+
+# Before enrichment connects, so that every one of its sessions is explained.
+prepare_diagnosis() {
+  db -q -c "CREATE SCHEMA diagnosis" -c "CREATE EXTENSION pg_stat_statements SCHEMA diagnosis" \
+    -c "ALTER ROLE demo_enrichment SET auto_explain.log_min_duration = 0"
+}
+
 # Both pauses let the stage before it go on, cause no error and leave no
 # claimed work behind. Only the owner of this disposable database can do this.
 pause_stage() {
-  local begin at length
-  begin=$(loader -e 'const wait = () => { try { console.log(require("/tmp/started.json").startedAtMs) } catch { setTimeout(wait, 100) } }; wait()')
-  at=$(loader -e 'const p = (await import("/stress/schedule.mjs")).settings(process.env).pause; console.log(p.atSeconds, p.seconds)' --input-type=module)
-  read -r at length <<<"$at"
+  local at length
+  read -r at length < <(planned 's.pause.atSeconds, s.pause.seconds')
   # Without a length the pause lasts until the result is taken.
   if (( length == 0 )); then length=86400; fi
-  loader -e "setTimeout(() => {}, Math.max(0, $begin + 1000 * $at - Date.now()))"
+  until_load "$at"
   echo "Pausing $PAUSE_STAGE on purpose."
   if [[ "$PAUSE_STAGE" = storage ]]; then
     # Writers wait for the lock. Reading and publishing stored events goes on.
@@ -65,6 +107,10 @@ start_measurement() {
   if (( delivery )); then check_clock receivers before; fi
   db -qtA -c "SET application_name = 'stress-queues'" -f - < docker/stress/queues.sql > "$results/queues.txt" 2> "$results/queues.err" &
   queues_job=$!
+  if (( diagnose )); then
+    db -qtA -c "SET application_name = 'stress-diagnosis'" -f - < docker/stress/diagnosis.sql > "$results/diagnosis.txt" 2> "$results/diagnosis.err" &
+    diagnosis_job=$!
+  fi
   (while :; do
     now=$(date +%s)
     docker stats --no-stream --format "$now{{\"\\t\"}}{{.Name}}{{\"\\t\"}}{{.CPUPerc}}{{\"\\t\"}}{{.MemUsage}}" || true
@@ -73,6 +119,12 @@ start_measurement() {
   stats_job=$!
   loader write.mjs pairs &
   pairs_job=$!
+  : > "$results/analyzed.txt"
+  analyze_job=
+  if [[ -n "${ANALYZE_AT:-}" ]]; then
+    refresh_statistics &
+    analyze_job=$!
+  fi
   pause_job=
   if [[ -n "${PAUSE_STAGE:-}" ]]; then
     pause_stage &
@@ -109,13 +161,23 @@ finish_measurement() {
     end_sessions stress-pause
     wait "$pause_job"
   fi
-  for file in stages queues stats; do into_loader "$file.txt" < "$results/$file.txt"; done
+  if [[ -n "$analyze_job" ]]; then wait "$analyze_job" || true; fi
+  if (( diagnose )); then
+    end_sessions stress-diagnosis
+    wait "$diagnosis_job" || true
+    compose exec -T postgres sh -c 'cat "$PGDATA"/log/*.json' | loader publication.mjs > "$results/plans.txt"
+    for file in diagnosis plans; do into_loader "$file.txt" < "$results/$file.txt"; done
+  fi
+  for file in stages queues stats analyzed; do into_loader "$file.txt" < "$results/$file.txt"; done
   loader report.mjs || verdict=$?
   loader -e 'process.stdout.write(require("fs").readFileSync("/tmp/result.json"))' > "$results/result.json"
   loader -e 'process.stdout.write(JSON.stringify(require("/tmp/run.json").batches))' > "$results/batches.json"
   echo "Full result in $results/result.json"
   [[ "$verdict" =~ ^[034]$ ]] || { echo "The run could not be scored, or an alert reached the wrong place" >&2; exit 1; }
 }
+
+# Tells the exit code of a verdict from the same code of a tool that failed.
+conclude() { concluded=1; exit "$verdict"; }
 
 # The remaining checks reconcile every single event, so they need all of them.
 require_all_finished() {
@@ -124,6 +186,6 @@ require_all_finished() {
   if [[ "$unfinished" != '0 0' ]]; then
     echo "Skipped reconciliation, because ${unfinished% *} events and ${unfinished#* } required alerts did not finish."
     [[ "$verdict" != 0 ]] || verdict=1
-    exit "$verdict"
+    conclude
   fi
 }

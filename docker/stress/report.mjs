@@ -1,6 +1,6 @@
 // Scores a measured run inside the loader and prints a summary. The full
 // result stays in /tmp/result.json until the runner copies it.
-import {readFileSync, writeFileSync} from 'node:fs';
+import {existsSync, readFileSync, writeFileSync} from 'node:fs';
 import {settings} from './schedule.mjs';
 import {exitCode, score} from './score.mjs';
 
@@ -15,11 +15,15 @@ const deliveries = s.delivery && {
   alerts: rows('alerts.txt'), receipts: rows('receipts.txt'),
   receiverClocks: {before: JSON.parse(read('receiver-clock-before.json')), after: JSON.parse(read('receiver-clock-after.json'))}
 };
+const optional = name => existsSync('/tmp/' + name);
 const result = {
   revision: process.env.REVISION, takenAt: new Date(run.startedAtMs).toISOString(), settings: s,
   ...score({settings: s, run, stored, aside, samples: rows('queues.txt'), stats: read('stats.txt'), project: process.env.PROJECT,
     clocks: {before: JSON.parse(read('clock-before.json')), after: JSON.parse(read('clock-after.json'))},
-    machine: run.machine, lookups: run.lookups, ...deliveries})
+    machine: run.machine, lookups: run.lookups, ...deliveries,
+    // The reader leaves its file only when all its checks passed.
+    reader: optional('reader.json') ? JSON.parse(read('reader.json')) : null, analyzed: rows('analyzed.txt'),
+    ...s.diagnose && {diagnosis: {samples: rows('diagnosis.txt'), records: rows('plans.txt')}}})
 };
 writeFileSync('/tmp/result.json', JSON.stringify(result, null, 1));
 
@@ -75,6 +79,26 @@ for (const [stage, text] of stages) {
   if (most) console.log(`Most ${stage === 'undelivered' ? 'alerts' : 'events'} waiting ${text}: ${most[stage].count} after ${seconds(most.atMs)} s. ` +
     `Longest wait: ${seconds(oldest[stage].oldestMs)} s, ${oldest[stage].worst?.customer ?? 'nobody'} after ${seconds(oldest.atMs)} s.`);
 }
+const {copies, reader, publication: q} = result;
+copies.intake.forEach((c, i) => console.log(`Intake copy ${i + 1}: ${c.firstSentPercent}% of the scored events first, ` +
+  `${c.answered} of ${c.tried} attempts answered, ${c.acceptedEvents} events accepted.`));
+copies.gateway.forEach((c, i) => console.log(`Gateway copy ${i + 1}: ${c.answered} answers to the live reader and the look-ups, ${c.percent}%.`));
+console.log(reader ? `Live reader from ${seconds(reader.fromMs)} to ${seconds(reader.toMs)} s, ${reader.requests} requests.` : 'No live reader.');
+if (q) {
+  console.log('\nPublication queue');
+  for (const [name, part] of [['With a backlog', q.split.backlog], ['Without a backlog', q.split.noBacklog]]) {
+    if (!part) { console.log(`${name}: never.`); continue; }
+    console.log(`${name}: ${part.seconds} s, ${part.settledBatches} batches published.`);
+    for (const [statement, stage] of Object.entries(part.stages)) console.log('  ', statement.padEnd(8), JSON.stringify(stage));
+    if (part.rest) console.log('   Rest of the time of the workers', JSON.stringify(part.rest));
+    for (const session of part.sessions.slice(0, 8)) console.log('   sessions', JSON.stringify(session));
+  }
+  console.log('Largest backlog', JSON.stringify(q.largest));
+  console.log(`Most connections to the database: ${q.mostConnections}.`);
+  for (const m of q.maintenance) console.log(`Automatic ${m.kind} of ${m.table} after ${seconds(m.atMs)} s, took ${m.elapsedMs} ms.`);
+  for (const {example, ...p} of q.plans) console.log('Plan', JSON.stringify(p));
+  console.log('');
+}
 console.log(result.emptyAfterMs === null ? 'The queues did not become empty.'
   : `All queues were empty ${seconds(result.emptyAfterMs)} s after the last scheduled event.`);
 console.log(`Clock offsets ${result.clocks.before.offsetMs.toFixed(1)} and ${result.clocks.after.offsetMs.toFixed(1)} ms. ` +
@@ -89,6 +113,7 @@ if (d?.faulty.required > d?.faulty.delivered) {
   console.log(`Not judged. ${d.faulty.required - d.faulty.delivered} of ${d.faulty.required} required alerts of ` +
     'deliberately faulty receivers were not delivered.');
 }
+for (const note of result.notes) console.log('Note.', note);
 for (const reason of result.missed) console.log('Limit missed.', reason);
 for (const reason of result.unfit) console.log('Unfit to score.', reason);
 console.log({

@@ -14,6 +14,8 @@ export const MIN_ALERTS = 20;
 export const MAX_ALERTS = 100000;
 const FAULTS = ['slow', 'refuse', 'fail', 'hang', 'partial'];
 const UNAPPROVED = 2;
+// What the publication queue reads. A refresh of anything else would explain nothing.
+const ANALYZED = ['event_publications', 'audit_events'];
 
 function number(env, name, fallback, min, max) {
   const given = env[name] === undefined || env[name] === '' ? fallback : env[name];
@@ -58,6 +60,13 @@ export function settings(env) {
     // Without a setting the largest customer sends four times as much as each other one, as in the default run.
     largestShare: env.LARGEST_PERCENT ? number(env, 'LARGEST_PERCENT', 0, 1, 90) / 100 : 4 / (customers + 3),
     drainSeconds: number(env, 'DRAIN_SECONDS', 300, 1, 3600),
+    copies: {
+      intake: number(env, 'INTAKE_COPIES', 1, 1, 3),
+      enrichment: number(env, 'ENRICHMENT_COPIES', 1, 1, 2),
+      alerting: number(env, 'ALERTING_COPIES', 1, 1, 2),
+      gateway: number(env, 'GATEWAY_COPIES', 1, 1, 2)
+    },
+    diagnose: number(env, 'DIAGNOSE', 0, 0, 1) === 1,
     limits: {
       acceptMs: number(env, 'ACCEPT_LIMIT_MS', 2000, 1, 3600000),
       scheduleMs: number(env, 'SCHEDULE_LIMIT_MS', 2000, 1, 3600000),
@@ -78,15 +87,24 @@ export function settings(env) {
     limitMs: number(env, 'DELIVERY_LIMIT_MS', 30000, 1, 3600000),
     // A cooldown hides a delay, because alerts that arrive together are suppressed.
     cooldownSeconds: number(env, 'COOLDOWN_SECONDS', 0, 0, 3600),
-    copies: number(env, 'ALERTING_COPIES', 1, 1, 2),
     receivers: receivers(env.RECEIVERS ?? '', customers),
     slowMs: number(env, 'RECEIVER_SLOW_MS', 2000, 0, 60000),
     retryAfterSeconds: number(env, 'RECEIVER_RETRY_AFTER_SECONDS', 5, 0, 600)
   } : null;
+  const load = s.warmupSeconds + s.steadySeconds + s.burstSeconds;
+  const during = env.LIVE_READER || 'warmup';
+  if (!['off', 'warmup', 'scored'].includes(during)) throw Error('LIVE_READER must be off, warmup or scored');
+  s.reader = during === 'off' ? null : during === 'warmup' ? {during, atSeconds: 0, seconds: s.warmupSeconds}
+    : {during, atSeconds: s.warmupSeconds, seconds: s.steadySeconds};
+  s.analyze = null;
+  if (env.ANALYZE_AT) {
+    const tables = env.ANALYZE_TABLES ? env.ANALYZE_TABLES.split(',') : ANALYZED;
+    if (tables.some(t => !ANALYZED.includes(t))) throw Error('ANALYZE_TABLES takes ' + ANALYZED.join(','));
+    s.analyze = {atSeconds: number(env, 'ANALYZE_AT', 0, 0, load), tables};
+  } else if (env.ANALYZE_TABLES) throw Error('ANALYZE_TABLES needs ANALYZE_AT');
   s.pause = null;
   if (env.PAUSE_STAGE) {
     if (!['storage', 'publication'].includes(env.PAUSE_STAGE)) throw Error('PAUSE_STAGE must be storage or publication');
-    const load = s.warmupSeconds + s.steadySeconds + s.burstSeconds;
     s.pause = {
       stage: env.PAUSE_STAGE,
       atSeconds: number(env, 'PAUSE_AT', s.warmupSeconds + Math.floor(s.steadySeconds / 2), 0, load),
@@ -97,6 +115,11 @@ export function settings(env) {
   }
   return s;
 }
+
+// The copy that gets the first attempt of one customer's nth batch. Each copy
+// gets an equal share of every customer. The customer's one sender waits for
+// the answer before its next batch, so its events stay in order all the same.
+export const copyFor = (customer, n, copies) => (customer + n) % copies;
 
 export function plan(s) {
   const warmup = s.warmupSeconds * 1000;

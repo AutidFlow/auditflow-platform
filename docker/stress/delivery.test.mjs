@@ -13,17 +13,16 @@ test('delivery is off unless it is asked for', () => {
 test('one customer is never approved and the others have healthy receivers', () => {
   const {delivery} = settings(on);
   assert.deepEqual(delivery.receivers, {'load-02': 'unapproved'});
-  assert.deepEqual([delivery.limitMs, delivery.cooldownSeconds, delivery.copies], [30000, 0, 1]);
+  assert.deepEqual([delivery.limitMs, delivery.cooldownSeconds], [30000, 0]);
 });
 
 test('faults are given by kind and customer numbers', () => {
   const {receivers} = settings({...on, RECEIVERS: 'hang=3-5,16 refuse=6 partial=1'}).delivery;
   assert.deepEqual(receivers, {'load-02': 'unapproved', 'load-03': 'hang', 'load-04': 'hang', 'load-05': 'hang',
     'load-16': 'hang', 'load-06': 'refuse', 'load-01': 'partial'});
-  const many = settings({...on, TENANTS: '100', RECEIVERS: 'hang=3-11 slow=100', ALERTING_COPIES: '2'}).delivery;
+  const many = settings({...on, TENANTS: '100', RECEIVERS: 'hang=3-11 slow=100'}).delivery;
   assert.equal(Object.values(many.receivers).filter(kind => kind === 'hang').length, 9);
   assert.equal(many.receivers['load-100'], 'slow');
-  assert.equal(many.copies, 2);
 });
 
 test('faults that cannot be kept are refused', () => {

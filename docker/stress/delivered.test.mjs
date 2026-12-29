@@ -12,13 +12,14 @@ const customers = ['load-01', 'load-02', 'load-03', 'load-04'];
 // and settled at 1.71 s after the first attempt.
 function fixture(change = () => {}, env = {}) {
   const s = settings({DELIVERY: '1', MEASURE_SECONDS: '60', WARMUP_SECONDS: '1', ...env});
-  const run = {startedAtMs: START, endMs: 26000, batches: []};
+  const run = {startedAtMs: START, endMs: 26000, batches: [], lookupsByGateway: [2]};
   const stored = [], alerts = [['taken', START + 40000 + DATABASE]], receipts = [{violations: {}, forgotten: 0}];
   for (const customer of customers) {
     for (let i = 0; i < 25; i++) {
       const due = 1000 + i * 1000, at = START + due;
       run.batches.push({customer, kind: 'ordinary', first: i * 100, count: 100, phase: 'steady', due,
-        attempted: due, accepted: due + 100, attempts: 1, refusals: {}, ownDelay: 1});
+        attempted: due, accepted: due + 100, attempts: 1, refusals: {}, ownDelay: 1,
+        copy: 0, tried: [1], answered: [1], acceptedBy: 0});
       stored.push([customer, i * 100, at + 1000 + DATABASE, at + 1500 + DATABASE, 100]);
       const id = customer + '#' + i, approved = customer !== 'load-02';
       alerts.push(['alert', customer, 'evt-' + i * 100, id, approved ? 'SENT' : 'FAILED', 1, at + 1600 + DATABASE,
@@ -35,6 +36,7 @@ function fixture(change = () => {}, env = {}) {
     clocks: same(DATABASE), receiverClocks: same(DATABASE - RECEIVER),
     stats: times.map(t => `${(START + t) / 1000}\tp-postgres-1\t50.0%\t100MiB / 384MiB\n`).join(''),
     machine: {cpus: 8, samples: times.map(at => ({at, busy: 50, stolen: 0}))},
+    reader: {fromMs: 10, toMs: 990, requests: 20, retries: 0, byGateway: [20]}, analyzed: [],
     lookups: [{customer: 'load-01', first: 0, started: 1110, lastMissing: 1900, found: 2100, ended: 2100, errors: {}}]
   };
   const alert = (customer, i) => alerts.find(a => a[1] === customer && a[2] === 'evt-' + i * 100);

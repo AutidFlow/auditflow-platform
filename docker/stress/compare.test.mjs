@@ -1,0 +1,50 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {compare, figures, spread} from './compare.mjs';
+
+const phase = (accepted, searchable) => ({steady: {accepted: {fromFirstAttempt: {p95: accepted}},
+  searchable: {fromFirstAttempt: {p95: searchable}}, storedToPublished: {p95: 700}}});
+const queue = (count, oldestMs) => ({unpublished: {count, oldestMs}});
+const result = (search, change = {}) => ({
+  verdict: 'pass', revision: 'abc', notes: [], unfit: [], unfinished: {total: 0}, emptyAfterMs: 500,
+  customers: {'load-01': {refusals: {'429-event-capacity': 2}, ...phase(40, search)}, 'load-02': {refusals: {}, ...phase(90, 300)}},
+  queues: [queue(10, 100), queue(900, 4000), queue(3, 6000)], hardware: {services: {postgres: {cpuPercentMean: 120}}}, ...change
+});
+const run = (name, n, exit, r) => ({name, n, exit, result: r});
+
+test('a run is reduced to the figures of its slowest customer', () => {
+  assert.deepEqual(figures(result(800)), {accepted: 90, searchable: 800, published: 700, delivered: undefined,
+    waiting: 900, oldest: 6000, empty: 500, unfinished: 0, refused: 2, database: 120});
+  // Faulty receivers are not judged.
+  const delivery = {customers: {'load-01': {receiver: 'healthy', steady: {delivered: {fromFirstAttempt: {p95: 640}}}},
+    'load-03': {receiver: 'hang', steady: {delivered: {fromFirstAttempt: {p95: null}}}}}};
+  assert.equal(figures(result(1, {delivery})).delivered, 640);
+});
+
+test('an event that never finished is slower than any time', () => {
+  assert.equal(figures(result(null)).searchable, Infinity);
+  assert.equal(figures(result(1, {emptyAfterMs: null})).empty, Infinity);
+  assert.deepEqual(spread([5, Infinity, 7]), {median: 7, low: 5, high: Infinity});
+  assert.deepEqual(spread([5, Infinity]), {median: Infinity, low: 5, high: Infinity});
+});
+
+test('the median and the range come from all runs that could be scored', () => {
+  assert.deepEqual(spread([9, 1, 4]), {median: 4, low: 1, high: 9});
+  assert.deepEqual(spread([10, 9, 1, 4]), {median: 6.5, low: 1, high: 10});
+  const {rows, excluded, revisions} = compare([
+    run('base', 1, 0, result(800)), run('base', 2, 3, result(2400, {verdict: 'missed'})), run('base', 3, 0, result(1000)),
+    run('base', 4, 4, result(90, {verdict: 'unfit', unfit: ['The clocks differ']})), run('base', 5, 1, result(70)), run('base', 6, 1, null),
+    run('two', 1, 0, result(500, {revision: 'def', notes: ['Refreshed']}))]);
+  assert.deepEqual(rows.map(r => [r.name, r.runs, r.scored, r.met]), [['base', 6, 3, 2], ['two', 1, 1, 1]]);
+  assert.deepEqual(rows[0].figures.searchable, {median: 1000, low: 800, high: 2400});
+  // Runs that cannot be scored or failed a check stay visible.
+  assert.deepEqual(excluded, ['base, run 4: exit 4, The clocks differ', 'base, run 5: exit 1, a check failed', 'base, run 6: exit 1, no result']);
+  assert.deepEqual(revisions, ['abc', 'def']);
+  assert.deepEqual(rows[1].notes, ['Refreshed']);
+});
+
+test('a configuration without a scored run has no figures', () => {
+  const {rows} = compare([run('base', 1, 1, null)]);
+  assert.equal(rows[0].scored, 0);
+  assert.equal(rows[0].figures.searchable, null);
+});

@@ -153,6 +153,11 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `SCHEDULE_LIMIT_MS` | 2000 | Limit for the time from the schedule to the first attempt, for 95% of each customer's events |
 | `EMPTY_LIMIT_SECONDS` | 300 | Limit for empty queues after the last scheduled event |
 | `CLOCK_LIMIT_MS`, `OWN_DELAY_LIMIT_MS`, `OTHER_CPU_LIMIT_PERCENT` | 250, 250, 10 | When a run is unfit to score |
+| `INTAKE_COPIES` | 1 | Copies of the ingestion service, 1 to 3 |
+| `ENRICHMENT_COPIES`, `GATEWAY_COPIES`, `ALERTING_COPIES` | 1, 1, 1 | Copies of these services, 1 or 2 each. See [below](#run-several-copies). |
+| `LIVE_READER` | warmup | When the live reader runs: `off`, `warmup` or `scored`. It takes the whole warm-up or the whole scored time. |
+| `DIAGNOSE` | 0 | 1 [explains the publication queue](#explain-the-publication-queue). This costs time. |
+| `ANALYZE_AT`, `ANALYZE_TABLES` | none, both tables | Refresh the statistics of `event_publications`, `audit_events` or both with `ANALYZE`, this many seconds after the load began |
 | `PAUSE_STAGE`, `PAUSE_AT`, `PAUSE_SECONDS` | none | Stop `storage` or `publication` on purpose, this long after the load began. Zero seconds, the default, lasts until the result is taken. |
 | `RESULTS` | `target/stress/<project>` | Folder for the full result. Git ignores the default, and `mvn clean` removes it. |
 
@@ -170,7 +175,7 @@ the kinds of refusal. The other files are the samples behind the result.
 | Exit code | Meaning |
 | ---: | --- |
 | 0 | All limits were met and all other checks passed |
-| 1 | A check failed, for example for isolation, evidence or the destination of an alert. This comes before any verdict. |
+| 1 | A check failed, for example for isolation, evidence or the destination of an alert. This comes before any verdict. A failure in the last checks is also 1, even if a limit was missed before. |
 | 2 | Invalid settings |
 | 3 | A limit was missed |
 | 4 | The run cannot be scored |
@@ -231,9 +236,103 @@ RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --m
 The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
 [score.test.mjs](score.test.mjs), [refusal.test.mjs](refusal.test.mjs),
 [clock.test.mjs](clock.test.mjs), [delivery.test.mjs](delivery.test.mjs),
-[delivered.test.mjs](delivered.test.mjs) and [receiver.test.mjs](receiver.test.mjs).
+[delivered.test.mjs](delivered.test.mjs), [receiver.test.mjs](receiver.test.mjs),
+[copies.test.mjs](copies.test.mjs), [publication.test.mjs](publication.test.mjs) and
+[compare.test.mjs](compare.test.mjs).
 Every run of `run.sh` starts with them.
 So do those of the [collector run](#measure-the-enrolled-mysql-collector).
+
+### Run several copies
+
+```bash
+RATE=1000 INTAKE_COPIES=3 ENRICHMENT_COPIES=2 GATEWAY_COPIES=2 ALERTING_COPIES=2 bash docker/stress/run.sh --measured
+```
+
+The name of a service leads to any of its copies, and an open connection stays
+with one of them. The loader therefore calls each copy by the name of its container.
+
+- **Intake.** Successive batches of a customer take the copies in turn, so each
+  copy gets an equal share of every customer. After a refusal or a lost answer the
+  next attempt goes to the next copy, as it can behind a load balancer. The
+  customer's one sender still waits for each answer before its next batch.
+  That keeps its events in order, and the final checks verify the order.
+- **Gateway.** The live reader, the look-ups and the final reads each take the
+  copies in turn. The withdrawal of access is checked at every copy.
+- The result lists the share, answers and accepted events of each copy.
+  A run is unfit if a copy answered nothing or its share of the scored events
+  is more than 10 percentage points away from an equal one.
+- The other checks follow the settings. All partitions must be assigned, and each
+  copy of enrichment and alerting must have some, before the load and at the end.
+  The number of containers must be exact, and none may have restarted.
+- Copies do not share their limits for customers, partitions and addresses. The
+  limit of 48,000 waiting raw records is the same for any number of copies.
+  A run that exceeds it writes its result and then exits with 1.
+
+### Switch the live reader off
+
+The live reader checks isolation through the gateway during the load, with about
+15 requests per second. That is also load on the database. To see its influence, compare
+`LIVE_READER=off` with `LIVE_READER=scored`. Without it the isolation checks
+after the drain still run. A run is unfit if the reader of the warm-up ran more
+than 5 seconds into the scored time, or if the reader of the scored time covered
+less than 90% of it.
+
+### Explain the publication queue
+
+```bash
+RATE=8000 BATCH=500 DIAGNOSE=1 bash docker/stress/run.sh --measured
+RATE=8000 BATCH=500 DIAGNOSE=1 ANALYZE_AT=20 bash docker/stress/run.sh --measured
+```
+
+[diagnosis.yml](diagnosis.yml) lets the disposable database count what each
+statement costs and explain one in 20 statements of enrichment as they really ran.
+[diagnosis.sql](diagnosis.sql) takes a sample every second as its owner, and
+[publication.mjs](publication.mjs) puts both together. Do not use the times of such a
+run as a baseline.
+
+- **Time by stage** is split into time with a backlog and without. A backlog is at least
+  ten waiting batches for each publishing thread. `claim` finds the next batch,
+  `check` compares it with the stored events and `settle` records the acknowledgement.
+  `workerPercent` is the share of the time of the threads that had a customer to
+  work for. The rest is what the database does not see: checking digests, sending,
+  waiting for Kafka, commits and the way to the database. `enqueue` belongs to storage.
+- **Plans** are grouped by shape, with their times, the blocks they read, when they
+  were used and how many batches waited then. `generic` counts plans that were made
+  once for all values. The slowest plan of each group is in `result.json`.
+- **Statistics** of both tables are shown for the largest backlog, and all
+  automatic vacuums and analyzes are listed with their time.
+- **Sessions** are the mean number of sessions of the services in each state, and what
+  they waited for. `idle in transaction` after `check` is a thread that checks digests, sends or waits for Kafka.
+
+`diagnosis.txt` and `plans.txt` hold the samples and plans, without values from
+the statements. `ANALYZE_AT` also works without `DIAGNOSE`. The product never
+refreshes statistics itself, so the summary says when a run did.
+
+### Compare configurations
+
+[series.sh](series.sh) runs a list of configurations and compares their saved results.
+Each line of the list is a name, a colon and settings. Quote a value that has spaces.
+
+```text
+# reader.list
+reader-off: RATE=1000 LIVE_READER=off
+reader-scored: RATE=1000 LIVE_READER=scored
+```
+
+```bash
+REPEATS=3 bash docker/stress/series.sh reader.list target/stress/reader
+bash docker/stress/series.sh --table target/stress/reader
+```
+
+Every configuration runs once before any runs again, so that a slow change of the
+machine affects all of them. Each run has its own folder with `run.log`,
+`exit` and its results. Run the same command again to continue an interrupted series.
+Runs that have finished are kept, and an interrupted one starts over. The series stops when less than
+`MIN_FREE_GB` (25) are free. Settings in the environment apply to every line that does not set them.
+
+The table shows the median and the range. Times are those of the slowest customer. Only runs
+with exit code 0 or 3 count. The others are listed below the table with the reason.
+An event that never finished counts as `never`, which is slower than any time.
 
 ## Measure alert delivery
 
@@ -258,7 +357,6 @@ exception in every run. Its webhook is configured, but the approval is for anoth
 | `RECEIVER_SLOW_MS` | 2000 | How long a `slow` receiver takes to confirm. The sender waits 5 seconds. |
 | `RECEIVER_RETRY_AFTER_SECONDS` | 5 | What a `refuse` receiver asks for with every 429 |
 | `COOLDOWN_SECONDS` | 0 | How long a rule stays quiet after an alert |
-| `ALERTING_COPIES` | 1 | Copies of the alerting service, 1 or 2 |
 
 A `fail` receiver answers 503 and a `hang` receiver never answers. A `partial`
 customer has a rule for Slack and e-mail, and its e-mail address is not approved.
@@ -739,8 +837,9 @@ minute. The first and last alerts were 126.7 seconds apart.
 This workload exercises the authenticated HTTP ingestion path, Kafka, the
 Postgres application schema, the S3-compatible volume and signed gateway
 routes. It does not certify isolation for every input or deployment. Cloud
-permissions, real notification destinations, provider configuration,
-multi-replica behavior and browser history need separate checks. The
+permissions, real notification destinations, provider configuration
+and browser history need separate checks. So does the behavior of several copies
+beyond a [measured run with copies](#run-several-copies). The
 [collector run](#measure-the-enrolled-mysql-collector) covers one MySQL collector.
 Use a dedicated MySQL instance for each collector customer because
 the general log spans the server. The [interactive guide](../../docs/auditflow.html)

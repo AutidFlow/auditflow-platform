@@ -9,7 +9,8 @@ project="auditflow-collector-$$-$RANDOM-$RANDOM"
 source docker/security/stack.sh
 source docker/recovery/drills.sh
 # The settings of measured runs do not apply here.
-unset BATCH LARGEST LARGEST_PERCENT BURST_RATE BURST_SECONDS PAUSE_STAGE PAUSE_AT PAUSE_SECONDS
+unset BATCH LARGEST LARGEST_PERCENT BURST_RATE BURST_SECONDS PAUSE_STAGE PAUSE_AT PAUSE_SECONDS \
+  INTAKE_COPIES ENRICHMENT_COPIES ALERTING_COPIES GATEWAY_COPIES LIVE_READER DIAGNOSE ANALYZE_AT ANALYZE_TABLES
 overlays+=(-f docker/stress/measured.yml -f docker/stress/collector.yml)
 export PROJECT=$project
 export REVISION

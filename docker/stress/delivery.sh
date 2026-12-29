@@ -1,9 +1,8 @@
 # Sourced by measured.sh for DELIVERY=1. Starts the receiver, approves its
 # addresses, and collects what it confirmed.
-[[ "${ALERTING_COPIES:-1}" =~ ^[12]$ ]] || { echo "ALERTING_COPIES must be 1 or 2" >&2; exit 2; }
 files+=(-f docker/stress/delivery.yml)
 verify_options+=(-v delivery=1 -v cooldown="${COOLDOWN_SECONDS:-0}")
-containers_expected=$((containers_expected + ${ALERTING_COPIES:-1}))
+containers_expected=$((containers_expected + 1))
 export SLACK_WEBHOOKS= EMAIL_RECIPIENTS=
 
 plan_delivery() {
