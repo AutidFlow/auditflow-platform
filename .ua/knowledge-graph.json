@@ -2163,6 +2163,32 @@
       "complexity": "simple"
     },
     {
+      "id": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/OpenLogin.java",
+      "type": "file",
+      "name": "OpenLogin.java",
+      "filePath": "agent/collector-agent/src/main/java/com/auditflow/agent/collector/OpenLogin.java",
+      "summary": "A login whose outcome had not shown when its page ended. It is saved with the position, so a later page can still prove it.",
+      "tags": [
+        "collector",
+        "mysql",
+        "checkpoint"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:agent/collector-agent/src/test/java/com/auditflow/agent/collector/MySqlRestartIntegrationTest.java",
+      "type": "file",
+      "name": "MySqlRestartIntegrationTest.java",
+      "filePath": "agent/collector-agent/src/test/java/com/auditflow/agent/collector/MySqlRestartIntegrationTest.java",
+      "summary": "Restarts a real MySQL so that session numbers are used again, and checks that no row of another session is taken for the collector's own.",
+      "tags": [
+        "collector",
+        "mysql",
+        "test"
+      ],
+      "complexity": "moderate"
+    },
+    {
       "id": "file:shared/common-lib/src/main/java/com/auditflow/common/web/RequestThreads.java",
       "type": "file",
       "name": "RequestThreads.java",
@@ -2225,6 +2251,30 @@
       "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/LogInterpreter.java",
       "type": "calls",
       "description": "Interpret source rows in their session context.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/LogInterpreter.java",
+      "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/OpenLogin.java",
+      "type": "depends_on",
+      "description": "Keep a login open until a later row of its session shows the outcome.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CheckpointStore.java",
+      "target": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/OpenLogin.java",
+      "type": "depends_on",
+      "description": "Save the open logins with the position and refuse damaged ones.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/MySqlGeneralLogCollector.java",
+      "target": "file:agent/collector-agent/src/test/java/com/auditflow/agent/collector/MySqlRestartIntegrationTest.java",
+      "type": "tested_by",
+      "description": "Tell the rows of the collector from those of a session with the same number.",
       "direction": "forward",
       "weight": 0.9
     },
@@ -4974,7 +5024,9 @@
         "file:agent/collector-agent/src/test/java/com/auditflow/agent/CoverageTest.java",
         "file:agent/collector-agent/src/test/java/com/auditflow/agent/collector/StatementClassifierDifferentialTest.java",
         "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/CollectedPage.java",
-        "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/GeneralLogSql.java"
+        "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/GeneralLogSql.java",
+        "file:agent/collector-agent/src/main/java/com/auditflow/agent/collector/OpenLogin.java",
+        "file:agent/collector-agent/src/test/java/com/auditflow/agent/collector/MySqlRestartIntegrationTest.java"
       ]
     },
     {

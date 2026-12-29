@@ -7,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
@@ -25,7 +26,19 @@ class CheckpointStoreTest {
 
     private Checkpoint saved(long position) {
         return new Checkpoint(position, "mysql-" + position, WHEN, new LogState(true, "TABLE", WHEN, WHEN,
-                new Traces(new Traces.Trace(null, false), new Traces.Trace(WHEN, true))), WHEN);
+                new Traces(new Traces.Trace(null, false), new Traces.Trace(WHEN, true))), WHEN,
+                Map.of(42L, new OpenLogin("mysql-login", WHEN, false, true)));
+    }
+
+    @Test
+    void aFileFromBeforeOpenLoginsWereKeptIsStillGood() throws Exception {
+        store().save(saved(3));
+        Path file = dir.resolve("agent.checkpoint");
+        String old = Files.readString(file).replaceFirst(",\"openLogins\":\\{.*?\\}\\}", "");
+        assertThat(old).doesNotContain("openLogins");
+        Files.writeString(file, old);
+        assertThat(store().load()).contains(new Checkpoint(3, "mysql-3", WHEN, new LogState(true, "TABLE", WHEN, WHEN,
+                new Traces(new Traces.Trace(null, false), new Traces.Trace(WHEN, true))), WHEN, Map.of()));
     }
 
     @Test
@@ -70,6 +83,18 @@ class CheckpointStoreTest {
         assertThatIllegalStateException().isThrownBy(store()::load);
         Files.writeString(file, "{\"since\":\"2026-01-02T03:04:05Z\",\"position\":9}");
         assertThatIllegalStateException().isThrownBy(store()::load);
+    }
+
+    @Test
+    void aDamagedOpenLoginIsNeverTrusted() throws Exception {
+        store().save(saved(3));
+        Path file = dir.resolve("agent.checkpoint");
+        String good = Files.readString(file);
+        for (String part : new String[] {"\"eventId\":\"mysql-login\",", "\"time\":\"" + WHEN + "\",", "\"unnamed\":false,"}) {
+            assertThat(good).contains(part);
+            Files.writeString(file, good.replace(part, ""));
+            assertThatIllegalStateException().as(part).isThrownBy(store()::load);
+        }
     }
 
     @Test

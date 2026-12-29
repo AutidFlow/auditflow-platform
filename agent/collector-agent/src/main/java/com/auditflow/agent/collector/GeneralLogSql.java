@@ -33,7 +33,7 @@ final class GeneralLogSql {
     /** See {@link LogRow.Cut}. MySQL stops at the first case that applies, so only a long statement is searched. */
     private static final String ROWS = """
             SELECT event_time, UNIX_TIMESTAMP(event_time) AS written, user_host, thread_id, @@global.server_uuid AS instance_id,
-                   thread_id = CONNECTION_ID() AS ours, command_type, LEFT(argument, ?) AS argument,
+                   thread_id = CONNECTION_ID() AS ours, USER() AS reader, command_type, LEFT(argument, ?) AS argument,
                    CASE WHEN LENGTH(argument) < ? THEN 'NO'
                         WHEN LENGTH(argument) < """ + LONGEST_STATEMENT + " AND NOT " + NAMES + " THEN 'HARMLESS'"
             + " WHEN " + DEFINES + " THEN 'LASTING' WHEN LENGTH(argument) < " + LONGEST_STATEMENT

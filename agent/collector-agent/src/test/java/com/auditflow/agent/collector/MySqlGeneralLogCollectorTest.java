@@ -11,7 +11,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -20,7 +22,25 @@ class MySqlGeneralLogCollectorTest {
     private static final Instant NOW = Instant.parse("2026-08-31T12:00:00Z");
 
     private static LogInterpreter interpreter() {
-        return new LogInterpreter(() -> AuditEvent.builder().customerId("resistance").resource("resistance-mysql"), NOW);
+        return interpreter(Map.of(), NOW.minusSeconds(3600));
+    }
+
+    private static LogInterpreter interpreter(Map<Long, OpenLogin> openLogins, Instant startedAt) {
+        return new LogInterpreter(() -> AuditEvent.builder().customerId("resistance").resource("resistance-mysql"),
+                openLogins, startedAt);
+    }
+
+    private static Map<Long, OpenLogin> afterALogin() {
+        var rows = interpreter();
+        rows.add(row("Connect", "user@host on db using TCP/IP"));
+        assertThat(rows.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_ATTEMPT");
+        return rows.openLogins();
+    }
+
+    /** One that is not too long to be read as it is. */
+    private static LogRow plain(String id, Instant time, String userHost, long session, boolean own, String command,
+                                String text) {
+        return new LogRow(id, time, userHost, session, own, command, text, LogRow.Cut.NO, false, false);
     }
 
     private static LogRow row(String command, String text) {
@@ -340,6 +360,171 @@ class MySqlGeneralLogCollectorTest {
         rows.add(row("Query", "SET autocommit=1"));
         assertThat(rows.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE", "LOGIN_SUCCESS");
         assertThat(rows.events()).allSatisfy(event -> assertThat(event.getQuery()).isNull());
+    }
+
+    @Test
+    void laterActivityConfirmsALoginOfAnEarlierReadOnceWithAnIdOfItsOwn() {
+        var open = afterALogin();
+        var later = interpreter(open, NOW.minusSeconds(3600));
+        later.add(row("Query", "SET autocommit=1"));
+        later.add(row("Query", "SET autocommit=1"));
+        assertThat(later.events()).singleElement().satisfies(event -> {
+            assertThat(event.getAction()).isEqualTo("LOGIN_SUCCESS");
+            assertThat(event.getUserId()).isEqualTo("springstudent");
+            assertThat(event.getEventId()).startsWith("mysql-").isNotEqualTo(open.get(42L).eventId());
+            assertThat(event.getQuery()).isNull();
+        });
+        assertThat(later.openLogins()).isEmpty();
+    }
+
+    @Test
+    void anUnansweredLoginStaysOpenAndARefusalEndsIt() {
+        var open = afterALogin();
+        assertThat(interpreter(open, NOW.minusSeconds(3600)).openLogins()).isEqualTo(open);
+        var refused = interpreter(open, NOW.minusSeconds(3600));
+        refused.add(row("Connect", "Access denied for user 'private'"));
+        refused.add(row("Query", "SET autocommit=1"));
+        assertThat(refused.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+        var noDatabase = interpreter(open, NOW.minusSeconds(3600));
+        noDatabase.add(row("Init DB", "Access denied for user 'private'@'%' to database 'x'"));
+        assertThat(noDatabase.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+    }
+
+    @Test
+    void aSessionThatGoesOnAfterARefusedDatabaseWasLoggedInAfterAll() {
+        LogRow denied = row("Init DB", "Access denied for user 'private'@'%' to database 'x'");
+        Instant start = NOW.minusSeconds(3600);
+        for (LogRow next : new LogRow[] {row("Query", "SET autocommit=1"), row("Quit", ""), denied}) {
+            // all in one read
+            var together = interpreter();
+            together.add(row("Connect", "user@host on db using TCP/IP"));
+            together.add(denied);
+            together.add(next);
+            // each in its own
+            var second = interpreter(afterALogin(), start);
+            second.add(denied);
+            var third = interpreter(second.openLogins(), start);
+            third.add(next);
+
+            assertThat(together.events()).extracting(AuditEvent::getAction).startsWith("LOGIN_FAILURE", "LOGIN_SUCCESS");
+            assertThat(second.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+            assertThat(second.events().get(0)).isEqualTo(together.events().get(0))
+                    .extracting(AuditEvent::getEventId).isNotEqualTo(denied.id());
+            assertThat(third.events()).isEqualTo(together.events().subList(1, together.events().size()));
+            assertThat(third.openLogins()).isEmpty();
+        }
+    }
+
+    @Test
+    void theEndOfASessionThatWasRefusedProvesNothingWhenItsLoginNamedNobody() {
+        LogRow connect = plain("mysql-unnamed", NOW, "[] @  [127.0.0.1]", 42, false, "Connect", "");
+        LogRow denied = row("Init DB", "Access denied for user 'private'@'%' to database 'x'");
+        Instant start = NOW.minusSeconds(3600);
+        for (LogRow next : new LogRow[] {row("Quit", ""), row("Query", "SET autocommit=1")}) {
+            var together = interpreter();
+            together.add(connect);
+            together.add(denied);
+            together.add(next);
+            var first = interpreter();
+            first.add(connect);
+            var second = interpreter(first.openLogins(), start);
+            second.add(denied);
+            var third = interpreter(second.openLogins(), start);
+            third.add(next);
+
+            String[] expected = next.command().equals("Quit") ? new String[0] : new String[] {"LOGIN_SUCCESS"};
+            assertThat(third.events()).extracting(AuditEvent::getAction).containsExactly(expected);
+            assertThat(together.events()).extracting(AuditEvent::getAction).startsWith("LOGIN_FAILURE");
+            assertThat(together.events().subList(1, together.events().size())).isEqualTo(third.events());
+        }
+    }
+
+    @Test
+    void aSecondRefusalProvesNothingEitherWhenTheLoginNamedNobody() {
+        var rows = interpreter();
+        rows.add(plain("mysql-unnamed", NOW, "[] @  [127.0.0.1]", 42, false, "Connect", ""));
+        for (String id : new String[] {"mysql-refused-1", "mysql-refused-2"}) {
+            rows.add(plain(id, NOW, "private[private] @ localhost [127.0.0.1]", 42, false, "Init DB",
+                    "Access denied for user 'private'@'%' to database 'x'"));
+        }
+        assertThat(rows.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE", "LOGIN_FAILURE");
+        assertThat(rows.events()).extracting(AuditEvent::getEventId).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aRefusalInALaterReadIsAFailedLoginEvenWhenTheServerDoesNotSayWhenItStarted() {
+        var later = interpreter(afterALogin(), null);
+        later.add(row("Init DB", "Access denied for user 'private'@'%' to database 'x'"));
+        assertThat(later.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+    }
+
+    @Test
+    void afterARestartARefusedDatabaseIsNotTheOutcomeOfAnOlderLogin() {
+        var restarted = interpreter(afterALogin(), NOW.plusSeconds(1));
+        restarted.add(plain("mysql-later", NOW.plusSeconds(2), "other[other] @ localhost []", 42, false,
+                "Init DB", "Access denied for user 'other'@'%' to database 'x'"));
+        assertThat(restarted.events()).extracting(AuditEvent::getType).containsExactly(EventType.DATABASE_QUERY);
+    }
+
+    @Test
+    void aSessionNumberThatIsUsedAgainAfterARestartConfirmsNothing() {
+        for (Instant startedAt : new Instant[] {NOW.plusSeconds(1), null}) {
+            var restarted = interpreter(afterALogin(), startedAt);
+            restarted.add(plain("mysql-later", NOW.plusSeconds(2), "other[other] @ localhost []", 42, false,
+                    "Query", "SET autocommit=1"));
+            assertThat(restarted.events()).isEmpty();
+        }
+        // Both from before the last restart: there can have been another one between them
+        var backlog = interpreter(afterALogin(), NOW.plusSeconds(1));
+        backlog.add(row("Query", "SET autocommit=1"));
+        assertThat(backlog.events()).isEmpty();
+        var refused = interpreter(afterALogin(), NOW.plusSeconds(1));
+        refused.add(row("Init DB", "Access denied for user 'private'@'%' to database 'x'"));
+        assertThat(refused.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+    }
+
+    @Test
+    void anAttemptThatWasDeliveredNeverComesBackAsSomethingElseUnderItsId() {
+        String attempt = afterALogin().get(42L).eventId();
+        for (LogRow next : new LogRow[] {row("Query", "SET autocommit=1"), row("Quit", ""),
+                row("Init DB", "Access denied for user 'private'@'%' to database 'x'")}) {
+            // the agent stopped before it could commit, and reads the login again together with what followed
+            var again = interpreter();
+            again.add(row("Connect", "user@host on db using TCP/IP"));
+            again.add(next);
+            assertThat(again.events()).singleElement().satisfies(event -> {
+                assertThat(event.getAction()).isIn("LOGIN_SUCCESS", "LOGIN_FAILURE");
+                assertThat(event.getEventId()).startsWith("mysql-").isNotEqualTo(attempt);
+            });
+        }
+    }
+
+    @Test
+    void theCollectorNeverConfirmsAnOlderLoginWithItsOwnSessionNumber() {
+        for (boolean sameRead : new boolean[] {true, false}) {
+            var rows = interpreter(sameRead ? Map.of() : afterALogin(), NOW.minusSeconds(3600));
+            if (sameRead) {
+                rows.add(row("Connect", "user@host on db using TCP/IP"));
+            }
+            int before = rows.events().size();
+            rows.add(plain("mysql-own", NOW, "agent[agent] @ localhost []", 42, true, "Connect",
+                    "agent@localhost on mysql using TCP/IP"));
+            rows.add(plain("mysql-driver", NOW, "agent[agent] @ localhost []", 42, false, "Query", "SET autocommit=1"));
+            assertThat(rows.events()).hasSize(before).allMatch(event -> event.getAction().equals("LOGIN_ATTEMPT"));
+            assertThat(rows.openLogins()).isEmpty();
+        }
+    }
+
+    @Test
+    void loginsThatNobodyAnswersCannotFillTheCheckpoint() {
+        Map<Long, OpenLogin> many = new HashMap<>();
+        for (long session = 100; session < 100 + LogInterpreter.MAX_OPEN; session++) {
+            many.put(session, new OpenLogin("mysql-" + session, NOW.minusSeconds(session), false, false));
+        }
+        var rows = interpreter(many, NOW.minusSeconds(3600));
+        rows.add(row("Connect", "user@host on db using TCP/IP"));
+        assertThat(rows.openLogins()).hasSize(LogInterpreter.MAX_OPEN).containsKeys(42L, 100L)
+                .doesNotContainKey(99L + LogInterpreter.MAX_OPEN);
     }
 
     @Test

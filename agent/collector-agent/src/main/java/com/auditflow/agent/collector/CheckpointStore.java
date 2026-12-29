@@ -49,6 +49,12 @@ final class CheckpointStore {
                     || !state.required("recording").isBoolean() || !state.required("settings").isString()) {
                 throw new IllegalArgumentException();
             }
+            for (JsonNode login : root.path("openLogins")) {
+                if (!login.required("eventId").isString() || !login.required("time").isString()
+                        || !login.required("unnamed").isBoolean()) {
+                    throw new IllegalArgumentException();
+                }
+            }
             return Optional.of(saved);
         } catch (Exception e) {
             throw new IllegalStateException("Checkpoint unbound, changed or unreadable. Reconcile before resuming.");

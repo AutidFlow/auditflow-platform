@@ -1,6 +1,7 @@
 package com.auditflow.agent.collector;
 
 import java.time.Instant;
+import java.util.Map;
 
 /**
  * How far the log has been read, and delivered.
@@ -19,6 +20,13 @@ import java.time.Instant;
  * @param highest  the latest time that a row of this log had. A row after it with an earlier one is misdated, or
  *                 it was itself. The query that read the log is a row too, so what comes after a page that left
  *                 nothing waiting is also compared with the time of that reading. Null when no row was read
+ * @param openLogins by session, the logins before the position that later activity can still prove
  */
-record Checkpoint(long position, String lastRow, Instant since, LogState log, Instant highest) {
+record Checkpoint(long position, String lastRow, Instant since, LogState log, Instant highest,
+                  Map<Long, OpenLogin> openLogins) {
+
+    Checkpoint {
+        // Files from before there were any do not have this
+        openLogins = openLogins == null ? Map.of() : Map.copyOf(openLogins);
+    }
 }

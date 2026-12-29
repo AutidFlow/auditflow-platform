@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -174,7 +175,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                 throw e;
             }
             // The server answered, and the answer is no: a grant, the account or the table is gone.
-            Checkpoint from = saved != null ? saved : new Checkpoint(0, null, settings.now(), null, null);
+            Checkpoint from = saved != null ? saved : new Checkpoint(0, null, settings.now(), null, null, Map.of());
             Page page = new Page(from, settings.startedAt());
             page.readBy = settings.now();
             LogState state = new LogState(false, "mysql.general_log is unreadable", null, null,
@@ -197,7 +198,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         boolean rotated = !page.matches;
         if (rotated) {
             // Replaying retained rows is safe. Guessing a new offset can lose evidence.
-            page = read(jdbc, new Checkpoint(0, null, from.since(), from.log(), null), settings.startedAt());
+            // They can be older than the open logins, so they cannot prove one.
+            page = read(jdbc, new Checkpoint(0, null, from.since(), from.log(), null, Map.of()), settings.startedAt());
         }
         page.readBy = LogSettings.clock(jdbc);
         Traces traces = earlier.and(page.interpreter.traces());
@@ -219,7 +221,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         return jdbc.query(GeneralLogSql.SILENCING, rows -> {
             Traces found = Traces.NONE;
             while (rows.next()) {
-                LogRow row = row(rows);
+                LogRow row = row(rows, startedAt);
                 found = StatementClassifier.classify(row.text(), row.cut()).map(it -> Traces.of(row, it, startedAt))
                         .orElse(Traces.NONE).and(found);
             }
@@ -250,7 +252,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
      */
     private Checkpoint start(JdbcTemplate jdbc, Instant now, Instant through) {
         if (through == null && startupLookback.isZero()) {
-            return new Checkpoint(jdbc.queryForObject(GeneralLogSql.COUNT, Long.class), null, now, null, null);
+            return new Checkpoint(jdbc.queryForObject(GeneralLogSql.COUNT, Long.class), null, now, null, null, Map.of());
         }
         Instant since = now.minus(startupLookback);
         if (through != null && through.minus(Traces.ZONES).isBefore(since)) {
@@ -265,7 +267,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             }
             return before;
         });
-        return new Checkpoint(offset, null, now, null, null);
+        return new Checkpoint(offset, null, now, null, null, Map.of());
     }
 
     private Page read(JdbcTemplate jdbc, Checkpoint start, Instant startedAt) {
@@ -279,7 +281,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
                     page.matches = false;
                     return page;
                 }
-                page.last = row(rows).id();
+                page.last = row(rows, startedAt).id();
                 if (start.lastRow() != null && !start.lastRow().equals(page.last)) {
                     page.matches = false;
                     return page;
@@ -287,7 +289,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             }
             int watched = 0;
             while (watched < batchSize && rows.next()) {
-                LogRow row = row(rows);
+                LogRow row = row(rows, startedAt);
                 if (!row.own()) {
                     watched++;
                 }
@@ -301,7 +303,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         }, MAX_STATEMENT, MAX_STATEMENT, overlap ? start.position() - 1 : 0L, batchSize + OWN_ROWS + (overlap ? 1 : 0));
     }
 
-    private LogRow row(ResultSet rows) throws SQLException {
+    private LogRow row(ResultSet rows, Instant serverStart) throws SQLException {
         if (!binding.instance().equals(rows.getString("instance_id"))) {
             throw new IllegalStateException("MySQL identity changed while collecting");
         }
@@ -311,17 +313,37 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         String id = LogRow.id(rows.getTimestamp("event_time").toInstant(), thread, text.trim());
         id = "mysql-" + Hash.of(16, binding.source(), "|", binding.instance(), "|", id);
         String command = rows.getString("command_type");
-        boolean ours = rows.getBoolean("ours") && (!command.equals("Query") && !command.equals("Execute")
-                || OWN.contains(SqlRedactor.MYSQL.redact(text)));
+        Instant written = LogSettings.instant(rows.getBigDecimal("written"));
+        String userHost = rows.getString("user_host");
+        boolean own = rows.getBoolean("ours") && isOfReader(userHost, rows.getString("reader"))
+                && (serverStart == null || !written.isBefore(serverStart)) && isOwn(command, text);
         LogRow.Cut cut = LogRow.Cut.valueOf(rows.getString("cut"));
         boolean whole = cut == LogRow.Cut.NO;
         boolean hidden = !whole && rows.getBoolean("unreadable") && !StatementClassifier.startsHarmless(text);
         if (hidden && cut == LogRow.Cut.HARMLESS) {
             cut = rows.getBoolean("defines") ? LogRow.Cut.LASTING : LogRow.Cut.SILENCING;
         }
-        return new LogRow(id, LogSettings.instant(rows.getBigDecimal("written")),
-                rows.getString("user_host"), thread, ours, command, text, cut,
+        return new LogRow(id, written, userHost, thread, own, command, text, cut,
                 whole ? StatementClassifier.canSetTimeZone(text) : hidden || rows.getBoolean("zoned"), !whole && rows.getBoolean("defines"));
+    }
+
+    /**
+     * What the session that reads can have logged itself. Its number is not
+     * enough to tell: after a restart the server hands out the same ones, and
+     * the rows of whoever had it before can still be unread. This session was
+     * let in and is still there, so a refusal or an end is never its own.
+     */
+    private static boolean isOwn(String command, String text) {
+        return switch (command) {
+            case "Query", "Execute" -> OWN.contains(SqlRedactor.MYSQL.redact(text));
+            case "Change user", "Quit" -> false;
+            default -> !LogInterpreter.refused(command, text);
+        };
+    }
+
+    /** @param reader as {@code USER()} gives it, which is the login and the host */
+    private static boolean isOfReader(String userHost, String reader) {
+        return Account.of(userHost).user().equals(Account.fitting(reader.substring(0, reader.lastIndexOf('@'))));
     }
 
     private final class Page {
@@ -336,7 +358,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         private Instant readBy;
 
         Page(Checkpoint at, Instant startedAt) {
-            interpreter = new LogInterpreter(MySqlGeneralLogCollector.this::newEvent, startedAt);
+            interpreter = new LogInterpreter(MySqlGeneralLogCollector.this::newEvent, at.openLogins(), startedAt);
             start = at.position();
             last = at.lastRow();
             highest = at.highest();
@@ -419,7 +441,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             // Nothing is proven until it is on again, so the time stays where it went off
             since = page.more || !state.recording() ? from.since() : settings.now();
         }
-        Checkpoint end = new Checkpoint(page.start + page.count, page.last, since, state, page.highest);
+        Checkpoint end = new Checkpoint(page.start + page.count, page.last, since, state, page.highest,
+                page.interpreter.openLogins());
         return new CollectedPage(List.copyOf(events), from, end, page.more, List.copyOf(breaks), brokenFrom, forgotten, readBy);
     }
 

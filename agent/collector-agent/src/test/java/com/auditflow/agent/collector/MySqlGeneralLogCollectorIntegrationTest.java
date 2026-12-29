@@ -205,6 +205,91 @@ class MySqlGeneralLogCollectorIntegrationTest {
     }
 
     @Test
+    void aLoginThatShowsItsSuccessInALaterPageIsConfirmedOnceEvenAfterARestart() throws Exception {
+        drain(collector(500, Duration.ZERO));
+        String url = MYSQL.getJdbcUrl();
+        try (var client = java.sql.DriverManager.getConnection(url, "test", "test")) {
+            // Leave only the first row of this session in the log, as for a client that connects and waits
+            long session = idOf(client);
+            keepOnlyTheLoginOf(session);
+            List<AuditEvent> login = drain(collector(500, Duration.ZERO));
+            assertThat(actions(login)).containsOnlyOnce("LOGIN_ATTEMPT").doesNotContain("LOGIN_SUCCESS");
+            assertThat(drain(collector(500, Duration.ZERO))).extracting(AuditEvent::getAction)
+                    .doesNotContain("LOGIN_SUCCESS");
+
+            client.createStatement().execute("SELECT 1 AS first_use");
+            var confirming = collector(500, Duration.ZERO);
+            List<AuditEvent> use = confirming.collect();
+            assertThat(actions(use)).containsSubsequence("LOGIN_SUCCESS", "SELECT").containsOnlyOnce("LOGIN_SUCCESS");
+            AuditEvent success = use.stream().filter(e -> "LOGIN_SUCCESS".equals(e.getAction())).findFirst().orElseThrow();
+            assertThat(success.getUserId()).isEqualTo("test");
+            assertThat(login).extracting(AuditEvent::getEventId).doesNotContain(success.getEventId());
+
+            // Not committed: a new process says the same again, and after the commit nothing more
+            var again = collector(500, Duration.ZERO);
+            assertThat(again.collect()).containsExactlyElementsOf(use);
+            again.commit();
+            client.createStatement().execute("SELECT 1 AS second_use");
+            assertThat(actions(drain(collector(500, Duration.ZERO)))).contains("SELECT").doesNotContain("LOGIN_SUCCESS");
+        }
+    }
+
+    @Test
+    void aLogThatWasReplacedProvesNothingAboutTheLoginsBeforeIt() throws Exception {
+        drain(collector(500, Duration.ZERO));
+        try (var client = java.sql.DriverManager.getConnection(MYSQL.getJdbcUrl(), "test", "test")) {
+            keepOnlyTheLoginOf(idOf(client));
+            assertThat(actions(drain(collector(500, Duration.ZERO)))).contains("LOGIN_ATTEMPT");
+            db.execute("TRUNCATE TABLE mysql.general_log");
+            client.createStatement().execute("SELECT 1 AS after_replacement");
+            // What is in the new table can be older than the login, and of another session with its number
+            assertThat(actions(drain(collector(500, Duration.ZERO)))).contains("SELECT", "AUDIT_CONFIG_CHANGE")
+                    .doesNotContain("LOGIN_SUCCESS");
+        }
+    }
+
+    @Test
+    void aLoginThatADatabaseRefusedNeverLooksLikeASuccess() {
+        var collector = collector(1, Duration.ZERO);
+        drain(collector);
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                java.sql.DriverManager.getConnection(MYSQL.getJdbcUrl(), "agent", "read-only"))
+                .hasMessageContaining("Access denied");
+        db.execute("SELECT 1 AS after_refusal");
+        List<AuditEvent> events = drain(collector);
+        assertThat(events).filteredOn(event -> event.getUserId().equals("agent"))
+                .extracting(AuditEvent::getAction).contains("LOGIN_FAILURE").doesNotContain("LOGIN_SUCCESS");
+        assertThat(events).extracting(AuditEvent::getQuery).contains("SELECT ? AS after_refusal");
+        assertThat(db.queryForList("SELECT command_type FROM mysql.general_log WHERE CONVERT(argument USING utf8mb4) "
+                + "LIKE 'Access denied%'", String.class)).isNotEmpty();
+    }
+
+    private static List<String> actions(List<AuditEvent> events) {
+        return events.stream().map(AuditEvent::getAction).toList();
+    }
+
+    private static long idOf(java.sql.Connection client) throws java.sql.SQLException {
+        try (var row = client.createStatement().executeQuery("SELECT CONNECTION_ID()")) {
+            row.next();
+            return row.getLong(1);
+        }
+    }
+
+    /** A log table takes no DELETE, so it is swapped for a copy without the other rows. */
+    private static void keepOnlyTheLoginOf(long session) {
+        db.execute("SET GLOBAL general_log = OFF");
+        try {
+            db.execute("CREATE TABLE mysql.general_log_login LIKE mysql.general_log");
+            db.execute("INSERT INTO mysql.general_log_login SELECT * FROM mysql.general_log "
+                    + "WHERE thread_id = " + session + " AND command_type = 'Connect'");
+            db.execute("RENAME TABLE mysql.general_log TO mysql.general_log_old, mysql.general_log_login TO mysql.general_log");
+            db.execute("DROP TABLE mysql.general_log_old");
+        } finally {
+            db.execute("SET GLOBAL general_log = ON");
+        }
+    }
+
+    @Test
     void everyStatementInABacklogLargerThanOneBatchIsCollectedExactlyOnce() {
         var collector = collector(8, Duration.ZERO);
         drain(collector);
