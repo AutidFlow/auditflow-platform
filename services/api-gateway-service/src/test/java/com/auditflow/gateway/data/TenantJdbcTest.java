@@ -43,11 +43,22 @@ class TenantJdbcTest extends DatabaseTest {
             insert("alert_history", "alert_id", "alert-" + customer, "customer_id", customer, "event_id", "evt-1");
             insert("access_log", "entry_id", UUID.randomUUID(), "customer_id", customer, "at", NOW, "last_at", NOW,
                     "actor", "someone", "operator", true, "action", "VIEWED", "target", "stats");
+            insert("ingestion_sources", "source_id", "shop-" + customer, "customer_id", customer, "kind", "api",
+                    "approval_ref", "A");
+            insert("source_coverage", "customer_id", customer, "source_id", "shop-" + customer, "span", 1,
+                    "claimed_from", NOW, "covered_from", NOW, "covered_to", NOW,
+                    "opened_because", "FIRST_ENROLLMENT", "confirmed_at", NOW);
+            insert("retired_events", "customer_id", customer, "event_id", "evt-0");
+            insert("event_conflicts", "customer_id", customer, "event_id", "evt-1", "occurred_at", NOW,
+                    "evidence_key", "customer_id=" + customer + "/e", "evidence_sha256", "a".repeat(64));
+            insert("set_aside_events", "consumer", "enrichment", "topic", "audit-events", "topic_id", "a".repeat(22), "partition", 0,
+                    "record_offset", customer.length(), "customer_id", customer, "broker_at", NOW);
         }
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"customers", "audit_events", "audit_event_counts", "alert_rules", "alert_history", "access_log"})
+    @ValueSource(strings = {"customers", "audit_events", "audit_event_counts", "alert_rules", "alert_history", "access_log",
+            "ingestion_sources", "source_coverage", "retired_events", "set_aside_events", "event_conflicts"})
     void aQueryThatForgetsTheCustomerStillReturnsOnlyTheirs(String table) {
         String everyone = "SELECT DISTINCT customer_id FROM " + table;
 
@@ -76,7 +87,13 @@ class TenantJdbcTest extends DatabaseTest {
             "DELETE FROM audit_events", "UPDATE audit_events SET risk_level = 'LOW'",
             "UPDATE audit_event_counts SET n = 0", "DELETE FROM alert_history",
             "UPDATE access_log SET reason = 'nothing to see'", "DELETE FROM access_log",
-            "UPDATE customers SET name = 'x'", "SELECT * FROM users", "SELECT * FROM flyway_schema_history"})
+            "UPDATE customers SET name = 'x'", "UPDATE source_coverage SET covered_to = now()",
+            "DELETE FROM source_coverage", "SELECT approval_ref FROM ingestion_sources",
+            "SELECT mysql_instance FROM ingestion_sources", "UPDATE ingestion_sources SET retired_at = now()",
+            "SELECT * FROM ingestion_credentials", "SELECT evidence_key FROM retired_events",
+            "SELECT record_offset FROM set_aside_events", "DELETE FROM set_aside_events",
+            "SELECT evidence_key FROM event_conflicts", "SELECT through FROM processing_confirmed", "SELECT id FROM accepted_batches",
+            "SELECT * FROM users", "SELECT * FROM flyway_schema_history"})
     void aCustomersScopeOnlyWritesWhereTheApiDoes(String sql) {
         assertThatThrownBy(() -> tenant.write("acme", scope -> {
             scope.execute(sql);
@@ -228,13 +245,17 @@ class TenantJdbcTest extends DatabaseTest {
         assertThat(plan("""
                 SELECT event_id FROM audit_events WHERE customer_id = 'customer-0'
                 ORDER BY occurred_at DESC, event_id DESC LIMIT 50"""))
-                .as("the first page").contains("idx_audit_events_customer_occurred").doesNotContain("Seq Scan", "Bitmap");
+                .as("the first page").contains("idx_audit_events_newest").doesNotContain("Seq Scan", "Bitmap");
         assertThat(plan("""
                 SELECT event_id FROM audit_events WHERE customer_id = 'customer-0'
-                AND occurred_at <= now() - interval '1 day' AND (occurred_at < now() - interval '1 day' OR event_id < 'e-7')
+                AND (occurred_at, event_id) < (now() - interval '1 day', 'e-7')
                 ORDER BY occurred_at DESC, event_id DESC LIMIT 50"""))
                 .as("the next page starts where the last one ended")
-                .contains("idx_audit_events_customer_occurred", "occurred_at <=").doesNotContain("Seq Scan", "Bitmap");
+                .contains("idx_audit_events_newest", "ROW(occurred_at").doesNotContain("Seq Scan", "Bitmap");
+        assertThat(plan("""
+                SELECT event_id FROM audit_events WHERE customer_id = 'customer-0'
+                AND occurred_at >= now() - interval '1 day' AND occurred_at < now() ORDER BY occurred_at, event_id"""))
+                .as("a report finds its period").contains("idx_audit_events_newest").doesNotContain("Seq Scan");
         assertThat(plan("""
                 SELECT event_id FROM audit_events WHERE customer_id = 'customer-0' AND risk_level = 'CRITICAL'
                 ORDER BY occurred_at DESC, event_id DESC LIMIT 50"""))
@@ -242,7 +263,7 @@ class TenantJdbcTest extends DatabaseTest {
         assertThat(plan("""
                 SELECT alert_id FROM alert_history WHERE customer_id = 'customer-0'
                 ORDER BY triggered_at DESC, alert_id DESC LIMIT 50"""))
-                .contains("idx_alert_history_customer_triggered").doesNotContain("Seq Scan", "Bitmap");
+                .contains("idx_alert_history_newest").doesNotContain("Seq Scan", "Bitmap");
     }
 
     private String plan(String sql) {

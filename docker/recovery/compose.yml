@@ -1,0 +1,72 @@
+# On top of docker/security/collector.yml. A second customer gets a dedicated
+# server and collector. Everything else only makes the drills quicker.
+x-mysql: &quiet
+  command: [--general-log=ON, --log-output=TABLE, --performance-schema=OFF, --innodb-buffer-pool-size=32M]
+  healthcheck: &rarely
+    # Each check is activity that the collector would report
+    interval: 1h
+
+services:
+  demo-mysql:
+    <<: *quiet
+    environment:
+      MYSQL_INITDB_SKIP_TZINFO: "1"
+
+  mysql-load-02:
+    extends: {file: docker-compose.yml, service: demo-mysql}
+    <<: *quiet
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: !reset null
+      MYSQL_ROOT_PASSWORD: synthetic-setup
+      MYSQL_INITDB_SKIP_TZINFO: "1"
+    volumes: !override [mysql-load-02:/var/lib/mysql]
+    healthcheck:
+      <<: *rarely
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h127.0.0.1 -ushop shop -e 'SELECT count(*) FROM orders'"]
+
+  collector-agent:
+    environment:
+      AGENT_RESOURCE_NAME: orders-load-01
+      AGENT_POLL_MS: "300"
+
+  collector-load-02:
+    extends: {file: docker/security/collector.yml, service: collector-agent}
+    image: ${COMPOSE_PROJECT_NAME}-collector-agent
+    profiles: [demo]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: /tmp
+    mem_limit: 256m
+    networks: [sources]
+    environment:
+      AGENT_DB_URL: jdbc:mysql://mysql-load-02:3306/mysql
+      AGENT_DB_USERNAME: auditflow_agent
+      AGENT_DB_PASSWORD: demo
+      AGENT_CUSTOMER_ID: load-02
+      AGENT_SOURCE_ID: mysql-load-02
+      AGENT_RESOURCE_NAME: orders-load-02
+      AGENT_POLL_MS: "300"
+    volumes: ["tls:/tls:ro", "agent-load-02:/data"]
+    depends_on: !reset null
+
+  ingestion-service:
+    environment:
+      # A session can date its rows further back than this, and so have one refused
+      AUDIT_INGESTION_MAXAGE: 12h
+      # Less than a collector asks for here, so that each one is told to come back later
+      AUDIT_INGESTION_COVERAGERATELIMIT_REQUESTSPERSECOND: "2"
+      AUDIT_INGESTION_COVERAGERATELIMIT_BURST: "10"
+
+  enrichment-service:
+    environment:
+      AUDIT_ENRICHMENT_CONFIRMINTERVAL: 1s
+      AUDIT_ENRICHMENT_RETRY_MAXRETRIES: "2"
+
+  alerting-service:
+    environment:
+      AUDIT_ALERTING_DELIVERY_RETRYWINDOW: 2s
+
+volumes:
+  mysql-load-02:
+  agent-load-02:

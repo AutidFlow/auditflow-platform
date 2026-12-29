@@ -86,10 +86,12 @@ docker compose -p auditflow-demo --profile demo down
 ## Boundaries to keep intact
 
 1. **Intake, port 8081.** `IngestTokenFilter` binds `X-Audit-Token` to a tenant and source.
+   `RequestThreads` keeps slow clients from taking the threads of other customers, also in the gateway.
    `EventReader` bounds request size, `InFlight` bounds memory and
    `EventIntake` validates timestamps, checks identity and redacts SQL.
    `EventPublisher` waits for Kafka acknowledgements on `audit-events`
-   keyed by customer. A single event gets 202. A batch gets a 200 receipt
+   keyed by customer. `AcceptedLedger` records the positions before the source
+   hears of it, or the answer is 503. A single event gets 202. A batch gets a 200 receipt
    with indexed rejections. Treat retries as possible duplicate deliveries.
    Keep `audit.ingestion.max-age` aligned with `audit.retention.days`.
 2. **Enrichment, port 8082.** `KafkaConsumerAdapter` orders processors
@@ -100,8 +102,9 @@ docker compose -p auditflow-demo --profile demo down
    Batch sinks run in Spring order. S3 evidence comes first, followed by
    Postgres rows with object keys and line digests, then
    `audit-events-enriched` without `rawLog`. Preserve tenant and event IDs
-   together on every join and deduplication key. Check every implementer
-   when changing a `shared/common-lib` interface.
+   together on every join and deduplication key. Positions belong to one
+   topic ID. Never store from another topic of the same name. Check every
+   implementer when changing a `shared/common-lib` interface.
 3. **Alerting, port 8083.** `matching/RuleBook` refreshes enabled rules from
    Postgres. `recording/AlertOutbox` records deterministic alerts, snapshots
    and cooldowns. `delivery/AlertDispatcher` leases pending alerts and retries
@@ -115,7 +118,8 @@ docker compose -p auditflow-demo --profile demo down
    Operators must provide an auditable reason for another customer's data.
    Their scope allows GET and HEAD only. Store the access record before
    reading. `TenantJdbc` sets a transaction-local role and tenant for row
-   policies. Bind the tenant in SQL too. Review any cross-tenant query with
+   policies. Bind the tenant in SQL too. A report states only facts about its
+   customer, or about the deployment without a hint whose they are. Review any cross-tenant query with
    `DatabaseAccessTest`.
 5. **Console.** `frontend/src/auth/AuthContext.tsx` verifies scope with
    `/api/v1/me`. Keep tokens out of views, clear state across tenant changes
@@ -124,7 +128,8 @@ docker compose -p auditflow-demo --profile demo down
    access, text alternatives, UTC windows and the strict content security policy.
 6. **Collector.** `agent/collector-agent` reads MySQL `general_log`, redacts
    literals and sends batches. Hold the checkpoint until accepted rows and
-   permanent rejections are accounted for. Protect both the checkpoint and
+   permanent rejections are accounted for and the registry has recorded the
+   period. Never claim a period that was not proven. Protect both the checkpoint and
    quarantine files on persistent storage. Only MySQL collection is implemented.
 
 ## Shared data and scaling
@@ -132,6 +137,8 @@ docker compose -p auditflow-demo --profile demo down
 A [separate schema job](docs/DATABASE.md) applies the shared
 [Flyway migrations](shared/common-lib/src/main/resources/db/migration/).
 Add the next `V<n>__<name>.sql`. Never edit an applied migration.
+Rehearse a change to positions, coverage or set-aside records with
+`bash docker/recovery/run.sh` and keep [the runbooks](docs/RECOVERY.md) true.
 Check counter triggers, retention deletes, role permissions and row policies
 together. The migration principal must be able to create and grant the tenant
 role. Keep credentials and service-wide permissions out of clients.
@@ -144,7 +151,9 @@ dry runs and actual delivery for changes to these semantics.
 `EventCounts` reads rollups and partial windows. `Query.olderThan` uses time
 and ID. Keep those cursors stable for tied timestamps. `EvidenceReports`
 streams text or CSV from one database snapshot. `HeavyWork` limits concurrent
-downloads and dry runs per gateway. Preserve incomplete dry-run metadata.
+downloads and dry runs per gateway, and separately summaries, statistics and
+searches that no index serves. A customer changes one rule at a time.
+Both together must stay below the pool size. Preserve incomplete dry-run metadata.
 The browser still creates a Blob for downloads. Check database timeouts,
 connection budgets, Kafka partition skew and per-instance quotas before
 making capacity claims.

@@ -37,11 +37,13 @@ agent:
   # container filesystem dies with the container, which is exactly the
   # restart it exists to survive.
   checkpoint-file: ${AGENT_CHECKPOINT_FILE:./auditflow-agent.checkpoint}
-  # How far back to start when there is no checkpoint yet. Zero means "start
+  # How far back to start on a first enrollment. Zero means "start
   # at now", because on a first run the existing general log is history
   # nobody asked for and replaying it would flood ingestion. Set something
-  # like PT1H on a first deploy if you do want the recent past. Ignored once
-  # a checkpoint exists - re-applying it on every restart would re-read rows.
+  # like PT1H on a first deploy if you do want the recent past. Coverage still
+  # starts at enrollment. Ignored once a checkpoint exists. When the registry shows
+  # that one was lost, the log is replayed from 28 hours before the last confirmed
+  # time, or from here if that is earlier.
   startup-lookback: ${AGENT_STARTUP_LOOKBACK:PT0S}
   ingestion:
     url: ${AGENT_INGESTION_URL:http://localhost:8081}

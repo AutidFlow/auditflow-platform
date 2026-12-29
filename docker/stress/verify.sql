@@ -116,6 +116,7 @@ WHERE r.event_id IS DISTINCT FROM CASE WHEN preceding_events + ordinal = 1
    OR r.digest IS DISTINCT FROM e.evidence_sha256::text;
 
 INSERT INTO checks SELECT 'no conflicts in identical retries', count(*) FROM event_conflicts;
+INSERT INTO checks SELECT 'nothing accepted is still waited for', count(*) FROM accepted_batches;
 INSERT INTO checks SELECT 'no retired identities', count(*) FROM retired_events;
 
 -- Every distinct object requires a receipt, including rebatched retries.

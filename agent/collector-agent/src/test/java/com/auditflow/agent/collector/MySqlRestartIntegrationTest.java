@@ -17,6 +17,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -78,7 +79,7 @@ class MySqlRestartIntegrationTest {
 
     private List<AuditEvent> drain(SingleConnectionDataSource reader, String instance) {
         var collector = new MySqlGeneralLogCollector(reader, new SourceBinding("shop", "orders", instance), "shop-mysql",
-                500, directory.resolve("agent.checkpoint").toString(), Duration.ZERO);
+                500, directory.resolve("agent.checkpoint").toString(), Duration.ZERO, Optional::empty);
         List<AuditEvent> events = new ArrayList<>();
         do {
             events.addAll(collector.collect());

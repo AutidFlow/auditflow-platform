@@ -711,8 +711,9 @@ class CognitoJwtAuthTest extends DatabaseTest {
                 .andExpect(jsonPath("$.error").value("not_found"));
         mockMvc.perform(post("/anything-else")).andExpect(status().isUnauthorized());
         String token = TestJwks.sign(TestJwks.idTokenClaims("acme").build());
+        // Outside the API nobody looks at a token, so being signed in changes nothing
         mockMvc.perform(post("/anything-else").header("Authorization", "Bearer " + token))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isUnauthorized());
     }
 
     /**
@@ -738,7 +739,7 @@ class CognitoJwtAuthTest extends DatabaseTest {
         URI env = URI.create("/%61ctuator/env");
         mockMvc.perform(get(env)).andExpect(status().isUnauthorized());
         mockMvc.perform(get(env).header("Authorization", "Bearer " + user))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isUnauthorized());
     }
 
     /** The bare prefix is the API too, never a page. */
@@ -819,6 +820,9 @@ class CognitoJwtAuthTest extends DatabaseTest {
         mockMvc.perform(get("/actuator/health/liveness"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("UP"));
+        // To look at one could take a signing key or the database
+        mockMvc.perform(get("/actuator/health/liveness").header("Authorization", "Bearer nonsense"))
+                .andExpect(status().isOk());
     }
 
     @Test
@@ -831,6 +835,6 @@ class CognitoJwtAuthTest extends DatabaseTest {
     void otherActuatorPathsStayClosedEvenWithAValidToken() throws Exception {
         String token = TestJwks.sign(TestJwks.idTokenClaims("acme").build());
         mockMvc.perform(get("/actuator/env").header("Authorization", "Bearer " + token))
-                .andExpect(status().isForbidden());
+                .andExpect(status().isUnauthorized());
     }
 }

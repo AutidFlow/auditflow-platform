@@ -1,6 +1,7 @@
 package com.auditflow.common.sql;
 
 import java.util.Arrays;
+import java.util.function.Predicate;
 
 /**
  * Keeps the shape of a SQL statement and removes the data in it.
@@ -35,7 +36,7 @@ import java.util.Arrays;
  */
 public enum SqlRedactor {
 
-    /** As MySQL and MariaDB read it: {@code #} starts a comment, {@code --} only does so before a space. */
+    /** As MySQL and MariaDB read it: {@code #} starts a comment, {@code --} only does so before a space or control character. */
     MYSQL,
 
     /**
@@ -58,24 +59,63 @@ public enum SqlRedactor {
         return inspect(sql).query();
     }
 
-    /** The collector needs to know when a quote could have hidden an entire clause. */
-    public record Redaction(String query, boolean ambiguousQuote) {}
+    /**
+     * The collector needs to know when a quote could have hidden an entire clause, and when there is a comment that
+     * some servers run. {@link #MYSQL} keeps what is in it as code, but the version of the server decides.
+     */
+    public record Redaction(String query, boolean ambiguousQuote, boolean executableComment) {}
 
     public Redaction inspect(String sql) {
         if (sql == null) {
-            return new Redaction(null, false);
+            return new Redaction(null, false, false);
         }
+        Reading reading = read(sql);
+        return new Redaction(render(sql, reading.kinds, 0, sql.length()), reading.ambiguousQuote,
+                reading.executableComment);
+    }
+
+    private Reading read(String sql) {
         Reading reading = new Reading(sql, this == ANY);
-        boolean ambiguousQuote = reading.ambiguousQuote;
         if (this == ANY && (sql.indexOf('$') >= 0 || sql.contains("/*") || sql.indexOf('`') >= 0)) {
             // PostgreSQL dollar strings and nested comments may swallow a
             // MySQL opener. MySQL backticks can hide a PostgreSQL opener.
             // Read the entire log under both grammars, even if truncated.
             Reading mysql = new Reading(sql, false);
             retainCommonCode(reading.kinds, mysql.kinds);
-            ambiguousQuote |= mysql.ambiguousQuote;
+            reading.ambiguousQuote |= mysql.ambiguousQuote;
         }
-        return new Redaction(render(sql, reading.kinds), ambiguousQuote);
+        return reading;
+    }
+
+    /**
+     * One of several statements that were sent at once.
+     *
+     * @param query        without its data, cut at {@link #MAX_LENGTH}
+     * @param userVariable whether there is a MySQL user variable anywhere in it, also in the part that was cut off
+     */
+    public record Part(String query, boolean userVariable) {}
+
+    /**
+     * Whether one of the statements passes the test. A long first one hides no other. Text after the last semicolon
+     * counts as a statement, even when there is none.
+     */
+    public boolean anyStatement(String sql, Predicate<Part> test) {
+        byte[] kinds = read(sql).kinds;
+        boolean variable = false;
+        for (int start = 0, i = 0; i <= kinds.length; i++) {
+            if (i == kinds.length || kinds[i] == CODE && sql.charAt(i) == ';') {
+                if (test.test(new Part(render(sql, kinds, start, i), variable))) {
+                    return true;
+                }
+                start = i + 1;
+                variable = false;
+            } else if (kinds[i] == CODE && sql.charAt(i) == '@') {
+                boolean system = sql.startsWith("@@", i);
+                variable |= !system;
+                i += system ? 1 : 0;
+            }
+        }
+        return false;
     }
 
     private static void retainCommonCode(byte[] agreed, byte[] other) {
@@ -86,10 +126,10 @@ public enum SqlRedactor {
         }
     }
 
-    private static String render(String sql, byte[] kinds) {
-        StringBuilder out = new StringBuilder(Math.min(sql.length(), MAX_LENGTH + 1));
+    private static String render(String sql, byte[] kinds, int from, int to) {
+        StringBuilder out = new StringBuilder(Math.min(to - from, MAX_LENGTH + 1));
         byte previous = SPACE;
-        for (int i = 0; i < kinds.length; i++) {
+        for (int i = from; i < to; i++) {
             byte kind = kinds[i];
             if (kind != SPACE && !(kind == DATA && previous == DATA)) {
                 if (previous == SPACE && !out.isEmpty()) {
@@ -112,6 +152,7 @@ public enum SqlRedactor {
         private final boolean postgresBoundaries;
         private final byte[] kinds;
         private boolean ambiguousQuote;
+        private boolean executableComment;
         private boolean inExecutableComment;
 
         Reading(String sql, boolean postgresBoundaries) {
@@ -141,7 +182,7 @@ public enum SqlRedactor {
                 return i + 2;
             }
             if (c == '-' && next == '-') {
-                boolean commentToEveryone = i + 2 >= sql.length() || sql.charAt(i + 2) <= ' ';
+                boolean commentToEveryone = i + 2 >= sql.length() || sql.charAt(i + 2) <= ' ' || sql.charAt(i + 2) == '\u007f';
                 if (commentToEveryone || SqlRedactor.this == ANY) {
                     return lineComment(i, !commentToEveryone);
                 }
@@ -221,6 +262,7 @@ public enum SqlRedactor {
 
         private int blockComment(int open) {
             int executable = sql.startsWith("/*!", open) ? open + 3 : sql.startsWith("/*M!", open) ? open + 4 : -1;
+            executableComment |= executable > 0;
             if (executable > 0 && SqlRedactor.this == ANY) {
                 // A comment terminator in PostgreSQL can be inside a quoted
                 // MySQL value. Neither reading can certify the suffix alone.

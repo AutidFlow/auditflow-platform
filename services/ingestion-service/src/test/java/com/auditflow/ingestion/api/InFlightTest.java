@@ -9,6 +9,7 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -23,7 +24,7 @@ class InFlightTest {
 
     @Test
     void oneSourceNeverGetsEverythingSoTheOthersAreStillServed() {
-        InFlight inFlight = new InFlight(8, 200);
+        InFlight inFlight = inFlight(8);
         List<Slot> slots = fill(inFlight, ACME);
 
         assertThat(slots).hasSize(6);
@@ -33,7 +34,7 @@ class InFlightTest {
 
     @Test
     void whatARequestHeldIsFreeAgainWhenItIsAnswered() throws IOException {
-        InFlight inFlight = new InFlight(8, 200);
+        InFlight inFlight = inFlight(8);
         for (int i = 0; i < 100; i++) {
             try (Slot slot = inFlight.enter(ACME)) {
                 byte[] sent = new byte[5 * InFlight.PERMIT_BYTES + 1];
@@ -52,7 +53,7 @@ class InFlightTest {
     /** Otherwise 150 batches of 4 MB would fit where 150 single events do. */
     @Test
     void aLargeBodyTakesTheRoomOfManySmallOnes() {
-        InFlight inFlight = new InFlight(8, 200);
+        InFlight inFlight = inFlight(8);
         Slot large = inFlight.enter(ACME);
         large.read(new ByteArrayInputStream(new byte[4 * InFlight.PERMIT_BYTES]), Integer.MAX_VALUE);
 
@@ -61,7 +62,7 @@ class InFlightTest {
 
     @Test
     void aBodyIsReadNoFurtherThanItMayBeLong() throws IOException {
-        Slot slot = new InFlight(100, 200).enter(ACME);
+        Slot slot = inFlight(100).enter(ACME);
         InputStream body = new ByteArrayInputStream(new byte[1024 * 1024]);
 
         assertRefused(Reason.TOO_LARGE, () -> slot.read(body, 128 * 1024));
@@ -78,14 +79,40 @@ class InFlightTest {
             }
         };
 
-        assertRefused(Reason.MALFORMED, () -> new InFlight(8, 200).enter(ACME).read(cutOff, 1024));
+        assertRefused(Reason.MALFORMED, () -> inFlight(8).enter(ACME).read(cutOff, 1024));
     }
 
     @Test
     void aBoundThatLeavesNoThreadForTheProbesIsRefusedAtStartup() {
-        assertThatIllegalArgumentException().isThrownBy(() -> new InFlight(200, 200))
+        assertThatIllegalArgumentException().isThrownBy(() -> inFlight(200))
                 .withMessageContaining("server.tomcat.threads.max");
-        assertThatIllegalArgumentException().isThrownBy(() -> new InFlight(0, 200));
+        assertThatIllegalArgumentException().isThrownBy(() -> inFlight(0));
+    }
+
+    /** One byte at a time is progress to Tomcat, for days. */
+    @Test
+    void aBodyThatTricklesInHasToEndToo() {
+        InFlight inFlight = new InFlight(8, 200, Duration.ofMillis(50));
+        assertRefused(Reason.NOT_STORED, () -> inFlight.enter(ACME).read(new InputStream() {
+            @Override
+            public int read() {
+                return ' ';
+            }
+
+            @Override
+            public int read(byte[] into, int from, int length) throws IOException {
+                try {
+                    Thread.sleep(5);
+                } catch (InterruptedException e) {
+                    throw new IOException(e);
+                }
+                return super.read(into, from, 1);
+            }
+        }, 1024));
+    }
+
+    private static InFlight inFlight(int max) {
+        return new InFlight(max, 200, Duration.ofSeconds(20));
     }
 
     private static List<Slot> fill(InFlight inFlight, Source source) {

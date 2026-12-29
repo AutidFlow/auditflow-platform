@@ -2,7 +2,7 @@
 
 ## Before enabling traffic
 
-Run the schema job through V18 or later before starting the new sender.
+Run the schema job through V19 or later before starting the new sender.
 Drain old workers first. Reconcile existing receipts and pending attempts
 after migration. Start enrichment and alerting with separate runtime
 logins. Only the trusted provisioning process may change destination approvals.
@@ -100,7 +100,9 @@ only outstanding channels. V14 prevents the runtime from erasing completed
 channels or reopening `SENT`, `PARTIAL`, `FAILED` and `SUPPRESSED` rows.
 After a worker failure, release its failed database session and let its lease
 expire. A crash or lost database session after remote acceptance and before
-the channel commit can still produce a duplicate. Reconcile uncertain sends
+the channel commit can still produce a duplicate. So can an answer that is
+lost or takes longer than the timeout, because the channel is then tried
+again. Reconcile uncertain sends
 with receiver records before any manual recovery.
 
 ## Dead letters and legacy evidence
@@ -109,11 +111,30 @@ Monitor both `audit-events.DLT` and `audit-events-enriched.DLT`. Restrict
 access to the appropriate recovery staff. Use the original topic, partition
 and offset headers to locate failures. Do not paste payloads into tickets.
 
-- Replayable records use the authenticated customer key and minimized event
-  shape. Verify ownership and source provenance before replay. Restore the
-  original key and publish only approved fields to the corresponding input
-  topic. Preserve the event ID. Verify the database row, object digest,
-  customer and delivery state before marking the recovery complete.
+- Either consumer writes a receipt to `set_aside_events` in the transaction
+  that also sends the dead letter, before the offset passes. It names the
+  record's position and, if the record proves them, its customer, event and
+  source. For a damaged raw record [the ledger](RECOVERY.md#damaged-records)
+  names the customer and source, or nobody. For a damaged enriched one nobody does.
+  The dead letter of a record without a customer has no key. If the receipt at a position is already there,
+  but of another event, the consumer logs an error and holds the offset. Both
+  topics' receipts carry the topic ID, so a topic that was created again
+  does not cause this. An enriched topic that lost its log and kept its ID does.
+  Then, as the database owner, set `log_lost_at = now()` on the receipts with
+  `consumer = 'alerting'` and `log_lost_at = 'infinity'` that were recorded before
+  the loss. A receipt outlives the dead letter, which Kafka drops after seven days by
+  default. Replay before then.
+- An event in the raw dead-letter topic is missing from storage. Fix the cause,
+  then [replay the customer](#replaying-one-customer). The receipt stays and
+  counts as resolved once an event with the same content is stored or retired.
+  A different event under the same ID does not resolve it. If that one was first,
+  the replayed event becomes a conflict, and the report counts it as one.
+- An event in the enriched dead-letter topic is stored already. Only its rules
+  were not checked. Fix the cause and [replay it](#replaying-one-customer) with
+  `--consumer=alerting`. The alert ID comes from the rule and the event, so
+  nothing is alerted twice. Alerting still checks the digest against the stored
+  event, and an event that does not match raises no alert. The receipt stays,
+  because it only says that alerting gave up once. Rules apply as they are now.
 - A marker with `replayable` set to `false` contains no original payload.
   Resolve it with the source owner. Obtain a fresh authorized submission after
   fixing the issue. Never infer a tenant from the marker or republish it.
@@ -126,3 +147,43 @@ Both consumers remove raw log content and redact SQL literals on replay.
 New evidence digests describe the minimized bytes. The recovery path builds
 new dead letters with only the three source coordinates as headers. Existing
 immutable objects and previously written Kafka records remain unchanged.
+
+## Replaying one customer
+
+[The runbook](RECOVERY.md#4-events-set-aside) says when to replay and what to check afterwards.
+
+The command is in the enrichment image and runs once. It needs
+`KAFKA_BOOTSTRAP_SERVERS`, and `SPRING_PROFILES_ACTIVE=aws` where Kafka uses
+IAM. Give it an identity of its own that can read `audit-events.DLT` and
+write `audit-events`. For `--consumer=alerting` it needs the same on
+`audit-events-enriched.DLT` and `audit-events-enriched`. It uses no database
+and no consumer group. Without `--consumer` it replays for enrichment.
+
+```sh
+java -cp /app/app.jar com.auditflow.enrichment.Replay --customer=helios-payments
+java -cp /app/app.jar com.auditflow.enrichment.Replay --customer=helios-payments --execute
+java -cp /app/app.jar com.auditflow.enrichment.Replay --customer=helios-payments --consumer=alerting
+```
+
+Locally, with the demo running:
+
+```sh
+docker compose -p auditflow-demo --profile demo run --rm --no-deps --entrypoint java enrichment-service \
+  -cp /app/app.jar com.auditflow.enrichment.Replay --customer=helios-payments
+```
+
+1. Get authorization for this customer. Fix what kept the events from being
+   stored, or they are set aside again.
+2. Run it without `--execute`. It sends nothing and prints how many events it
+   would republish and how many dead letters under this customer's key it
+   refuses. It never mentions other customers.
+3. Run it with `--execute`. It reads up to the end that the topic had when it
+   started and republishes each distinct event unchanged under the customer's
+   key. It refuses markers, unreadable or unminimized events, another payload
+   customer, invalid IDs, and letters without exactly the three coordinates of
+   the topic that the consumer reads.
+4. After any failure run the same command again. Storage recognizes an event
+   that it already has by its customer, ID and source digest. That holds for
+   events that intake stamped with their arrival time too.
+5. Confirm that the events are stored and published, or that their alerts
+   exist. Take refused letters to the source owner.

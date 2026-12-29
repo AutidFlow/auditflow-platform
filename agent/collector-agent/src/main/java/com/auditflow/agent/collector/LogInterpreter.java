@@ -29,6 +29,10 @@ import java.util.stream.Collectors;
  * <p>A client can connect and wait, so what tells the outcome can come in a
  * later read. The attempt is delivered by then and stays as it is. The
  * success becomes an event of its own, dated when it showed.
+ *
+ * <p>Whether both rows are in one read depends on when it happens. An event ID
+ * must always stand for the same content, so an outcome that both rows
+ * make has an ID of its own.
  */
 final class LogInterpreter {
 
@@ -54,6 +58,7 @@ final class LogInterpreter {
     /** By session, logins of earlier reads that are still attempts, and those that a database refused. */
     private final Map<Long, OpenLogin> earlier;
     private final Instant startedAt;
+    private Traces traces = Traces.NONE;
 
     /**
      * @param newEvent   starts an event, with everything on it that is the same for each of them
@@ -68,6 +73,11 @@ final class LogInterpreter {
 
     List<AuditEvent> events() {
         return events;
+    }
+
+    /** Of the statements in these rows. */
+    Traces traces() {
+        return traces;
     }
 
     Map<Long, OpenLogin> openLogins() {
@@ -131,16 +141,26 @@ final class LogInterpreter {
         OpenLogin login = earlier.remove(row.threadId());
         boolean unnamed = login != null && login.unnamed();
         Integer attempt = attempts.remove(row.threadId());
+        String attemptId = login == null ? null : login.eventId();
+        if (attempt != null) {
+            unnamed = events.get(attempt).getUserId().equals(Account.UNKNOWN);
+            attemptId = events.get(attempt).getEventId();
+        }
+        if (row.command().equals("Init DB")) {
+            // By itself this row is reported as something else
+            failure = failure.toBuilder().eventId(outcomeId(attemptId, row)).build();
+            // Somebody who is logged in gets the same row. Whatever follows then tells
+            earlier.put(row.threadId(), new OpenLogin(failure.getEventId(), row.time(), unnamed, true));
+        }
         if (attempt == null) {
             events.add(failure);
         } else {
-            unnamed = events.get(attempt).getUserId().equals(Account.UNKNOWN);
             events.set(attempt, failure);
         }
-        if (row.command().equals("Init DB")) {
-            // Somebody who is logged in gets the same row. Whatever follows then tells
-            earlier.put(row.threadId(), new OpenLogin(row.id(), row.time(), unnamed, true));
-        }
+    }
+
+    private static String outcomeId(String attemptId, LogRow row) {
+        return "mysql-" + Hash.of(16, attemptId, "|", row.id());
     }
 
     /** Whatever a session does shows that its login went well. */
@@ -162,7 +182,7 @@ final class LogInterpreter {
         Account account = Account.of(row.userHost());
         // The attempt can have been delivered under its own id, by an agent that stopped before it could commit
         events.set(index, attempt.toBuilder()
-                .eventId("mysql-" + Hash.of(16, attempt.getEventId(), "|", row.id()))
+                .eventId(outcomeId(attempt.getEventId(), row))
                 .userId(account.user())
                 .ipAddress(account.address())
                 .action(refusedPerhaps ? LOGIN_ATTEMPT : LOGIN_SUCCESS)
@@ -185,8 +205,10 @@ final class LogInterpreter {
 
     private void reportUse(LogRow row) {
         if (row.command().equals("Query") || row.command().equals("Execute")) {
-            StatementClassifier.classify(row.text())
-                    .ifPresent(found -> report(row, found.type(), found.action(), found.query()));
+            StatementClassifier.classify(row.text(), row.cut()).ifPresent(found -> {
+                traces = traces.and(Traces.of(row, found, startedAt));
+                report(row, found.type(), found.action(), found.query());
+            });
         } else {
             // The arguments of other protocol commands are not necessarily SQL.
             // A SQL redactor cannot recognise their secrets.

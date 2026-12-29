@@ -2,6 +2,7 @@ package com.auditflow.gateway.controllers;
 
 import com.auditflow.common.controls.ControlCatalogue;
 import com.auditflow.common.controls.ControlCatalogue.Framework;
+import com.auditflow.gateway.api.ReportCoverage.Status;
 import com.auditflow.gateway.api.ReportFramework;
 import com.auditflow.gateway.api.ReportSummary;
 import com.auditflow.gateway.controllers.GatewayErrors.CutShort;
@@ -80,11 +81,15 @@ public class ReportController {
 
         response.setContentType(csv ? "text/csv" : "text/plain");
         response.setCharacterEncoding("UTF-8");
-        response.setHeader(HttpHeaders.CONTENT_DISPOSITION,
-                attachment(wanted, customerId, window.from(), csv ? "csv" : "txt"));
         try {
             reports.write(customerId, wanted, window.from(), window.to(), csv ? Format.CSV : Format.TEXT,
-                    response.getOutputStream());
+                    coverage -> {
+                        // before anyone opens the file
+                        String suffix = !csv ? ".txt" : coverage == Status.COMPLETE ? ".csv"
+                                : "-" + coverage.name().toLowerCase(Locale.ROOT) + ".csv";
+                        response.setHeader(HttpHeaders.CONTENT_DISPOSITION, attachment(wanted, customerId, window.from(), suffix));
+                        return response.getOutputStream();
+                    });
         } catch (IOException e) {
             throw e; // the client went away
         } catch (RuntimeException e) {
@@ -104,10 +109,10 @@ public class ReportController {
                 "no such report framework (have " + catalogue.frameworks().stream().map(Framework::id).toList() + ")"));
     }
 
-    private static String attachment(Framework framework, String customerId, Instant from, String extension) {
+    private static String attachment(Framework framework, String customerId, Instant from, String suffix) {
         // a customer id may hold characters that a file name may not, such as a colon
-        String name = "%s-%s-%s.%s".formatted(framework.id().toLowerCase(Locale.ROOT),
-                customerId.replaceAll("[^A-Za-z0-9._-]", "_"), from.toString().substring(0, 10), extension);
+        String name = "%s-%s-%s%s".formatted(framework.id().toLowerCase(Locale.ROOT),
+                customerId.replaceAll("[^A-Za-z0-9._-]", "_"), from.toString().substring(0, 10), suffix);
         return ContentDisposition.attachment().filename(name).build().toString();
     }
 }

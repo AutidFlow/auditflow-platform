@@ -109,7 +109,10 @@ curl -fsS -H "$customer" "$api/access-log?limit=5"
 - `GET /api/v1/reports` lists supported frameworks. Analysts and Admins can
   download a full report at `GET /api/v1/reports/{id}?format=csv` or use
   `format=text`. The gateway records each download request in access
-  history. Protect exported copies.
+  history. Protect exported copies. Summaries and downloads state their
+  coverage as `COMPLETE`, `INCOMPLETE` or `UNVERIFIED`. The last two also
+  appear in the CSV file name. The first line of a CSV after the header is
+  about the period, the others are events. See [report coverage](docs/CODE-TOUR.md#what-a-report-can-prove).
 
 When finished, stop the demo. Shutdown keeps named volumes. To start a
 fresh demo later, use a new project name with `-p`.
@@ -131,7 +134,8 @@ docker compose -p auditflow-demo --profile demo down
 [Flyway migrations](shared/common-lib/src/main/resources/db/migration/).
 Run the [schema job](docs/DATABASE.md) before services. Compose runs it automatically.
 Provision [identity grants](docs/IDENTITY.md), [source credentials](docs/SOURCES.md)
-and [delivery approvals](docs/DELIVERY.md) outside the synthetic demo.
+and [delivery approvals](docs/DELIVERY.md) outside the synthetic demo. Follow
+[the recovery runbooks](docs/RECOVERY.md) for the rollout order and after a failure.
 The [code tour](docs/CODE-TOUR.md) follows an event through each module.
 
 ### Resistance
@@ -159,9 +163,10 @@ system. The demo provides no production isolation or retention guarantees.
   is seven days. The 400-day event purge leaves alerts, access records, backups,
   evidence objects and downloaded copies on their own retention schedules.
 - Rate limits and concurrency caps apply per instance. Each gateway allows
-  four concurrent report downloads and dry runs combined by default. Dry runs
-  stop after 50,000 candidates by default. Check `complete` and the actual
-  `from`. A report streams from a database snapshot, but the browser still
+  four concurrent report downloads and dry runs combined by default, and four
+  report summaries, statistics and filtered searches. The rest get **429**. Dry runs stop
+  after 50,000 candidates by default. Check `complete` and the actual `from`.
+  A report streams from a database snapshot, but the browser still
   buffers a file. Large reports can hit database, network or browser limits.
 - Delivery is at least once. Retries can duplicate evidence objects or external
   notifications. Monitor consumer lag, dead-letter topics and pending alerts.
@@ -177,8 +182,9 @@ images. Locally, use Docker for builds and tests. With the demo ports free,
 removes that project's volumes on exit. Check Testcontainers skip counts
 separately when running Maven tests.
 
-Run `bash docker/security/run.sh` for the [Phase 1 isolation test](docker/security/README.md).
-It checks the built console in Chromium, an enrolled MySQL collector, signed
+Run `bash docker/security/run.sh` for the [Phase 1 isolation test](docker/security/README.md)
+and `bash docker/recovery/run.sh` for the [recovery drills](docs/RECOVERY.md).
+The isolation test checks the built console in Chromium, an enrolled MySQL collector, signed
 requests and fake Slack and email receivers in one isolated Docker project.
 
 Run `bash docker/stress/run.sh` for the [local multi-customer stress

@@ -12,8 +12,26 @@ import java.time.Instant;
  * @param own      whether it is one of the agent's own statements, sent over the connection that reads it now
  * @param command  {@code Query}, {@code Connect} and so on
  * @param text     the statement, or what the server has to say about a login
+ * @param cut      whether the statement went on after {@code text}, and what the rest can do
+ * @param zoned    whether all of it, as MySQL has it, can set a time zone
+ * @param defines  whether one that was cut off can define a routine, trigger or event, if {@code zoned}
  */
-record LogRow(String id, Instant time, String userHost, long threadId, boolean own, String command, String text) {
+record LogRow(String id, Instant time, String userHost, long threadId, boolean own, String command, String text,
+              Cut cut, boolean zoned, boolean defines) {
+
+    /** What MySQL says of a statement that is longer than the collector reads. It looks at all that the log has of it. */
+    enum Cut {
+        /** The collector has all of it. */
+        NO,
+        /** It does not name {@code sql_log_off}. */
+        HARMLESS,
+        /** It does. */
+        SILENCING,
+        /** Not even the log has all of it. */
+        UNKNOWN,
+        /** One of these two, and it can define a routine, trigger or event. */
+        LASTING
+    }
 
     /**
      * The id of the event a row becomes, and how a row is recognised when it

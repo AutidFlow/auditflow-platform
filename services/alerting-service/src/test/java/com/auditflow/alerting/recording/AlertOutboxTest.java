@@ -88,7 +88,7 @@ class AlertOutboxTest {
         jdbc().update("DELETE FROM alert_rules");
 
         assertThat(alertsFor("e1")).singleElement().satisfies(alert -> assertThat(alert)
-                .containsEntry("customer_id", "acme").containsEntry("rule_id", null)
+                .containsEntry("customer_id", "acme").containsEntry("rule_id", "r1")
                 .containsEntry("rule_name", "Too many failures").containsEntry("channels", "slack,email")
                 .containsEntry("delivery", "PENDING").containsEntry("attempts", 0)
                 .containsEntry("notified_channels", null));
@@ -267,7 +267,7 @@ class AlertOutboxTest {
         fires(rule("deleted-too", "acme", "slack").name("Deleted too").build(), "e3");
 
         assertThat(alertsFor("e1")).singleElement().satisfies(alert -> assertThat(alert)
-                .containsEntry("rule_id", null).containsEntry("rule_name", "Deleted").containsEntry("delivery", "PENDING"));
+                .containsEntry("rule_id", "deleted").containsEntry("rule_name", "Deleted").containsEntry("delivery", "PENDING"));
         assertThat(List.of(delivery("e2"), delivery("e3"))).containsExactly("SUPPRESSED", "PENDING");
     }
 
@@ -435,7 +435,6 @@ class AlertOutboxTest {
         jdbc().update("DELETE FROM alert_rules");
         var before = jdbc().queryForList("SELECT * FROM alert_history ORDER BY delivery");
         assertThat(before).extracting(row -> row.get("delivery")).containsExactly("FAILED", "PARTIAL", "SENT", "SUPPRESSED");
-        assertThat(before).allSatisfy(row -> assertThat(row).containsEntry("rule_id", null));
         assertThat(TestDatabase.sender().update("""
                 UPDATE alert_history SET attempts = 0, delivery = 'PENDING', notified_channels = '',
                     delivered_at = NULL, next_attempt_at = now()""")).isZero();

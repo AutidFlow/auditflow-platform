@@ -19,6 +19,9 @@ import java.util.Objects;
 @JsonDeserialize(builder = AuditEvent.Builder.class)
 public final class AuditEvent {
 
+    /** The tag that names the row of the risk table that decided. The console shows it as the reason an event was flagged. */
+    public static final String RISK_REASON = "risk.reason";
+
     private final String eventId;
     private final String customerId;
     private final String sourceId;

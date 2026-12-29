@@ -15,7 +15,7 @@ public final class RefusedException extends RuntimeException {
         TENANT_MISMATCH,
         /** More events than one tenant may send. */
         RATE_LIMITED,
-        /** Kafka did not acknowledge them all, or too many requests were waiting for it already. */
+        /** Kafka or the ledger did not take them all, or too many requests were waiting for Kafka already. */
         NOT_STORED
     }
 

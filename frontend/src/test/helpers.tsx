@@ -3,7 +3,7 @@ import { BrowserRouter, MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
 import App from '../App';
 import { setAuthHeaders } from '../api/client';
-import type { AlertRow, ConsoleConfig, Me, Stats } from '../api/types';
+import type { AlertRow, ConsoleConfig, Me, ReportCoverage, Stats } from '../api/types';
 import { AuthProvider } from '../auth/AuthContext';
 import { customerAccess } from '../auth/access';
 import { demoBase } from '../auth/demo';
@@ -61,6 +61,14 @@ export const EMPTY_STATS: Stats = {
   byControl: {},
   topUsers: [],
   topResources: [],
+};
+
+export const COVERED: ReportCoverage = {
+  status: 'COMPLETE', confirmedThrough: '2026-09-08T00:00:00Z', expiredBefore: null,
+  pendingCount: 0, lostCount: 0, setAside: 0, setAsideUndated: 0, conflictCount: 0, conflictsUndated: 0,
+  interruptions: [], interruptionCount: 0, gapCount: 0, sourceCount: 1,
+  sources: [{ sourceId: 'orders-db', kind: 'mysql', status: 'COMPLETE', gaps: [], gapCount: 0,
+    coveredFrom: '2026-09-01T00:00:00Z', coveredThrough: '2026-09-08T00:00:00Z' }],
 };
 
 export const ALERTS: AlertRow[] = [

@@ -51,7 +51,7 @@ public final class RuntimeGuard implements BeanPostProcessor, SmartInitializingS
     }
 
     private static String runtimeCheck(String role) {
-        return "SELECT public.auditflow_require_runtime('" + role + "'), public.auditflow_require_schema_18(current_schema)";
+        return "SELECT public.auditflow_require_runtime('" + role + "'), public.auditflow_require_schema_19(current_schema)";
     }
 
     private static String gatewayCheck(Environment environment) {

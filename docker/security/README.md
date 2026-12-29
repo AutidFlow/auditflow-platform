@@ -31,7 +31,7 @@ missing or incorrect passwords, and blocked rule writes and operator access.
 This leaves the public guest demo untouched.
 
 Run `bash docker/local-project.test.sh` to check the project safeguards
-for both gates, stress and smoke without a Docker daemon. A disposable CLI
+for both gates, the recovery drills, stress and smoke without a Docker daemon. A disposable CLI
 stub accepts fresh local projects and verifies that a remote or unknown
 engine, failed inventory or name collision stops setup and cleanup.
 
@@ -70,7 +70,7 @@ accepting enrolled events. The separate guest run covers its marked snapshot.
 | Enrollment | Enroll the actual server UUID. Reject shared ownership, a second customer and reassignment. Retire the binding, require a 401, send more queries, then verify that the checkpoint and stored evidence exclude the new activity. |
 | Capture | Execute a real MySQL update. Preserve its approved alias, redact the SQL literal, and attribute the event to the enrolled source in Kafka, PostgreSQL and object storage. |
 | Intake | Register separate source credentials. Give three customers the same two event IDs and different markers. Submit concurrent retries and changes, including one from a second verified source. Refuse whole mixed batches and reject raw logs before publication. |
-| API | Check dashboard totals, event and alert source IDs, foreign rule and alert IDs, and absent credentials. Match API and MySQL events to their sources in both CSV and text downloads. Verify all six ordered customer pairs. |
+| API | Check dashboard totals, event and alert source IDs, foreign rule and alert IDs, and absent credentials. Match API and MySQL events to their sources in both CSV and text downloads. Require both to call the period incomplete and to count exactly this customer's changed versions. Verify all six ordered customer pairs. |
 | Browser | Chromium opens the gateway's built console with locally signed sessions. Check the operator directory, reason-bound support and return home, Analysts, an Auditor and an Admin. Verify the source on events, linked alerts and report CSV rows. Preview the same source condition that triggered the MySQL alert. Check support receipts and refused direct calls. |
 | Revocation | Hold a real dry-run response, withdraw the Admin grant, then release it. Check for no draft, protected data or mutation. Downgrade an Analyst with loaded rows and immediately click Export CSV. Require refusal without a download or a focus change. |
 | Notifications | The fake Slack HTTPS and SES email endpoints validate customer, destination, content, console origin and database alert ID. Two channels fail once. Remove one approval before retrying. A third customer with configured but unapproved destinations must cause zero requests. |
@@ -78,7 +78,7 @@ accepting enrolled events. The separate guest run covers its marked snapshot.
 
 ### Process interruption and reconciliation
 
-`run.sh` runs [five reconciliation tests](reconcile.test.mjs) in the loader,
+`run.sh` runs [the reconciliation tests](reconcile.test.mjs) in the loader,
 then [interrupts enrichment twice](recovery.sh) in the new project.
 The temporary database trigger pauses one transaction for up to 20 seconds
 and always aborts it. The harness requires the worker to reach the barrier,
@@ -103,8 +103,8 @@ Never install the barrier or run the fixture in an existing environment.
    CSV and text reports must agree with the stored key and line digest.
 
 The [read-only snapshot](snapshot.sql) and [verifier](reconcile.mjs) are
-reusable during a **fresh synthetic V18 run** with the functions from
-`run.sh`. After traffic stops and the workers drain, repeat this pipeline
+reusable during a **fresh synthetic V19 run** with the functions from
+[stack.sh](stack.sh). After traffic stops and the workers drain, repeat this pipeline
 inside the harness before teardown.
 
 ```bash
@@ -129,7 +129,7 @@ For `C` canonical events including the variable MySQL activity, require
 `C + 13` raw records (six retries and seven changes) and `C + 1` enriched
 records (one interrupted settlement). Only the interrupted export may occur
 twice downstream. Expect four logical alerts. Require all six partitions
-per topic, zero dead letters, zero final lag, zero pending obligations and
+per topic, zero dead letters, zero final lag, zero pending obligations, an empty ledger of accepted events and
 zero unexplained differences. Record counts and elapsed recovery and total
 times. Preserve private diagnostics separately. A skipped control blocks release.
 
@@ -160,15 +160,16 @@ and the [multi-customer isolation
 suite](../stress/README.md). Retain only sanitized totals, timings and
 failure stages. A skipped check or failed control blocks sign-off. See
 [database rollout](../../docs/DATABASE.md) for production prerequisites.
-Capacity, disaster recovery and third-party configuration need separate
-verification.
+Capacity and third-party configuration need separate verification.
+[The recovery drills](../../docs/RECOVERY.md) reuse this stack, its fixtures and
+its reconciliation for failures and a local restore.
 
 ### Upgrade and safe recovery
 
 1. Pause intake and collectors. Save checkpoints, backups, evidence
    references and delivery receipts. Drain old workers and stop them.
    Rehearse the [forward migrations](../../docs/DATABASE.md) on a populated
-   synthetic copy. Verify history through V18 and compare legacy receipts.
+   synthetic copy. Verify history through V19 and compare legacy receipts.
    Keep unverified alerts closed. Never infer their evidence from reused IDs.
 2. Check restricted logins, source bindings, identity grants, rules and
    destination approvals. Start alerting, enrichment and the signed gateway

@@ -7,7 +7,7 @@ import {once} from 'node:events';
 
 const [, , mode = 'serve', stage] = process.argv;
 const control = 9001; // loopback only, no API to reset or alter captures
-const state = {mode, violations: 0, receipts: [], batches: 0};
+const state = {mode, violations: 0, receipts: [], batches: 0, limited: 0, accepted: []};
 const sensitive = /excluded-49-secret|rawLog|af1_[0-9a-f]{64}|changed-54|ordinary-54|source-probe|customer_id=/i;
 
 function requireThat(value, reason) {
@@ -94,32 +94,50 @@ function receiver(channel, parse) {
   });
 }
 
+/** What a sender knows about an event that intake accepted, without its content. */
+const submitted = ({customerId, eventId, sourceId, type, action, resource, userId, occurredAt}) =>
+  ({customerId, eventId, sourceId, type, action, resource, userId, occurredAt});
 const INGESTION = 'http://ingestion-service:8081/api/v1/';
 
 // A fixed TLS terminator on the private source network. Never accept an
 // upstream URL from the request or forward client-supplied routing headers.
 async function proxy(req, res) {
   const batch = req.method === 'POST' && req.url === '/api/v1/events/batch';
-  requireThat(batch || (req.method === 'GET' && req.url === '/api/v1/source/verify'), 'collector route');
+  const coverage = ['GET', 'POST'].includes(req.method) && req.url === '/api/v1/source/coverage';
+  requireThat(batch || coverage || (req.method === 'GET' && req.url === '/api/v1/source/verify'), 'collector route');
   const body = await requestBody(req, 8 * 1024 * 1024);
   const headers = {};
   for (const key of ['x-audit-token', 'x-audit-source', 'x-audit-customer', 'x-audit-instance', 'content-type']) {
     if (req.headers[key]) headers[key] = req.headers[key];
   }
   requireThat(!sensitive.test(body) && !/excluded-49-secret/i.test(req.rawHeaders.join('\n')), 'collector data');
+  const events = batch ? JSON.parse(body) : [];
   if (batch) {
-    const events = JSON.parse(body);
-    requireThat(events.length > 0 && events.every(event => event.customerId === 'load-01'
+    const customer = headers['x-audit-customer'];
+    requireThat(/^load-0[12]$/.test(customer) && headers['x-audit-source'] === 'mysql-' + customer
+      && events.length > 0 && events.every(event => event.customerId === customer
       && event.sourceId === headers['x-audit-source']), 'collector ownership');
     state.batches++;
   }
-  const upstream = await fetch(INGESTION + (batch ? 'events/batch' : 'source/verify'), {
-    method: req.method, headers, body: batch ? body : undefined,
+  const upstream = await fetch(INGESTION + (batch ? 'events/batch' : coverage ? 'source/coverage' : 'source/verify'), {
+    method: req.method, headers, body: req.method === 'POST' ? body : undefined,
     redirect: 'manual', signal: AbortSignal.timeout(18000)
-  });
+  }).catch(() => null);
+  // Intake can be down during a drill. Nothing was acknowledged, and the collector asks again.
+  if (!upstream) return res.writeHead(502).end();
   const receipt = await upstream.text();
   requireThat(!sensitive.test(receipt), 'collector receipt');
-  res.writeHead(upstream.status, {'Content-Type': 'application/json'}).end(receipt);
+  if (batch && upstream.status === 200) {
+    const refused = new Set(JSON.parse(receipt).rejected.map(rejection => rejection.index));
+    state.accepted.push(...events.filter((event, index) => !refused.has(index)).map(submitted));
+  }
+  const answer = {'Content-Type': 'application/json'};
+  if (upstream.status === 429 && coverage) {
+    requireThat(upstream.headers.get('retry-after') === '2', 'no time to try again');
+    state.limited++;
+  }
+  if (upstream.headers.has('retry-after')) answer['Retry-After'] = upstream.headers.get('retry-after');
+  res.writeHead(upstream.status, answer).end(receipt);
 }
 
 async function serve() {
@@ -161,6 +179,9 @@ async function main() {
   requireThat(result.mode === (mode.startsWith('proxy-') ? 'proxy' : 'serve'), 'wrong fixture');
   requireThat(result.violations === 0, 'unexpected request or excluded marker');
   if (mode === 'check') verify(result.receipts);
+  else if (mode === 'receipts') console.log(JSON.stringify(result.receipts));
+  else if (mode === 'proxy-ledger') console.log(JSON.stringify(result.accepted));
+  else if (mode === 'proxy-limited') requireThat(result.limited > 0, 'no coverage claim met its limit');
   else if (mode === 'proxy-check') requireThat(result.batches > 0, 'no collector batch');
   else requireThat(mode === 'ready' || mode === 'proxy-ready', 'unknown fixture mode');
 }

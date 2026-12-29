@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
@@ -67,7 +68,7 @@ class MySqlGeneralLogCollectorIntegrationTest {
     private MySqlGeneralLogCollector collector(int batchSize, Duration lookback) {
         return new MySqlGeneralLogCollector(reader, new SourceBinding("resistance", "orders", instance()),
                 "resistance-mysql", batchSize,
-                directory.resolve("agent.checkpoint").toString(), lookback);
+                directory.resolve("agent.checkpoint").toString(), lookback, Optional::empty);
     }
 
     private static String instance() {
@@ -78,7 +79,7 @@ class MySqlGeneralLogCollectorIntegrationTest {
     void localCollectionChecksTheSyntheticCustomerAndInstanceBeforeEveryPage() throws Exception {
         var file = directory.resolve("agent.checkpoint");
         var local = new MySqlGeneralLogCollector(reader, new SourceBinding("resistance", "synthetic", null),
-                "orders", 500, file.toString(), Duration.ZERO);
+                "orders", 500, file.toString(), Duration.ZERO, Optional::empty);
         assertThatIllegalStateException().isThrownBy(local::collect);
         db.execute("CREATE DATABASE auditflow_fixture");
         db.execute("CREATE TABLE auditflow_fixture.synthetic_source (customer_id VARCHAR(64), mysql_instance CHAR(36))");
@@ -129,7 +130,7 @@ class MySqlGeneralLogCollectorIntegrationTest {
                 new SourceBinding("resistance", "orders", "00000000-0000-0000-0000-000000000000"),
                 new SourceBinding("other", "orders", instance()),
                 new SourceBinding("resistance", "other-source", instance()))) {
-            var changed = new MySqlGeneralLogCollector(reader, unapproved, "mysql", 10, file.toString(), Duration.ZERO);
+            var changed = new MySqlGeneralLogCollector(reader, unapproved, "mysql", 10, file.toString(), Duration.ZERO, Optional::empty);
             assertThatIllegalStateException().isThrownBy(changed::collect);
             changed.commit();
             assertThat(Files.readString(file)).isEqualTo(before);
@@ -179,6 +180,28 @@ class MySqlGeneralLogCollectorIntegrationTest {
         var restarted = collector(500, Duration.ZERO);
         assertThat(drain(restarted)).containsExactlyElementsOf(events);
         assertThat(drain(collector(500, Duration.ofHours(1)))).isEmpty();
+    }
+
+    /** One that needs too much memory would stop the collector at its row again and again. Anybody can send one. */
+    @Test
+    void severalOfTheLongestStatementsFitIntoOnePage() {
+        long longest = Runtime.getRuntime().maxMemory() / 16;
+        db.execute("SET GLOBAL general_log = OFF");
+        try {
+            db.execute("CREATE TABLE mysql.long_log LIKE mysql.general_log");
+            // all of it is code, and a character that is not latin1 doubles what a text takes
+            for (String end : List.of("a.b FROM sql_log_off", "a.b FROM sql_log_off", "a.b INTO @v FROM sql_log_off", "\u00ff.b" + ", a.b".repeat(20))) {
+                db.update("INSERT INTO mysql.long_log SELECT NOW(6), 'root[root] @ localhost []', 7, 1, 'Query', CONCAT("
+                        + "CAST('SELECT \u540d.b, ' AS BINARY), REPEAT('a.b, ', ?), CAST(CONVERT(? USING latin1) AS BINARY))", longest / 5 - 10, end);
+            }
+            db.execute("RENAME TABLE mysql.general_log TO mysql.replaced_log, mysql.long_log TO mysql.general_log");
+            db.execute("DROP TABLE mysql.replaced_log");
+        } finally {
+            db.execute("SET GLOBAL general_log = ON");
+        }
+        assertThat(drain(collector(500, Duration.ofDays(1)))).filteredOn(event -> event.getQuery() != null
+                        && event.getQuery().startsWith("SELECT \u540d.b, a.b")).extracting(AuditEvent::getAction)
+                .containsExactly("SELECT", "SELECT", "AUDIT_CONFIG_CHANGE", "SELECT");
     }
 
     @Test

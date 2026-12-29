@@ -84,6 +84,10 @@ public abstract class DatabaseTest {
         for (String table : List.of("alert_history", "alert_rules", "audit_events", "customers", "access_log")) {
             jdbc.update("DELETE FROM " + table);
         }
+        // enrollments refuse to be deleted
+        jdbc.execute("TRUNCATE ingestion_sources, ingestion_credentials, source_coverage, accepted_batches, ledger_starts, retired_events, "
+                + "event_conflicts, set_aside_events, "
+                + "processing_progress, processing_confirmed, processing_interruptions, retention_horizon");
     }
 
     /** The request as this customer sends it when nobody has to sign in, as in local development. */
@@ -118,5 +122,13 @@ public abstract class DatabaseTest {
             all.addAll(List.of("event_type", "AUTH_EVENT"));
         }
         insert("audit_events", all.toArray());
+    }
+
+    /** What intake wrote down when it accepted events, {@code offsets} being their places in the raw topic: {@code "{4,5}"}. */
+    protected void accepted(String customer, String offsets, Instant earliest, Instant latest, boolean lost) {
+        jdbc.update("""
+                INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, lost)
+                VALUES ('audit-events', repeat('a', 22), 0, ?::bigint[], ?, 'any', ?, ?, ?)""",
+                offsets, customer, Timestamp.from(earliest), Timestamp.from(latest), lost);
     }
 }

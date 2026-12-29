@@ -94,6 +94,7 @@ class ReportControllerTest extends DatabaseTest {
         report("SOC2")
                 .andExpect(status().isOk())
                 .andExpect(content().contentType("text/plain;charset=UTF-8"))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
                 .andExpect(header().string("Content-Disposition", "attachment; filename=\"soc2-acme-2026-08-01.txt\""))
                 .andExpect(content().string(containsString("SOC 2 Evidence Report\n")))
                 .andExpect(content().string(containsString("Customer: acme\nPeriod: 2026-08-01T00:00:00Z - 2026-09-01T00:00:00Z\nEvents: 2\n")))
@@ -129,11 +130,12 @@ class ReportControllerTest extends DatabaseTest {
                         .param("from", FROM.toString()).param("to", TO.toString()))
                 .andExpect(status().isOk())
                 .andExpect(content().contentType("text/csv;charset=UTF-8"))
-                .andExpect(header().string("Content-Disposition", containsString("soc2-acme-2026-08-01.csv")))
+                .andExpect(header().string("X-Content-Type-Options", "nosniff"))
+                .andExpect(header().string("Content-Disposition", containsString("soc2-acme-2026-08-01-unverified.csv")))
                 .andReturn().getResponse().getContentAsString();
-        assertThat(csv).startsWith("occurred_at,event_id,type,action,user_id,resource,ip_address,risk,anomalous,controls,evidence_key,evidence_sha256,source_id\r\n")
+        assertThat(csv).startsWith("record,occurred_at,event_id,")
                 .contains("2026-08-15T10:20:30.123456Z,e-1,AUTH_EVENT,\"x\n", "\"'=HYPERLINK(\"\"https://evil.example\"\")\"", "\"a,b\"",
-                        ",CC6.1,,,acme+api@east\r\n", ",CC6.1,,,\r\n")
+                        ",CC6.1,,,acme+api@east,UNVERIFIED,", ",CC6.1,,,,UNVERIFIED,")
                 .doesNotContain("other-api");
         assertThat(csv).contains(",'  =5,plain text,\"a \"\"quoted\"\", thing\",");
         assertThat(formulaStarts).allSatisfy(start -> assertThat(csv).contains("'" + start + "1+1").doesNotContain("," + start + "1+1"));
@@ -158,7 +160,7 @@ class ReportControllerTest extends DatabaseTest {
         assertThat(response.statusCode()).isEqualTo(200);
         assertThat(response.headers().firstValue("Content-Encoding")).contains("gzip");
         try (InputStream body = new GZIPInputStream(response.body())) {
-            assertThat(new String(body.readAllBytes(), StandardCharsets.UTF_8).lines()).hasSize(12_001);
+            assertThat(new String(body.readAllBytes(), StandardCharsets.UTF_8).lines()).as("a header, the coverage and the events").hasSize(12_002);
         }
     }
 

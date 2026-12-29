@@ -1,44 +1,15 @@
 // Only the fixture loader has the test signing key and source credentials.
-import {token, ingestionToken, tenants} from './fixture.mjs';
+import {ingestionToken} from './fixture.mjs';
+import {bearer, check, confined, customers, expected, gateway, intake, readReport, request, requests} from './client.mjs';
 import {hash} from 'node:crypto';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {readEvidence, reconcile} from './reconcile.mjs';
 
-const customers = tenants.slice(0, 3);
-const gateway = 'http://api-gateway-service:8080/api/v1';
-const intake = 'http://ingestion-service:8081/api/v1/events';
-const excluded = /excluded-49-secret|refused-49|withheld_mysql_49|af1_[0-9a-f]{64}/i;
-const expected = t => 'marker-' + t.slice(-2);
 const probe = 'load-02';
 const refsFile = '/tmp/references.json';
 const when = '/tmp/explicit-time';
 const identity = row => row.customer + '/' + row.id;
 const matches = (row, context) => row.key === context.evidenceKey && row.digest === context.evidenceSha256;
-let requests = 0;
-function check(ok, reason) {
-  if (!ok) throw Error(reason);
-}
-function confined(tenant, value) {
-  check(!excluded.test(value), 'Excluded marker');
-  for (const other of customers.filter(c => c !== tenant)) {
-    check(!value.includes(other) && !value.includes(expected(other))
-      && !value.includes('actor-' + other.slice(-2)), 'Foreign customer marker');
-  }
-  if (tenant !== 'load-01') {
-    check(!/approved_mysql_49|enrolled-orders|mysql-load-01/.test(value), 'Foreign collector marker');
-  }
-}
-async function request(url, status, tenant, headers, payload) {
-  const response = await fetch(url, {method: payload ? 'POST' : 'GET', headers,
-    body: payload && JSON.stringify(payload), signal:AbortSignal.timeout(15000), redirect:'error'});
-  const body = await response.text();
-  requests++;
-  check(response.status === status, 'HTTP ' + response.status + ' instead of ' + status + ' at ' + new URL(url).pathname);
-  confined(tenant, body + JSON.stringify([...response.headers]));
-  check(!/changed-54|source-probe/.test(body), 'Quarantine leaked through HTTP');
-  if (status >= 400) check(!/marker-0|load-0|actor-0|shared-49|ordinary-54|enrolled-orders/.test(body), 'Denied response disclosed data');
-  return body;
-}
 
 async function send(first) {
   if (first) writeFileSync(when, new Date().toISOString(), {flag:'wx'});
@@ -72,7 +43,6 @@ async function send(first) {
 async function api() {
   const refs = JSON.parse(readFileSync(refsFile, 'utf8'));
   const alerts = new Map();
-  const bearer = (t, role='auditors') => ({Authorization:'Bearer ' + token(t, ['customer-' + role])});
   for (const t of customers) {
     const owned = refs.canonical.filter(row => row.customer === t);
     const original = owned.find(row => row.id === 'shared-49');
@@ -99,13 +69,20 @@ async function api() {
     check(alert.alert.event.resource === expected(t) && alert.context.sourceId === source, 'Alert source or event mismatch');
     await request(gateway + '/reports/soc2?format=csv', 403, t, bearer(t));
     const csv = await request(gateway + '/reports/soc2?format=csv', 200, t, bearer(t,'analysts'));
-    const [header, ...rows] = csv.trimEnd().split('\r\n');
-    check(header.endsWith(',source_id') && rows.some(row => row.includes(',shared-49,')
+    const {coverage, rows} = readReport(csv);
+    // The changed versions were accepted and are not in the report
+    const conflicts = t === 'load-01' ? 3 : 2;
+    check(coverage.coverage_status === 'INCOMPLETE' && coverage.conflicts === String(conflicts)
+      && ['pending', 'lost', 'set_aside', 'set_aside_undated', 'conflicts_undated'].every(name => coverage[name] === '0'),
+      'CSV does not say what is left out');
+    check(rows.some(row => row.includes(',shared-49,')
       && row.includes(',' + expected(t) + ',') && row.endsWith(',' + source)), 'CSV source or event mismatch');
     await request(gateway + '/reports/soc2?format=text', 403, t, bearer(t));
     const text = await request(gateway + '/reports/soc2?format=text', 200, t, bearer(t,'analysts'));
     const lines = text.split('\n');
     check(rows.length === owned.length && text.endsWith('END OF REPORT, ' + owned.length + ' events\n')
+      && text.includes('\nCoverage: INCOMPLETE\nEND OF REPORT')
+      && text.includes('\nLeft out because another event has the same ID: ' + conflicts + '\n')
       && lines.filter(line => line.includes(' | source=')).length === owned.length, 'Incomplete report');
     for (const row of owned) {
       check(rows.filter(line => line.includes(',' + row.id + ',' + row.type + ',' + row.action + ',')
@@ -130,7 +107,7 @@ async function api() {
       await request(gateway + '/alert-rules/rule-' + t, 404, other, bearer(other));
     }
   }
-  console.log('Direct API passed. ' + requests + ' checks, all six ordered customer pairs.');
+  console.log('Direct API passed. ' + requests() + ' checks, all six ordered customer pairs.');
 }
 
 function version(e) {

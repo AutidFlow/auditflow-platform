@@ -9,6 +9,7 @@ import com.auditflow.ingestion.intake.RefusedException.Reason;
 import com.auditflow.ingestion.intake.Submission.Unreadable;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validator;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -31,7 +32,8 @@ import java.util.stream.Collectors;
  * <p>Each event gets its own answer: one that breaks a rule is handed back
  * with the reason, and the others are stored. Three things refuse the
  * request as a whole: an event that claims another tenant, a tenant over its
- * rate, and Kafka not having acknowledged everything.
+ * rate, and Kafka not having acknowledged everything or the ledger not having
+ * it on record.
  */
 @Component
 public class EventIntake {
@@ -55,13 +57,15 @@ public class EventIntake {
     private final Duration maxAge;
     private final TokenBucketLimiter eventRate;
     private final Optional<KafkaBacklog> backlog;
+    private final Optional<AcceptedLedger> ledger;
 
     EventIntake(Validator validator, EventPublisher publisher,
                 @Value("${audit.ingestion.max-age:400d}") Duration maxAge,
                 @Value("${audit.ingestion.tenant-rate-limit.events-per-second:2000}") double eventsPerSecond,
                 @Value("${audit.ingestion.tenant-rate-limit.burst:20000}") long burst,
-                Optional<KafkaBacklog> backlog) {
+                Optional<KafkaBacklog> backlog, Optional<AcceptedLedger> ledger) {
         this.backlog = backlog;
+        this.ledger = ledger;
         this.validator = validator;
         this.publisher = publisher;
         this.maxAge = maxAge;
@@ -72,18 +76,20 @@ public class EventIntake {
      * In-process callers have no HTTP body occupying the shared buffer pool.
      */
     Receipt accept(Source source, List<? extends Submission> submissions) {
-        return accept(source, submissions, 1);
+        return accept(source, submissions, 1, null);
     }
 
     /**
      * Takes in the events of one request. When this returns, Kafka has every
-     * event the receipt does not list as rejected.
+     * event the receipt does not list as rejected, and the ledger says whose they are.
      *
      * @param permits request body capacity still held during a possible partition wait
+     * @param credential what proved the source, or null in open mode
      * @throws RefusedException when the request is refused as a whole. Sending all of it again
      *                          is safe whatever had been stored by then: an event id counts once
      */
-    public Receipt accept(Source source, List<? extends Submission> submissions, int permits) {
+    public Receipt accept(Source source, List<? extends Submission> submissions, int permits,
+                          @Nullable String credential) {
         Instant now = Instant.now();
         List<AuditEvent> events = new ArrayList<>(submissions.size());
         List<Rejection> rejected = new ArrayList<>();
@@ -112,13 +118,24 @@ public class EventIntake {
                     "too many events; try again in 1 s");
         }
         try {
-            if (!publisher.append(events)) {
+            if (!store(events, credential)) {
                 throw RefusedException.notStored(submissions.size(), "the events could not be stored; send the request again");
             }
         } finally {
             backlog.ifPresent(guard -> guard.finished(sizes));
         }
         return new Receipt(events.size(), rejected);
+    }
+
+    private boolean store(List<AuditEvent> events, @Nullable String credential) {
+        if (events.isEmpty() || ledger.isEmpty()) {
+            return publisher.append(events).isPresent();
+        }
+        // Read before sending, and again before the entry is made. If the topic is replaced in
+        // between, nobody can say which of the two has the events, and both count from 0.
+        String topicId = ledger.get().topicId();
+        return topicId != null && publisher.append(events)
+                .filter(batches -> ledger.get().record(credential, topicId, batches)).isPresent();
     }
 
     /**

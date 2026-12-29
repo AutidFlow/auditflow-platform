@@ -1,7 +1,7 @@
 import { fireEvent, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ANALYST, AUDITOR, COGNITO_CONFIG, OPERATOR, RESISTANCE, STATS, callsTo, headersOf, jsonResponse, renderApp } from './helpers';
+import { ANALYST, AUDITOR, COGNITO_CONFIG, COVERED, OPERATOR, RESISTANCE, STATS, callsTo, headersOf, jsonResponse, renderApp } from './helpers';
 
 const visitor = { ...ANALYST, customerId: 'helios-payments', customerName: 'Helios Payments' };
 const auditor = { ...AUDITOR, customerId: visitor.customerId, customerName: visitor.customerName };
@@ -92,7 +92,7 @@ describe('password-protected synthetic demo', () => {
         customerId: auditor.customerId, ruleId: 'r-1', name: 'Exports', enabled: true, notificationChannels: [],
       }]),
       'GET /auditor/api/v1/reports': () => jsonResponse([{ id: 'SOC2', title: 'SOC 2', controls: [] }]),
-      'GET /auditor/api/v1/reports/SOC2/summary': () => jsonResponse({ events: 0, title: 'SOC 2', controls: [] }),
+      'GET /auditor/api/v1/reports/SOC2/summary': () => jsonResponse({ events: 0, title: 'SOC 2', controls: [], coverage: COVERED }),
       'GET /auditor/api/v1/audit-logs': () => jsonResponse([]),
     }, { browser: true });
     expect(await screen.findByRole('table', { name: 'Alert rules' })).toHaveTextContent('Exports');
@@ -137,7 +137,7 @@ describe('password-protected synthetic demo', () => {
     const user = userEvent.setup();
     const { fetchMock } = renderApp('/reports?framework=SOC2&next=//example.test#details', {
       'GET /api/v1/me': () => jsonResponse(visitor),
-      'GET /api/v1/reports/SOC2/summary': () => jsonResponse({ events: 0, title: 'SOC 2', controls: [] }),
+      'GET /api/v1/reports/SOC2/summary': () => jsonResponse({ events: 0, title: 'SOC 2', controls: [], coverage: COVERED }),
       'GET /api/v1/reports/SOC2': () => jsonResponse({ message: 'Export unavailable' }, 503),
     }, { me: OPERATOR });
     await screen.findByRole('table', { name: 'By control' });

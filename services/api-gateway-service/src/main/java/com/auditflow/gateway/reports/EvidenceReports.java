@@ -3,6 +3,7 @@ package com.auditflow.gateway.reports;
 import com.auditflow.common.controls.ControlCatalogue.Control;
 import com.auditflow.common.controls.ControlCatalogue.Framework;
 import com.auditflow.common.model.ComplianceControl;
+import com.auditflow.gateway.api.ReportCoverage;
 import com.auditflow.gateway.api.ReportSummary;
 import com.auditflow.gateway.api.ReportSummary.ControlCount;
 import com.auditflow.gateway.data.AccessLog;
@@ -27,6 +28,7 @@ import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -37,8 +39,9 @@ import java.util.Map;
  *
  * <p>A report can be any length. It is written while it is read, a
  * thousand events at a time, so ten events and ten million take the same
- * memory. The numbers at the top and the lines below come from one
- * snapshot and agree even while events keep arriving.
+ * memory. The numbers and the coverage at the top and the lines below come
+ * from one snapshot and agree even while events keep arriving. If they do
+ * not, the report breaks off instead of ending.
  *
  * <p>Each line names the object in the evidence bucket that holds the
  * original and the SHA-256 of the event's own line in it. The bucket is
@@ -64,35 +67,40 @@ public class EvidenceReports {
 
     /** The numbers at the top of the report, without the report. */
     public ReportSummary summary(String customerId, Framework framework, Instant from, Instant to) {
-        return tenant.read(customerId, jdbc -> summarise(jdbc, customerId, framework, from, to));
+        return heavy.lookUp(customerId, () -> tenant.read(customerId, jdbc -> summarise(jdbc, customerId, framework, from, to)));
     }
 
     /**
-     * Writes the report and leaves {@code out} open. Recorded in the
-     * customer's access log first.
+     * Writes the report to what {@code destination} opens, and leaves that
+     * open. Recorded in the customer's access log first.
      *
-     * @throws IOException when {@code out} does; the report is then incomplete, as it
-     *                     is after any other exception
+     * @throws IOException when the destination does; the report is then cut short, as it
+     *                     is after any other exception, and does not have its end
      */
-    public void write(String customerId, Framework framework, Instant from, Instant to, Format format, OutputStream out)
-            throws IOException {
-        Writer writer = new BufferedWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8), 32 * 1024);
+    public void write(String customerId, Framework framework, Instant from, Instant to, Format format,
+                      Destination destination) throws IOException {
         try {
             heavy.run(customerId, "a report", () -> {
                 accessLog.downloaded(customerId, framework.id(),
                         Map.of("from", from.toString(), "to", to.toString(), "format", format.name()));
                 return tenant.read(customerId, jdbc -> {
                     ReportSummary summary = summarise(jdbc, customerId, framework, from, to);
-                    Layout layout = format == Format.CSV ? new CsvLayout(writer) : new TextLayout(writer);
                     try {
+                        Writer writer = new BufferedWriter(new OutputStreamWriter(
+                                destination.open(summary.coverage().status()), StandardCharsets.UTF_8), 32 * 1024);
+                        Layout layout = format == Format.CSV ? new CsvLayout(writer) : new TextLayout(writer);
                         layout.start(customerId, framework, summary);
-                        long events = lines(jdbc, customerId, framework, from, to, layout);
+                        Map<String, Long> byControl = new HashMap<>();
+                        long events = lines(jdbc, customerId, framework, from, to, layout, byControl);
+                        summary.controls().forEach(control -> byControl.merge(control.id(), -control.events(), Long::sum));
+                        long disagree = byControl.values().stream().filter(difference -> difference != 0).count();
+                        if (events != summary.events() || disagree > 0) {
+                            log.error("{} report for {} from {} to {}: {} events, but the counts say {}; controls that disagree: {}",
+                                    framework.id(), customerId, from, to, events, summary.events(), disagree);
+                            throw new IllegalStateException("a report's lines disagree with its totals");
+                        }
                         layout.end(events);
                         writer.flush();
-                        if (events != summary.events()) {
-                            log.error("{} report for {} from {} to {}: {} events, but the counts say {}",
-                                    framework.id(), customerId, from, to, events, summary.events());
-                        }
                     } catch (IOException e) {
                         throw new UncheckedIOException(e);
                     }
@@ -104,8 +112,9 @@ public class EvidenceReports {
         }
     }
 
+    /** Adds what it writes to {@code byControl}, the way {@code audit_event_dimensions()} counts it. */
     private static long lines(JdbcOperations jdbc, String customerId, Framework framework, Instant from, Instant to,
-                              Layout layout) {
+                              Layout layout, Map<String, Long> byControl) {
         // "SOC2:CC6.1,HIPAA:164.312(d)": a framework is at the start or after a comma
         Long events = jdbc.query(TenantJdbc.cursor("""
                         SELECT occurred_at, event_id, event_type, action, user_id, resource, ip_address,
@@ -118,7 +127,15 @@ public class EvidenceReports {
                         framework.id() + ":%", "%," + framework.id() + ":%"),
                 (ResultSetExtractor<Long>) rs -> {
                     long n = 0;
+                    String prefix = framework.id() + ":";
                     while (rs.next()) {
+                        // unlike the line, the counter takes repeated and malformed references as they are
+                        for (String reference : rs.getString("controls").split(",")) {
+                            String control = reference.trim();
+                            if (control.startsWith(prefix)) {
+                                byControl.merge(control.substring(prefix.length()), 1L, Long::sum);
+                            }
+                        }
                         List<String> controls = ComplianceControl.split(rs.getString("controls")).stream()
                                 .filter(control -> control.framework().equals(framework.id()))
                                 .map(ComplianceControl::controlId).distinct().toList();
@@ -151,7 +168,8 @@ public class EvidenceReports {
         byControl.forEach((id, events) -> controls.add(new ControlCount(id, null, events)));
         return new ReportSummary(framework.id(), framework.title(), from, to,
                 byRisk.values().stream().mapToLong(Long::longValue).sum(),
-                controls, byRisk, of(framework, counts.by(Dimension.FRAMEWORK_TYPE)));
+                controls, byRisk, of(framework, counts.by(Dimension.FRAMEWORK_TYPE)),
+                Coverage.of(jdbc, customerId, from, to));
     }
 
     /** From {@code SOC2:HIGH -> 3, HIPAA:HIGH -> 2} to {@code HIGH -> 3}. */
@@ -169,6 +187,12 @@ public class EvidenceReports {
     record Line(Instant at, String eventId, String type, String action, String user, String resource, String ipAddress,
                 String risk, boolean anomalous, List<String> controls, String evidenceKey, String evidenceSha256,
                 String sourceId) {
+    }
+
+    /** Where a report goes. Its name can depend on what the report is able to claim. */
+    public interface Destination {
+
+        OutputStream open(ReportCoverage.Status coverage) throws IOException;
     }
 
     /** One way of putting a report on paper. */

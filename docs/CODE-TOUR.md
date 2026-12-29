@@ -14,7 +14,10 @@ before connecting customer systems.
 Open [the ingestion filters](../services/ingestion-service/src/main/java/com/auditflow/ingestion/security)
 and follow a `POST /api/v1/events`.
 
-1. `SecurityConfig` installs the shared IP rate limiter ahead of `IngestTokenFilter`.
+1. `RequestThreads` limits how many threads one customer and refused bodies can keep.
+   `PolledHealth` answers the health probes without asking Kafka or the database each time.
+   `SecurityConfig` installs the shared IP rate limiter ahead of `IngestTokenFilter`.
+   Both cover the API paths of `RequestPaths.isApi`. No token is looked up elsewhere.
    `EnrollmentRegistry` checks the primary for a current customer and source
    binding. Only an explicit synthetic local profile uses `TenantTokens`.
 2. [EventIngestionController](../services/ingestion-service/src/main/java/com/auditflow/ingestion/api/EventIngestionController.java)
@@ -31,10 +34,13 @@ and follow a `POST /api/v1/events`.
    The [fresh-broker configuration](../docker/throughput.yml) trades
    smaller per-partition budgets for more partitions and faster feedback.
    It retains the same aggregate target and a separate per-customer quota.
-4. `EventPublisher` waits for Kafka. A single valid event gets 202. A batch
-   gets 200 with an accepted count and indexed rejections. A source must
-   inspect that receipt. On 429 or 503, retry with the original IDs and
+4. `EventPublisher` waits for Kafka. Then `AcceptedLedger` puts the positions
+   on record for this customer, so that a report can wait for them. Only after
+   both does a single valid event get 202, or a batch 200 with an accepted count
+   and indexed rejections. A source must inspect that receipt. On 429 or 503, retry with the original IDs and
    timestamps. An acknowledgement can be lost after Kafka has stored a record.
+   Without the ID of the raw topic, which `AcceptedLedger` reads every second,
+   intake accepts nothing.
 
 Read `IngestionApiTest`, `AcceptedEventsCanBeStoredTest`, `KafkaOutageTest`
 and [KafkaConnection](../shared/common-lib/src/main/java/com/auditflow/common/kafka/KafkaConnection.java).
@@ -83,7 +89,19 @@ hour before expanding dimensions. User and resource counts remain daily.
 A failed batch can be retried in smaller groups to isolate one bad event.
 A partial success can leave the same event in two evidence objects. The
 database row points to one. After retries, the listener's error handler
-routes failed records to `audit-events.DLT`. Monitor that topic separately.
+sets a failed record aside: a dead letter on `audit-events.DLT` and a receipt
+in `set_aside_events`. During a database outage it holds the offset instead.
+`Replay` puts one customer's dead letters back, for enrichment or alerting.
+
+`ProcessingProgress` stores how far each raw partition is complete, in the
+transaction that stores the events, and resumes from there.
+`ProcessingConfirmer` gives operators the time through which everything accepted
+is accounted for, and sweeps settled entries from the ledger. `RawTopic` knows
+the ID of the topic, and nothing is stored from another one of the same name.
+It also asks the broker whether its log still holds what was stored. Reports
+wait for that answer.
+See [resuming from storage](PUBLICATION.md#resuming-from-storage)
+and `ProcessingRecoveryIntegrationTest`.
 
 Read `RiskTableTest`, `ControlCatalogueTest`, `EvidenceBatchTest`,
 `AuroraWriterAdapterIntegrationTest` and `EnrichmentPipelineIntegrationTest`.
@@ -103,7 +121,7 @@ limits and unavailable expressions.
 
 [EnrichedEventListener](../services/alerting-service/src/main/java/com/auditflow/alerting/recording/EnrichedEventListener.java)
 records matches through `AlertOutbox`. The tenant, rule and event determine
-the alert ID. `Match` checks the event and rule owner. V7 checks ownership
+the alert ID. `Match` checks the event and rule owner. A trigger from V19 checks ownership
 again in Postgres. V17 requires a matching canonical digest and records
 the original evidence reference. History retains the rule name and configured channels
 even after rule deletion. A match during the cooldown can be `SUPPRESSED`.
@@ -140,16 +158,85 @@ Add a new migration for any change to an applied version.
 
 | Question | Where to look |
 | --- | --- |
-| What happened just before this event? | `AuditLogRepository` and `Query.olderThan` order by time and ID. Event, alert and access-log lists use the last ID as a cursor. |
+| What happened just before this event? | `AuditLogRepository` and `Query.olderThan` order by time and ID, as the indexes do. So a page reads only its own rows, also among many events of one instant. Event, alert and access-log lists use the last ID as a cursor. |
 | Why was that alert raised? | `AlertHistoryRepository` joins the source event by tenant, event ID, evidence key and digest. Alerts can outlive purged events. |
 | Did the rule change? | `AlertRuleRepository` writes the change and the access entry in one transaction. `RuleDryRun` limits evaluation and returns a completeness flag. |
 | How busy was this period? | `StatsRepository` combines alerts and `EventCounts`. V3 triggers maintain hourly and daily counters. Partial buckets use actual events. |
-| Which events support this report? | `reports/EvidenceReports` reads one database snapshot and streams text or CSV through a cursor. `HeavyWork` bounds concurrent downloads and dry runs. |
+| Which events support this report? | `reports/EvidenceReports` reads one database snapshot and streams text or CSV through a cursor. A download whose lines disagree with its totals breaks off. `HeavyWork` bounds concurrent downloads and dry runs, and separately report summaries, statistics and searches that no index serves. |
+| Was the period fully collected? | `reports/Coverage` assesses the coverage ledger in the same snapshot. |
 | What can support staff see? | `OperatorController` and `OperatorRepository` show cross-tenant totals. `AccessLogController` lists actions for one customer. |
 
 Read `CognitoJwtAuthTest`, `RequestScopeTest`, `TenantJdbcTest`,
-`DatabaseAccessTest`, `AccessLogTest`, `EventCountsTest` and
-`ReportControllerTest`. The last one includes an interrupted download.
+`DatabaseAccessTest`, `AccessLogTest`, `EventCountsTest`,
+`ReportCoverageTest` and `ReportControllerTest`. The last one includes an
+interrupted download.
+
+### What a report can prove
+
+Every summary, text file and CSV carries one status for its period.
+
+- **Complete** needs at least one enrolled source, and proven coverage from
+  the start to the end by every source active in the period. Everything
+  that this customer was told is accepted must be stored, with nothing set
+  aside, lost, left out or expired.
+- **Incomplete** means that there is a known reason why activity may be missing,
+  or be listed in another period. It does not prove a loss. The reason can be a
+  gap that touches the period, a record of this customer that was set aside
+  and never stored, an accepted event that was lost, one that is left out
+  because another event has the same ID, a start before the retention horizon,
+  or accepted records that expired, were on a queue that was replaced or could not
+  be read, and that [nobody can assign](SECURITY.md#what-a-loss-tells-other-customers).
+- **Unverified** is everything else. A source that pushes through the API
+  cannot prove continuity. Nor can a source that never started, or was enrolled
+  or retired during the period. An accepted event that is not stored yet
+  leaves its period unverified too. So does a damaged record of this customer
+  without a known time that arrived after the period, or up to five minutes
+  before it.
+
+A source counts as active from its enrollment, or from its earliest event if
+that is from before. One that delivers something old makes that old period
+unverified, or needs coverage for it.
+
+A window that ends now is normally unverified, because collection runs a little
+behind. `confirmedThrough` says how far the period is confirmed without a
+break. `pendingCount` and `lostCount` are upper bounds. Intake records
+events in the groups in which they arrived, and a group that reaches into the
+period counts as a whole.
+
+A set-aside record counts as resolved when an event of the same customer, ID and
+content is stored or retired. If it was left out as a conflict, it counts there.
+Content is compared by its digest. Where a digest is missing, as on an event
+from before version 16, the time has to be the same, or before the horizon for
+a retired ID. The receipt of a damaged record names no event, so it never counts
+as resolved. Whose it is comes from the ledger of accepted events and never from
+the key of the record. When two submissions share an ID, the first one is stored
+and the other is in `event_conflicts` only. `conflictCount` says how many
+versions were left out. An exact repetition is not one.
+
+Lists stop at 50 sources, 20 gaps per source and 20 interruptions. The `gaps`
+cell of a CSV has at most 100 gaps over all sources, because a spreadsheet cuts
+a long cell. The text report lists more. The counts
+beside them and the status cover all of them. The text report states the
+coverage before the lines and the status again at the end.
+
+The first data line of a CSV is about the period and the rest are events. The
+column `record` says `coverage` or `event`, so a period without events has one line.
+
+| Columns | `coverage` line | `event` lines |
+| --- | --- | --- |
+| `occurred_at` to `source_id` | Empty | The event |
+| `coverage_status` | Status of the period | The same |
+| `confirmed_through` | How far the period is confirmed, empty if it is not | Empty |
+| `gap_count`, `gaps` | The number of all gaps, and up to 100 of them with their source, times and reason | Empty |
+| `set_aside`, `set_aside_undated` | Events that could not be processed, and those without a known time that may belong to the period | Empty |
+| `pending`, `lost` | Accepted and not stored yet, and lost, at most | Empty |
+| `conflicts`, `conflicts_undated` | Left out because of a shared ID, and those without a known time that may belong to the period | Empty |
+| `expired_before`, `interruptions` | How far retention reaches in, and what was lost that nobody can assign | Empty |
+
+An incomplete or unverified CSV also says so in its file name. A text report
+says so only in its content.
+
+[The recovery runbooks](RECOVERY.md) cover what makes a period incomplete and what can still be recovered.
 
 ## 5. Follow the browser request
 
@@ -180,12 +267,17 @@ handles SQL before delivery. `IngestionPublisher` posts batches and checks
 the receipt. It quarantines the allowed redacted fields on permanent refusal.
 [Enrollment](SOURCES.md) pins the customer, source and verified server
 identity before the agent can advance its checkpoint.
-After successful handling, the collector commits its position to
-`CheckpointStore`, together with the logins whose outcome has not shown yet.
-Later activity adds a separate `LOGIN_SUCCESS`. A missing checkpoint defaults
-to starting at the current end of the log.
+After successful handling, the collector claims the period it delivered at
+`/api/v1/source/coverage` and then commits its position to `CheckpointStore`,
+together with the logins that later activity can still prove. That adds a
+separate `LOGIN_SUCCESS`.
+`CollectedPage` holds one page of the log and says which period it proves.
+Without a checkpoint it asks there whether this is a first enrollment, which
+starts at the current end of the log by default, or a loss, which replays the
+retained log from 28 hours before the last confirmed time.
+See [coverage](SOURCES.md#coverage).
 
-Read `MySqlGeneralLogCollectorIntegrationTest`, `CheckpointStoreTest`,
+Read `CoverageTest`, `StatementClassifierDifferentialTest`, `MySqlGeneralLogCollectorIntegrationTest`, `CheckpointStoreTest`,
 `SqlRedactorTest` and `IngestionPublisherTest`.
 
 ## 7. Verify the assembled system
@@ -197,6 +289,11 @@ runs a separate Compose project and checks the application images end to end.
 The [build workflow](../.github/workflows/build.yml) also runs Maven and console
 tests. Check skipped-test counts. Testcontainers classes can skip when Docker
 is unavailable.
+
+[The recovery drills](RECOVERY.md) stop a worker, lose a checkpoint, replace a
+source log, set events aside, restore the database, damage two records, let one
+customer's events expire and date a session in another time zone. They compare what senders were
+told with what is stored after each one.
 
 For a larger test, [run the isolated workload](../docker/stress/README.md).
 Follow one shared ID such as `evt-0` through each customer. Compare the

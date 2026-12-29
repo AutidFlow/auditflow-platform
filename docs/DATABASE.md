@@ -20,7 +20,7 @@
    neither cleans nor baselines existing databases. Stop on a checksum
    mismatch, an unversioned schema or any failed migration. Never edit an
    applied version.
-4. Verify the complete migration history through V18 or later. Check counts
+4. Verify the complete migration history through V19 or later. Check counts
    by customer, historical alert ownership and snapshots, stored evidence
    references, prior access receipts and rule history. A pre-enrollment
    event has no asserted source. Preserve that fact. V13 invalidates prior
@@ -40,7 +40,7 @@
    delivery approvals. Keep TLS verification enabled outside disposable
    local tests. Use the public schema and a separate trusted database
    for each environment. The services check their fixed runtime capability,
-   active schema and successful migration history through V18 on each new
+   active schema and successful migration history through V19 on each new
    physical connection and force a first connection before readiness.
    This includes ingestion's private enrollment pool. Only the owner can
    read the migration history. The runtime check returns no migration data.
@@ -55,10 +55,10 @@
 | Capability | Runtime authority |
 | --- | --- |
 | `auditflow_gateway` | Membership check, scoped tenant transactions, platform summaries and support receipts |
-| `auditflow_ingestion` | Resolve a presented source credential |
-| `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications and run retention batches |
-| `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references and publication receipts |
-| `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, read limited event fields |
+| `auditflow_ingestion` | Resolve a presented source credential. For the source it proves, read and extend coverage and record what was accepted |
+| `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications, record processing progress, attribute damaged records to whoever they were accepted from, note for everybody what nobody can assign, settle accepted events or mark them lost, record set-aside events and run retention batches |
+| `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references, publication receipts, coverage and set-aside records |
+| `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, record set-aside events, read limited event fields |
 | `auditflow_guest` | Isolated synthetic snapshot only, pinned customer, no platform functions or rule changes |
 
 The gateway enters `auditflow_tenant` for the lifetime of a customer
@@ -155,6 +155,123 @@ historical reference is backfilled. Compare previous receipts, references
 and counts before restarting. Include the new receipts in backups and
 retention planning. Follow [upload recovery](PUBLICATION.md#interruptions)
 for any occupied key without proof.
+
+## Coverage and recovery records
+
+V19 adds the records that let a report say what it can prove. In existing rows it
+only fills in `earliest_event_at`, and it makes no claim about earlier periods. With no coverage
+recorded, they are unverified. The code tour lists
+[how a report uses them](CODE-TOUR.md#what-a-report-can-prove).
+
+### What V19 locks
+
+V19 is one transaction, so every lock lasts until its end.
+
+1. It first builds four indexes on `audit_events` and `alert_history` that end with the ID,
+   so that a list reads only its page even if all events have the same time. Nobody can write
+   to these tables from then on. Reading goes on. This takes most of the time: 7 and 11 seconds
+   in two runs with 2,000,000 events (740 MB) and 1,000,000 alerts, on PostgreSQL 16 on one laptop. It grows a
+   little faster than the tables. Measure it on a copy of realistic size.
+2. Then it changes `ingestion_sources`, `event_conflicts` and `retired_events`. Until the end nobody
+   can read them either, so ingestion cannot check a credential. In this part it reads all events
+   once, to find the earliest of each source (half a second in that measurement).
+3. Last it drops the four indexes that the new ones replace, and the foreign key from alerts
+   to rules with its index. From here to the end nobody can read events, alerts or rules.
+
+It needs free space for the new indexes before the old ones go: about 180 bytes per
+event and per alert with IDs of 36 characters. Events have as many indexes afterwards as
+before and alerts one less, but the new ones hold the ID too. For events they took twice the space of the old ones.
+
+### Tables
+
+- `source_coverage` holds spans per database source. A hole between two spans
+  is a gap, and `opened_because` on the later span says why. Two spans can
+  touch when the lost period cannot be dated. That is still a gap. When a
+  break is dated inside the span before it, `claimed_from` keeps that date and
+  the gap starts there.
+  `record_source_coverage` takes the customer and source from the credential
+  and never from the caller. It decides whether a fresh start is really a
+  lost checkpoint, and opens the first span as `LEDGER_BEHIND` when the claim
+  says that it continues something. Only an active MySQL source can call it.
+  Losses with the same reason whose gaps touch share one span, also with spans
+  of other reasons between them, as long as none of those proves anything.
+  Once a source has added 240 spans within an hour, the latest gap takes in
+  what was proven after it, and a new break joins that gap or adds one span for
+  its own reason. So an hour never adds more than 240 spans and a few for the
+  other reasons.
+- `accepted_batches` is the private ledger of what intake accepted and storage
+  does not have yet. `record_accepted_batch` writes a row after Kafka
+  acknowledged a request and before the source hears of it. It takes the
+  customer from the credential too. No runtime login can read the table. A
+  report asks `outstanding_events` about its customer. It answers only if that
+  is the customer of the transaction, with two counts and a time. The counts are upper bounds,
+  because a batch that reaches into the period counts as a whole. Enrichment
+  removes settled rows with `settle_accepted_batches`. Rows marked `lost`
+  stay, and so does the disclosure. A row marked `disputed` claims a position
+  that another row claims too, or a damaged record that is or may be another customer's, or came long after its receipt. It stays until
+  [somebody has decided](RECOVERY.md#damaged-records). The owner does that with
+  `give_disputed_record`, which settles the claim. If the record is damaged, that moves the receipt and keeps the event of whoever had it as lost. All other claims on the position become lost too.
+- `alert_history.rule_id` stays when the rule is deleted. Taking it off every alert of a rule, as
+  before V19, could take longer than any request may, and alerting waited for it. There is no foreign key any more. A trigger
+  refuses an alert with the rule of another customer, and every query looks up a rule
+  by its customer and ID. The API leaves out the ID of a deleted rule. Alerts of
+  rules that were deleted before V19 have none.
+- `ledger_starts` has the first position on record in each partition of a raw
+  topic. From there on `accepted_batches` names everybody who lost something, and
+  a position without a row is stored, or was accepted from nobody, or intake is about to
+  write the row. Before that it can be anybody's, even if there is a row: a restore can have forgotten another one.
+  Only a row for a record from the minute in which the ledger began (`begun_at`) counts there.
+  The first entry of a partition sets it, and no later one lowers it. Only
+  `accept_lost_log` does, if the ledger was already kept when the log was lost.
+  `passed` says that storage has got that far.
+  No runtime login can read it. After a restore the owner empties it with
+  [`forget_ledger()`](RECOVERY.md#5-database-lost-restore-from-a-backup).
+- `ingestion_sources.earliest_event_at` is the time of the earliest event that
+  a source delivered from before its enrollment. The source counts as active
+  from then on. V19 fills it from the stored events. After a restore
+  `refresh_earliest_events()` does so again, also from conflicts, from the ledger with its losses and
+  from the receipts of events that were set aside and may be replayed later.
+- `processing_progress` and `processing_confirmed` say how far the raw topic
+  is stored, and under which topic ID. `verified_at` is when the broker's log was
+  last found to hold all of that. An accepted event counts as stored only if
+  that is later than its entry in the ledger. `broken_at` is set when the log
+  turned out to be another one, until [the owner accepts the
+  loss](PUBLICATION.md#a-raw-topic-that-lost-its-log). Without that, positions only move forward. The confirmed
+  time is for operators. Customers cannot read it, because it moves with
+  everybody's traffic. If the raw topic was replaced, [the owner has to accept
+  the new one](PUBLICATION.md#a-recreated-raw-topic).
+- `processing_interruptions` and `retention_horizon` record what expired,
+  was on a topic that was replaced or could not be read, if the ledger cannot say
+  whose it was, and how far retention has reached. They describe the deployment and name no customer. An interruption
+  ends with a UTC day, so that its time says nothing about anybody's traffic,
+  and it has no start. A late delivery can carry events of any age, so no
+  period that begins before that midnight, or right at it, is complete.
+- `event_conflicts.occurred_at` is the time of a submission that lost its ID to
+  another version. It makes that period incomplete. Rows from before V19 have
+  no time, and leave the periods they can belong to unverified. `source_sha256`
+  is the digest of what the source said, as in `audit_events`.
+- `set_aside_events` holds one receipt per record and consumer that gave up on
+  it, with no payload. A damaged record gets the customer that the ledger has
+  for its position, if that entry was made before the receipt or up to a
+  minute after it and no other customer claims the position. Otherwise
+  `customer_id` is null. The key of the record is never used. The receipt of a readable event
+  has its `source_sha256`. It counts as resolved when that content is stored,
+  retired or recorded as a conflict.
+  Its position includes the ID of the topic and, for enrichment, the time at
+  which the owner accepted the loss of that log, because either can give the same
+  position to another record.
+  Only those of enrichment count in a report, because an event that alerting
+  gave up on is stored. Only the owner can see one without a customer, and [it is an alarm](RECOVERY.md#damaged-records):
+  `SELECT count(*) FROM set_aside_events WHERE customer_id IS NULL`.
+
+Row policies now apply to `ingestion_sources`, so that customers can read
+their own source IDs, kinds and enrollment dates. If the provisioning login
+does not own that table, give it a policy of its own before the upgrade
+reopens provisioning. Without one it sees no sources and cannot enroll any.
+
+Include these tables in backups with the events they describe. Never restore
+them separately. A newer position would hide events that the older copy lost.
+A dump contains no roles. Follow [the restore runbook](RECOVERY.md#5-database-lost-restore-from-a-backup).
 
 ## Local Docker
 

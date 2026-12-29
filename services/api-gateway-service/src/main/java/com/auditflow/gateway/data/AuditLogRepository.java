@@ -29,6 +29,14 @@ public class AuditLogRepository {
         public static AuditLogFilter window(Instant from, Instant to) {
             return new AuditLogFilter(null, null, null, null, null, from, to);
         }
+
+        /**
+         * Indexes find a person and a period. For the rest every event is read until enough match,
+         * also in the one of serious events: they may all be HIGH when CRITICAL is asked for.
+         */
+        boolean indexed() {
+            return eventType == null && riskLevel == null && anomalous == null && q == null;
+        }
     }
 
     public record RecordedEvent(AuditLogRow row, EventContext context) {
@@ -59,9 +67,11 @@ public class AuditLogRepository {
     };
 
     private final TenantJdbc tenant;
+    private final HeavyWork heavy;
 
-    public AuditLogRepository(TenantJdbc tenant) {
+    public AuditLogRepository(TenantJdbc tenant, HeavyWork heavy) {
         this.tenant = tenant;
+        this.heavy = heavy;
     }
 
     /**
@@ -72,26 +82,33 @@ public class AuditLogRepository {
      *                  not there (any more) has nothing after it.
      */
     public List<AuditLogRow> find(String customerId, AuditLogFilter filter, String olderThan, int limit) {
+        return filter.indexed() ? list(customerId, filter, olderThan, limit)
+                : heavy.lookUp(customerId, () -> list(customerId, filter, olderThan, limit));
+    }
+
+    private List<AuditLogRow> list(String customerId, AuditLogFilter filter, String olderThan, int limit) {
         return tenant.read(customerId, jdbc -> {
             Query query = new Query("SELECT " + ROW_COLUMNS + " FROM audit_events WHERE customer_id = ?", customerId)
                     .and("event_type = ?", filter.eventType())
                     .and("risk_level = ?", filter.riskLevel())
                     .and("user_id = ?", filter.userId())
                     .and("anomalous = ?", filter.anomalous())
-                    .and("occurred_at >= ?", filter.from())
-                    .and("occurred_at < ?", filter.to());
+                    .and("occurred_at >= ?", filter.from());
             if (filter.q() != null) {
                 query.add(" AND (resource ILIKE ? OR action ILIKE ?)", containing(filter.q()), containing(filter.q()));
             }
-            if (olderThan != null) {
+            if (olderThan == null) {
+                query.and("occurred_at < ?", filter.to());
+            } else {
                 List<Instant> at = jdbc.query("SELECT occurred_at FROM audit_events WHERE customer_id = ? AND event_id = ?",
                         (rs, i) -> rs.getTimestamp(1).toInstant(), customerId, olderThan);
                 if (at.isEmpty()) {
                     return List.of();
                 }
-                query.olderThan("occurred_at", at.get(0), "event_id", olderThan);
+                query.olderThan("occurred_at", at.get(0), "event_id", olderThan, filter.to());
             }
-            return query.add(" ORDER BY occurred_at DESC, event_id DESC LIMIT ?", limit).list(jdbc, ROW);
+            query.add(" ORDER BY occurred_at DESC, event_id DESC LIMIT ?", limit);
+            return filter.indexed() ? query.page(jdbc, ROW) : query.list(jdbc, ROW);
         });
     }
 

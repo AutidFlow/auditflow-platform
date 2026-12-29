@@ -27,6 +27,13 @@ class RequestPathsTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"/api, true", "/api/, true", "/%61pi/v1/me, true", "/api;a=b/v1/me, true",
+            "/apiary, false", "/, false", "//api/v1/me, false", "/actuator/health, false"})
+    void theApiIsWhereCredentialsAreLookedUp(String uri, boolean api) {
+        assertThat(RequestPaths.isApi(RequestPaths.decoded(new MockHttpServletRequest("GET", uri)))).isEqualTo(api);
+    }
+
+    @ParameterizedTest
     @CsvSource({"/app/api/x, /app, /api/x"})
     void theContextPathIsNotPartOfIt(String uri, String contextPath, String decoded) {
         MockHttpServletRequest request = new MockHttpServletRequest("GET", uri);

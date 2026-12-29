@@ -9,6 +9,7 @@ import com.auditflow.common.kafka.KafkaConnection;
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.rules.AlertRuleRows;
 import io.micrometer.core.instrument.MeterRegistry;
+import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
@@ -19,9 +20,12 @@ import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Bean;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
@@ -37,12 +41,18 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.kafka.KafkaContainer;
 
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 
 import static com.auditflow.alerting.testing.TestDatabase.alertsFor;
@@ -65,12 +75,13 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * at the webhook that is theirs (a server that stands in for Slack).
  */
 @Testcontainers(disabledWithoutDocker = true)
-@SpringBootTest(properties = {
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "audit.alerting.rules-refresh=PT0.2S",
         // two seconds of patience with the database, instead of forty
         "audit.alerting.retry.initial-interval=200ms",
         "audit.alerting.retry.max-interval=200ms",
-        "audit.alerting.retry.max-retries=10"
+        "audit.alerting.retry.max-retries=10",
+        "spring.datasource.hikari.connection-timeout=1000"
 })
 @AutoConfigureMockMvc
 @ActiveProfiles("test")
@@ -110,6 +121,8 @@ class AlertingEndToEndTest {
     private RuleBook rules;
     @Autowired
     private MeterRegistry meters;
+    @LocalServerPort
+    private int port;
     @Autowired
     private MockMvc mockMvc;
 
@@ -289,9 +302,15 @@ class AlertingEndToEndTest {
         save(rule("everything", "acme", "slack"));
         awaitRule("acme", "everything");
         double droppedBefore = events("dropped");
+        double unattributed = meters.counter("auditflow.alerting.unattributed").count();
         // ingestion refuses an id this long, so nothing after it has room for one
         AuditEvent tooLong = event("x".repeat(65), "acme").build();
         String wrongTenant = AuditJson.mapper().writeValueAsString(event("misrouted", "globex").build());
+        // What another customer left at the same positions of a topic that had the name before
+        jdbc().update("""
+                INSERT INTO set_aside_events (consumer, topic, topic_id, partition, record_offset, customer_id, event_id, broker_at)
+                SELECT 'alerting', ?, repeat('b', 22), partition, position, 'globex', 'before', now()
+                FROM generate_series(0, 5) partition, generate_series(0, 200) position""", ENRICHED);
 
         publish(savedEvent("first", "acme"));
         publishBytes("acme", "{\"not\": \"an event\"}");
@@ -299,13 +318,50 @@ class AlertingEndToEndTest {
         publish(tooLong);
         publishBytes("acme", wrongTenant);
         publishBytes("acme", null);
+        publishBytes("no key", "{\"not\": \"an event\"}");
         publish(savedEvent("third", "acme"));
 
         await().atMost(Duration.ofSeconds(20)).until(() -> alertsFor("third").size() == 1);
         awaitSent("first");
         assertThat(alertsFor("second")).hasSize(1);
-        assertThat(events("dropped")).isEqualTo(droppedBefore + 4);
-        assertThat(deadLetters("acme", 4)).hasSize(4).containsOnly("{\"replayable\":false}");
+        await().untilAsserted(() -> assertThat(events("dropped")).isEqualTo(droppedBefore + 5));
+        assertThat(meters.counter("auditflow.alerting.unattributed").count()).isEqualTo(unattributed + 4);
+        assertThat(deadLetters("acme", 1)).containsExactly("{\"replayable\":false}");
+        assertThat(deadLetters(null, 4)).containsOnly("{\"replayable\":false}");
+        // Only an event that agrees with its key says whose it is. No receipt names an event it cannot prove, or a customer.
+        assertThat(jdbc().queryForList("""
+                SELECT concat_ws('/', consumer, topic, coalesce(customer_id, '-'), coalesce(event_id, '-'))
+                FROM set_aside_events WHERE topic_id = ? ORDER BY customer_id
+                """, String.class, enrichedTopicId())).containsExactly("alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/-/-",
+                "alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/-/-");
+    }
+
+    private static String enrichedTopicId() throws Exception {
+        try (var admin = Admin.create(new KafkaConnection(KAFKA.getBootstrapServers(), false).adminProperties())) {
+            return admin.describeTopics(List.of(ENRICHED)).allTopicNames().get().get(ENRICHED).topicId().toString();
+        }
+    }
+
+    @Test
+    void anUnavailableDatabaseHoldsTheOffsetHoweverLongItTakes() throws Exception {
+        save(rule("everything", "globex", "slack"));
+        awaitRule("globex", "everything");
+        double droppedBefore = events("dropped");
+        AuditEvent event = savedEvent("held", "globex");
+
+        jdbc().execute("ALTER ROLE sender NOLOGIN");
+        try {
+            jdbc().queryForList("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'sender'");
+            publish(event);
+            // Several times all the retries of an event
+            Thread.sleep(40_000);
+        } finally {
+            jdbc().execute("ALTER ROLE sender LOGIN");
+        }
+
+        await().atMost(Duration.ofSeconds(20)).until(() -> alertsFor("held").size() == 1);
+        assertThat(events("dropped")).isEqualTo(droppedBefore);
+        assertThat(jdbc().queryForObject("SELECT count(*) FROM set_aside_events", Integer.class)).isZero();
     }
 
     @Test
@@ -338,9 +394,15 @@ class AlertingEndToEndTest {
                     AuditJson.mapper().writeValueAsString(event));
         });
 
-        // put back where it came from, it alerts after all
-        publishBytes("globex", deadLetters("globex", 1).get(0));
+        // The replay puts these bytes back where they came from. However often, one person is told once.
+        double before = events("processed");
+        String letter = deadLetters("globex", 1).get(0);
+        publishBytes("globex", letter);
         awaitSent("e1");
+        publishBytes("globex", letter);
+        await().atMost(Duration.ofSeconds(20)).until(() -> events("processed") == before + 2);
+        await().during(Duration.ofMillis(500)).atMost(Duration.ofSeconds(1)).until(() -> GLOBEX.requests().size() == 1);
+        assertThat(alertsFor("e1")).singleElement().satisfies(alert -> assertThat(alert).containsEntry("attempts", 1));
     }
 
     /**
@@ -353,9 +415,35 @@ class AlertingEndToEndTest {
         mockMvc.perform(get("/actuator/health/liveness"))
                 .andExpect(status().isOk())
                 .andExpect(content().json("{\"status\":\"UP\"}", true));
-        mockMvc.perform(get("/actuator/health/readiness"))
+        // It can still tell of an outage in the test before
+        await().untilAsserted(() -> mockMvc.perform(get("/actuator/health/readiness"))
                 .andExpect(status().isOk())
-                .andExpect(content().json("{\"status\":\"UP\"}", true));
+                .andExpect(content().json("{\"status\":\"UP\"}", true)));
+    }
+
+    /** Anybody who reaches the port can send these. Here there is nothing to take but the thread of the next probe. */
+    @ParameterizedTest
+    @CsvSource({"GET, /actuator/health/readiness, application/json", "POST, /actuator, multipart/form-data; boundary=b",
+            "POST, /x, multipart/form-data; boundary=b", "PUT, /x, application/x-www-form-urlencoded"})
+    void bodiesThatNeverEndDoNotKeepTheNextProbeWaiting(String method, String path, String type) throws Exception {
+        List<Socket> open = new ArrayList<>();
+        try {
+            for (int i = 0; i < 300; i++) {
+                Socket socket = new Socket("localhost", port);
+                open.add(socket);
+                socket.getOutputStream().write((method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                        + "Content-Type: " + type + "\r\nContent-Length: 500\r\n\r\n{").getBytes(StandardCharsets.US_ASCII));
+            }
+            Thread.sleep(1_000);
+            var liveness = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/actuator/health/liveness"))
+                    .timeout(Duration.ofSeconds(3)).build();
+            assertThat(HttpClient.newHttpClient().send(liveness, HttpResponse.BodyHandlers.discarding()).statusCode())
+                    .isEqualTo(200);
+        } finally {
+            for (Socket socket : open) {
+                socket.close();
+            }
+        }
     }
 
     private interface Action {
@@ -381,7 +469,7 @@ class AlertingEndToEndTest {
             consumer.subscribe(List.of(DEAD_LETTERS));
             await().atMost(Duration.ofSeconds(20)).until(() -> {
                 for (ConsumerRecord<String, byte[]> record : consumer.poll(Duration.ofMillis(200))) {
-                    if (key.equals(record.key())) {
+                    if (Objects.equals(key, record.key())) {
                         found.add(record.value() == null ? null : new String(record.value(), StandardCharsets.UTF_8));
                     }
                 }

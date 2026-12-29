@@ -26,12 +26,15 @@ import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.system.CapturedOutput;
 import org.springframework.boot.test.system.OutputCaptureExtension;
+import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.SmartLifecycle;
 import org.springframework.context.annotation.Bean;
@@ -52,6 +55,12 @@ import software.amazon.awssdk.core.sync.RequestBody;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.S3Object;
 
+import java.net.Socket;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
@@ -59,6 +68,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -79,7 +89,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * together.
  */
 @Testcontainers(disabledWithoutDocker = true)
-@SpringBootTest(properties = {
+@SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         // seconds, not the production ~40, so the suite stays quick
         "audit.enrichment.retry.initial-interval=50ms",
         "audit.enrichment.retry.max-interval=100ms",
@@ -200,7 +210,7 @@ class EnrichmentPipelineIntegrationTest {
 
         /** As ingestion-service declares it. */
         @Bean
-        NewTopic rawTopic() {
+        NewTopic declaredRawTopic() {
             return KafkaConnection.topic(RAW, 6, Duration.ofDays(1));
         }
 
@@ -227,6 +237,8 @@ class EnrichmentPipelineIntegrationTest {
     private KafkaConnection kafka;
     @Autowired
     private MeterRegistry meters;
+    @LocalServerPort
+    private int port;
     @Autowired
     private MockMvc mockMvc;
     @Autowired
@@ -261,6 +273,8 @@ class EnrichmentPipelineIntegrationTest {
 
         await().untilAsserted(() -> assertThat(enriched()).hasSize(1));
         await().untilAsserted(() -> assertThat(committed(sent)).isGreaterThan(sent.offset()));
+        // The topic was new and nothing in it has expired
+        assertThat(inspector.queryForList("SELECT to_at FROM processing_interruptions WHERE reason = 'RECORDS_EXPIRED'")).isEmpty();
     }
 
     @Test
@@ -464,12 +478,18 @@ class EnrichmentPipelineIntegrationTest {
         }
 
         records.get(250).headers().add("private-header", "private-content".getBytes(StandardCharsets.UTF_8));
-        publish(records);
+        RecordMetadata malformed = publish(records).get(100);
 
         await().untilAsserted(() -> assertThat(enriched()).hasSize(398));
         assertThat(enriched()).extracting(AuditEvent::getEventId).isEqualTo(good);
         assertThat(rows()).containsExactlyInAnyOrderElementsOf(good);
-        List<ConsumerRecord<String, byte[]>> letters = await().until(this::deadLettered, list -> list.size() == 2);
+        await().untilAsserted(() -> assertThat(deadLettered()).hasSize(1));
+        // Its key names the customer, and that proves nothing
+        ConsumerRecord<String, byte[]> nobodys = everythingOn(DEAD, null).stream()
+                .filter(letter -> letter.partition() == malformed.partition()
+                        && ByteBuffer.wrap(letter.headers().lastHeader("kafka_dlt-original-offset").value()).getLong() == malformed.offset())
+                .findFirst().orElseThrow();
+        List<ConsumerRecord<String, byte[]>> letters = List.of(nobodys, deadLettered().get(0));
         assertThat(new String(letters.get(0).value(), StandardCharsets.UTF_8)).isEqualTo("{\"replayable\":false}");
         assertThat(new String(letters.get(1).value(), StandardCharsets.UTF_8))
                 .contains(customer + "-poison", "SELECT doc ?");
@@ -529,6 +549,29 @@ class EnrichmentPipelineIntegrationTest {
         assertThat(meters.get("auditflow.enrichment.events").tag("result", "dead_lettered").counter().count()).isPositive();
     }
 
+    /**
+     * What a source may send can cost more than an ordinary batch, but never
+     * so much that the partition stops: a batch that misses its deadline is
+     * not given up on. Every day is an object of its own.
+     */
+    @Test
+    void theWidestBatchThatIntakeAcceptsLetsTheNextCustomerThrough() {
+        String longest = "\ud83d\ude00".repeat(2000);
+        Instant now = Instant.now();
+        List<ProducerRecord<String, byte[]>> batch = new ArrayList<>(IntStream.range(0, 500).mapToObj(i -> record(0,
+                event(String.valueOf(i)).timestamp(now.minus(Duration.ofDays(i % 399))).query(longest).rawLog(null)
+                        .resource(longest.substring(0, 512)).userAgent(longest.substring(0, 512)).action(longest.substring(0, 128))
+                        .userId(longest.substring(0, 64)).sessionId(longest.substring(0, 64)).build())).toList());
+        String next = customer + "-next";
+        batch.add(record(0, event("next").customerId(next).build()));
+        publish(batch);
+
+        await().untilAsserted(() -> assertThat(jdbc.queryForObject(
+                "SELECT count(*) FROM audit_events WHERE customer_id = ?", Integer.class, next)).isEqualTo(1));
+        assertThat(rows()).hasSize(500);
+        assertThat(deadLettered()).isEmpty();
+    }
+
     @Test
     void anEventThatIsStuckHoldsUpOnlyTheConsumerThatHasIt() throws Exception {
         String other = customer + "-elsewhere";
@@ -586,9 +629,35 @@ class EnrichmentPipelineIntegrationTest {
         mockMvc.perform(get("/actuator/health/liveness"))
                 .andExpect(status().isOk())
                 .andExpect(content().json("{\"status\":\"UP\"}", true));
-        mockMvc.perform(get("/actuator/health/readiness"))
+        // It can still tell of an outage in the test before
+        await().untilAsserted(() -> mockMvc.perform(get("/actuator/health/readiness"))
                 .andExpect(status().isOk())
-                .andExpect(content().json("{\"status\":\"UP\"}", true));
+                .andExpect(content().json("{\"status\":\"UP\"}", true)));
+    }
+
+    /** Anybody who reaches the port can send these. Here there is nothing to take but the thread of the next probe. */
+    @ParameterizedTest
+    @CsvSource({"GET, /actuator/health/readiness, application/json", "POST, /actuator, multipart/form-data; boundary=b",
+            "POST, /x, multipart/form-data; boundary=b", "PUT, /x, application/x-www-form-urlencoded"})
+    void bodiesThatNeverEndDoNotKeepTheNextProbeWaiting(String method, String path, String type) throws Exception {
+        List<Socket> open = new ArrayList<>();
+        try {
+            for (int i = 0; i < 300; i++) {
+                Socket socket = new Socket("localhost", port);
+                open.add(socket);
+                socket.getOutputStream().write((method + " " + path + " HTTP/1.1\r\nHost: localhost\r\n"
+                        + "Content-Type: " + type + "\r\nContent-Length: 500\r\n\r\n{").getBytes(StandardCharsets.US_ASCII));
+            }
+            Thread.sleep(1_000);
+            var liveness = HttpRequest.newBuilder(URI.create("http://localhost:" + port + "/actuator/health/liveness"))
+                    .timeout(Duration.ofSeconds(3)).build();
+            assertThat(HttpClient.newHttpClient().send(liveness, HttpResponse.BodyHandlers.discarding()).statusCode())
+                    .isEqualTo(200);
+        } finally {
+            for (Socket socket : open) {
+                socket.close();
+            }
+        }
     }
 
     private AuditEvent.Builder event(String suffix) {
@@ -663,7 +732,7 @@ class EnrichmentPipelineIntegrationTest {
             while (end.entrySet().stream().anyMatch(entry -> consumer.position(entry.getKey()) < entry.getValue())) {
                 consumer.poll(Duration.ofMillis(200)).forEach(records::add);
             }
-            return records.stream().filter(record -> tenant.equals(record.key())).toList();
+            return records.stream().filter(record -> Objects.equals(tenant, record.key())).toList();
         }
     }
 

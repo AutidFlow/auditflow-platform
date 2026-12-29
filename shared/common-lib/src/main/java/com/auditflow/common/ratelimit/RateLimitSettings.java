@@ -18,13 +18,11 @@ package com.auditflow.common.ratelimit;
  * @param clientIpHeader  header a trusted proxy sets to the real client
  *                        address, or blank to use the socket address.
  *                        Never X-Forwarded-For - see {@link ClientKeyResolver}.
- * @param pathPrefix      only requests under this prefix are limited
  */
 public record RateLimitSettings(
         boolean enabled,
         double requestsPerSecond,
         long burst,
         int maxClients,
-        String clientIpHeader,
-        String pathPrefix) {
+        String clientIpHeader) {
 }

@@ -3,10 +3,12 @@ package com.auditflow.enrichment.adapters;
 import com.auditflow.common.interfaces.DataSink;
 import com.auditflow.common.interfaces.EventProcessor;
 import com.auditflow.common.kafka.KafkaConnection;
+import com.auditflow.common.kafka.KafkaRetries;
 import com.auditflow.common.model.AuditEvent;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import org.apache.kafka.clients.consumer.Consumer;
 import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.springframework.core.annotation.AnnotationAwareOrderComparator;
 import org.springframework.kafka.annotation.KafkaListener;
@@ -22,8 +24,8 @@ import java.util.List;
  * and writes the batch to every {@link DataSink}.
  *
  * <p>Sink order is deliberate and enforced here rather than assumed:
- * evidence to S3, then a transaction for the queryable row and durable
- * publication obligation. An alert must never precede the evidence.
+ * evidence to S3, then a transaction for the queryable row, the durable
+ * publication obligation and the position. An alert must never precede the evidence.
  *
  * <p>Kafka's offset passes an event only when every sink has it. When one
  * does not take a batch, the exception that leaves here names the first
@@ -42,12 +44,27 @@ public class KafkaConsumerAdapter {
     /** Writes that threw, by {@code sink}. */
     public static final String SINK_FAILURES = "auditflow.enrichment.sink.failures";
 
+    /** What storage remembers of the topic. It decides where to go on, not the broker's committed offset. */
+    interface Progress {
+
+        /** @return false if the consumer had to go back, and these records come again later */
+        boolean continues(List<? extends ConsumerRecord<?, ?>> records, Consumer<?, ?> consumer);
+
+        /**
+         * Every one of these is stored, or set aside, and so is everything before them.
+         * Joins the transaction that does it.
+         */
+        void passed(List<? extends ConsumerRecord<?, ?>> records);
+    }
+
     private final List<EventProcessor> processors;
     private final List<DataSink> sinks;
+    private final Progress progress;
     private final MeterRegistry registry;
     private final Counter processed;
 
-    public KafkaConsumerAdapter(List<EventProcessor> processors, List<DataSink> sinks, MeterRegistry registry) {
+    KafkaConsumerAdapter(List<EventProcessor> processors, List<DataSink> sinks, Progress progress, MeterRegistry registry) {
+        this.progress = progress;
         this.registry = registry;
         this.processed = Counter.builder(EVENTS)
                 .description("Events enriched and written to every sink, or dead-lettered")
@@ -65,17 +82,30 @@ public class KafkaConsumerAdapter {
     }
 
     @KafkaListener(topics = "${audit.ingestion.topic}")
-    public void onBatch(List<ConsumerRecord<String, AuditEvent>> records) {
+    void onBatch(List<ConsumerRecord<String, AuditEvent>> records, Consumer<?, ?> consumer) {
+        boolean continues;
+        try {
+            continues = progress.continues(records, consumer);
+        } catch (RuntimeException e) {
+            // Named, or the container would retry and set aside the whole batch
+            throw new BatchListenerFailedException("not started", new KafkaRetries.Held("Position not verified", e), 0);
+        }
+        if (continues) {
+            onBatch(records);
+        }
+    }
+
+    void onBatch(List<ConsumerRecord<String, AuditEvent>> records) {
         List<AuditEvent> events = new ArrayList<>(records.size());
         for (ConsumerRecord<String, AuditEvent> record : records) {
             try {
                 events.add(enrich(KafkaConnection.event(record)));
             } catch (RuntimeException e) {
-                store(events);
+                store(records, events);
                 throw new BatchListenerFailedException("not enriched", e, events.size());
             }
         }
-        store(events);
+        store(records, events);
     }
 
     private AuditEvent enrich(AuditEvent event) {
@@ -93,17 +123,18 @@ public class KafkaConsumerAdapter {
      * find it as well, but at the price of a write per event, and one bad
      * event per batch is something a single customer can arrange.
      */
-    private void store(List<AuditEvent> events) {
+    private void store(List<ConsumerRecord<String, AuditEvent>> records, List<AuditEvent> events) {
         int done = 0;
         int step = events.size();
         while (done < events.size()) {
             List<AuditEvent> next = events.subList(done, Math.min(done + step, events.size()));
             try {
-                writeToEverySink(next);
+                writeToEverySink(next, records.subList(done, done + next.size()));
                 done += next.size();
                 step *= 2;
             } catch (RuntimeException e) {
-                if (next.size() == 1) {
+                // In an outage a second attempt can only leave one more object without an upload receipt
+                if (next.size() == 1 || KafkaRetries.mustHold(e)) {
                     throw new BatchListenerFailedException("not stored", e, done);
                 }
                 step = 1;
@@ -111,7 +142,7 @@ public class KafkaConsumerAdapter {
         }
     }
 
-    private void writeToEverySink(List<AuditEvent> events) {
+    private void writeToEverySink(List<AuditEvent> events, List<? extends ConsumerRecord<?, ?>> records) {
         // A retry may split the batch, changing the content and key of each
         // object. Share evidence only within this attempt.
         EvidenceBatch evidence = null;
@@ -122,7 +153,11 @@ public class KafkaConsumerAdapter {
                     if (evidence == null) {
                         evidence = EvidenceBatch.of(events);
                     }
-                    target.writeEvidence(evidence);
+                    if (sink instanceof StorageSink storage) {
+                        storage.writeEvidence(evidence, () -> progress.passed(records));
+                    } else {
+                        target.writeEvidence(evidence);
+                    }
                 } else {
                     sink.write(events);
                 }

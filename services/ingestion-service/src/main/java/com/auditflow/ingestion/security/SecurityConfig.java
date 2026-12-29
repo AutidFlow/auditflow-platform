@@ -1,11 +1,11 @@
 package com.auditflow.ingestion.security;
 
+import com.auditflow.common.health.PolledHealth;
 import com.auditflow.common.ratelimit.RateLimitFilter;
 import com.auditflow.common.ratelimit.RateLimitSettings;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.health.contributor.Health;
-import org.springframework.boot.health.contributor.HealthIndicator;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -16,7 +16,8 @@ import org.springframework.core.env.Environment;
 /**
  * What a request passes before any controller sees it, in this order: the
  * request limit of its address, then its token. The limit is first so that
- * guessing tokens is limited too.
+ * guessing tokens is limited too. Both are about the API only: elsewhere no
+ * token is looked up.
  */
 @Configuration
 @EnableConfigurationProperties(SecurityConfig.RateLimitProperties.class)
@@ -52,7 +53,7 @@ public class SecurityConfig {
     FilterRegistrationBean<RateLimitFilter> rateLimitFilter(RateLimitProperties limits) {
         FilterRegistrationBean<RateLimitFilter> registration = new FilterRegistrationBean<>(
                 new RateLimitFilter(new RateLimitSettings(limits.enabled(), limits.requestsPerSecond(), limits.burst(),
-                        limits.maxTrackedSources(), limits.clientIpHeader(), "/api/")));
+                        limits.maxTrackedSources(), limits.clientIpHeader())));
         registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);
         return registration;
     }
@@ -87,15 +88,15 @@ public class SecurityConfig {
     }
 
     @Bean
-    HealthIndicator enrollmentHealthIndicator(SourceAuthority authority) {
-        return () -> {
+    PolledHealth enrollmentHealthIndicator(SourceAuthority authority) {
+        return new PolledHealth(() -> {
             try {
                 authority.checkAvailable();
                 return Health.up().build();
             } catch (java.sql.SQLException unavailable) {
                 return Health.down().build();
             }
-        };
+        });
     }
 
     @Bean

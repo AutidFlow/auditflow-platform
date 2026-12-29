@@ -2,44 +2,70 @@ package com.auditflow.ingestion.security;
 
 import com.auditflow.common.model.Identifiers;
 import com.auditflow.common.schema.RuntimeGuard;
+import com.auditflow.ingestion.intake.AcceptedBatch;
 import com.auditflow.ingestion.intake.Source;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.jspecify.annotations.Nullable;
 
+import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Pattern;
 
 /** Check the writable primary on each request. No credential or positive-result cache. */
 final class EnrollmentRegistry implements SourceAuthority {
 
     private static final Pattern TOKEN = Pattern.compile("af1_[a-f0-9]{64}");
+    private static final long MAX_WAIT_MILLIS = 2_000;
     private final HikariDataSource registry;
+    /** A claim can wait for its source. Every request of every customer needs the other pool. */
+    private final HikariDataSource coverage;
+    /** One of the two at a time for all sources of a customer, or its claims keep those of the others waiting. */
+    private final Map<String, Semaphore> turns = new ConcurrentHashMap<>();
 
     EnrollmentRegistry(String url, String user, String password) {
         if (!url.startsWith("jdbc:postgresql:") || user.isBlank() || password.isBlank()) {
             throw new IllegalStateException("PostgreSQL source enrollment requires SPRING_DATASOURCE_URL, "
                     + "SPRING_DATASOURCE_USERNAME and SPRING_DATASOURCE_PASSWORD");
         }
-        HikariConfig config = new HikariConfig();
-        config.setJdbcUrl(url);
-        config.setUsername(user);
-        config.setPassword(password);
-        config.setConnectionTimeout(2_000);
-        config.setValidationTimeout(1_000);
-        config.setMaximumPoolSize(8);
-        config.setMinimumIdle(1);
-        config.addDataSourceProperty("socketTimeout", "3");
-        config.addDataSourceProperty("connectTimeout", "3");
-        config.setConnectionInitSql(RuntimeGuard.INGESTION_CHECK);
-        registry = new HikariDataSource(config);
+        registry = new HikariDataSource(pool(url, user, password, 8));
         try {
             checkAvailable();
         } catch (SQLException unavailable) {
             registry.close();
             throw new IllegalStateException("Cannot verify the source enrollment registry");
         }
+        HikariConfig claims = pool(url, user, password, 2);
+        // It connects with the first claim
+        claims.setMinimumIdle(0);
+        claims.setInitializationFailTimeout(-1);
+        coverage = new HikariDataSource(claims);
+    }
+
+    private static HikariConfig pool(String url, String user, String password, int size) {
+        HikariConfig config = new HikariConfig();
+        config.setJdbcUrl(url);
+        config.setUsername(user);
+        config.setPassword(password);
+        config.setConnectionTimeout(MAX_WAIT_MILLIS);
+        config.setValidationTimeout(1_000);
+        config.setMaximumPoolSize(size);
+        // A claim that waited for a withdrawal has to see it
+        config.setAutoCommit(true);
+        config.setTransactionIsolation("TRANSACTION_READ_COMMITTED");
+        config.setMinimumIdle(1);
+        config.addDataSourceProperty("socketTimeout", "3");
+        config.addDataSourceProperty("connectTimeout", "3");
+        config.setConnectionInitSql(RuntimeGuard.INGESTION_CHECK);
+        return config;
     }
 
     @Override
@@ -79,7 +105,84 @@ final class EnrollmentRegistry implements SourceAuthority {
     }
 
     @Override
+    public @Nullable Instant confirmedThrough(Source source, String credential) throws SQLException {
+        return inTurn(source, () -> {
+            try (var conn = coverage.getConnection();
+                 var query = conn.prepareStatement("SELECT public.source_coverage_state(?)")) {
+                query.setBytes(1, TenantTokens.digest(credential));
+                return time(query);
+            }
+        });
+    }
+
+    @Override
+    public Instant recordCoverage(Source source, String credential, Instant from, Instant to,
+                                  @Nullable String reason) throws SQLException {
+        Instant through = inTurn(source, () -> {
+            try (var conn = coverage.getConnection();
+                 var query = conn.prepareStatement("SELECT public.record_source_coverage(?, ?, ?, ?)")) {
+                query.setBytes(1, TenantTokens.digest(credential));
+                query.setObject(2, from.atOffset(ZoneOffset.UTC));
+                query.setObject(3, to.atOffset(ZoneOffset.UTC));
+                query.setString(4, reason);
+                return time(query);
+            }
+        });
+        if (through == null) {
+            throw new SQLException("No coverage recorded");
+        }
+        return through;
+    }
+
+    private interface Query {
+        @Nullable Instant run() throws SQLException;
+    }
+
+    private @Nullable Instant inTurn(Source source, Query query) throws SQLException {
+        Semaphore turn = turns.computeIfAbsent(source.tenant(), customer -> new Semaphore(1, true));
+        try {
+            if (!turn.tryAcquire(MAX_WAIT_MILLIS, TimeUnit.MILLISECONDS)) {
+                throw new SQLException("Other claims of this customer take too long");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new SQLException("Interrupted");
+        }
+        try {
+            return query.run();
+        } finally {
+            turn.release();
+        }
+    }
+
+    @Override
+    public void recordAccepted(String credential, String topic, String topicId, AcceptedBatch batch) throws SQLException {
+        try (var conn = registry.getConnection();
+             var query = conn.prepareStatement("SELECT public.record_accepted_batch(?, ?, ?, ?, ?, ?, ?)")) {
+            query.setBytes(1, TenantTokens.digest(credential));
+            query.setString(2, topic);
+            query.setString(3, topicId);
+            query.setInt(4, batch.partition());
+            query.setArray(5, conn.createArrayOf("bigint", batch.offsets().toArray()));
+            query.setObject(6, batch.earliest().atOffset(ZoneOffset.UTC));
+            query.setObject(7, batch.latest().atOffset(ZoneOffset.UTC));
+            query.execute();
+        }
+    }
+
+    private static @Nullable Instant time(PreparedStatement query) throws SQLException {
+        try (var row = query.executeQuery()) {
+            if (!row.next()) {
+                throw new SQLException("No answer");
+            }
+            OffsetDateTime at = row.getObject(1, OffsetDateTime.class);
+            return at == null ? null : at.toInstant();
+        }
+    }
+
+    @Override
     public void close() {
+        coverage.close();
         registry.close();
     }
 }

@@ -144,8 +144,9 @@ WHERE h.rule_id IS NOT NULL AND r.rule_id IS NULL;
 Stop the upgrade and investigate any nonzero result. Preserve the original
 records. [V7](../shared/common-lib/src/main/resources/db/migration/V7__alert_rule_ownership.sql)
 validates every live reference by customer and rule together. It fails on a
-mismatch. Deleting a rule clears only the rule ID, preserving the historical
-owner and snapshot. This syntax needs PostgreSQL 15 or later. The local
+mismatch. From V7 to V18, deleting a rule clears only the rule ID, preserving the historical
+owner and snapshot. From [V19](DATABASE.md#tables) on the ID stays too, so do not run this count there: it
+finds the alerts of deleted rules. This syntax needs PostgreSQL 15 or later. The local
 stack uses 16. Plan for the table locks during constraint validation.
 
 ## Data handling and retention
@@ -180,6 +181,13 @@ stack uses 16. Plan for the table locks during constraint validation.
   evidence bytes and digests. Keep historical objects and references intact.
   If a replay no longer matches, withhold it for reconciliation. Never
   attach a different digest to an earlier alert.
+- **Read the coverage before the evidence.** A report without an event does
+  not prove that nothing happened unless its coverage is complete. The status
+  names only the customer's own sources and records. It counts what intake
+  accepted from this customer and storage does not have, and what was left out
+  because another event has the same ID. What the deployment lost is stated to
+  every customer alike, to the UTC day and without saying whose it was. A
+  record that nobody was told about changes no report. A download whose lines disagree with its totals fails.
 - **Treat exports as sensitive.** Reports can include user IDs, resources and
   IP addresses. Restrict download locations and delete copies according to
   the customer's retention policy. Alert messages omit the query, resource,
@@ -235,8 +243,92 @@ needs. Readers receive no signing key and have no evidence volume mounted.
 Monitor consumer lag, dead-letter arrivals, conflicting event IDs, pending publications,
 oldest unsettled publication age, pending
 notifications and failed deliveries. Quotas and concurrency limits apply per
-instance. Size the total database connection budget across replicas. Never
-infer complete delivery from a green liveness probe.
+instance. Size the total database connection budget across replicas. In each
+gateway a customer gets one download, one dry run and two look-ups at a time.
+Look-ups are report summaries, the dashboard's statistics, and lists of events or
+alerts with a filter that no index serves: text, type, risk, anomaly or delivery.
+Lists of events by person and period, of alerts by rule and period, and of access records have no such limit.
+An index has them in the order of the list, down to the ID, so a page reads a few hundred rows
+even if all events of a customer have the same time. All customers together get
+`audit.database.heavy-requests` (4) of the first two and
+`audit.database.look-ups` (4) of the others. The gateway does not start unless
+both together are fewer than `AUDIT_DATABASE_POOL` (10). A customer can replace or delete
+one rule at a time, because that can wait until alerting has recorded a batch. **Rule changes have no limit for all
+customers together.** As many customers as the pool has connections can hold all of them until alerting is done
+or the statement times out, and the others wait. Beyond a limit a request
+gets 429, and the console asks once more after two seconds. The answer is the same
+whether the customer's own limit was reached or the one for all. Only the metric
+`auditflow.gateway.refused` tells them apart, with the tag `limit`. Because the
+limits are fixed, a customer can still draw conclusions from its own 429s. If it has
+nothing under way, others fill all the room at that moment. With the default limits
+they are at least two. If it does have something under way, it can also work out
+roughly how many requests the others have. And it knows whether those are look-ups, or
+downloads and dry runs. It cannot tell who the others are or what they ask for. Never
+infer complete delivery from a green liveness probe. Create alarms for
+`auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed`,
+`auditflow.enrichment.disputed`, `auditflow.enrichment.topic.replaced` and
+`auditflow.enrichment.log.lost`. Each one means that somebody has to act:
+on [a damaged or disputed record](RECOVERY.md#damaged-records),
+[a replaced topic](PUBLICATION.md#a-recreated-raw-topic) or
+[a lost log](PUBLICATION.md#a-raw-topic-that-lost-its-log).
+
+Customers share raw partitions, so a backlog from one of them can delay the
+events of another. A customer whose events wait sees them as not stored yet in
+a report. That says something about the customer's own data only. The time
+through which the deployment has stored everything is closed to customers.
+
+### What a loss tells other customers
+
+Normally nothing. Intake records whose event is at which position before it
+answers, so events that expire, were on a replaced topic or on a log that the
+broker lost, or cannot be read are reported to the customers who sent them. No other
+report changes. For a record that cannot be read, only this ledger names a customer. Its
+key can be damaged too, and is never used.
+
+The exception is a loss that the ledger cannot rule out for anybody. Then every
+customer is told that records may be missing, and no report on a period that begins
+no later than the end of that UTC day is complete. Otherwise one would say complete without proof. This
+happens in four cases:
+
+- Events from before this ledger, or that a restored ledger has forgotten, have
+  expired or were on a replaced topic.
+- A record from before this ledger, that a restored ledger has forgotten, or that
+  was read before the first entry of its partition, [is damaged](RECOVERY.md#damaged-records).
+  So is one that was set aside shortly before the backup that was restored, or that nobody
+  had read by then, also if its receipt names a customer: a claim of another one can be
+  newer than the backup.
+- A topic is [replaced](PUBLICATION.md#a-recreated-raw-topic) and one of its partitions never got an accepted event.
+  Nothing shows since when the ledger covers that partition, so this also
+  happens **without any loss**. It is likely with few customers.
+- The broker [lost the log](PUBLICATION.md#a-raw-topic-that-lost-its-log) of a
+  partition before enrichment had stored anything there that the ledger knows.
+
+Until the owner accepts a lost log, new events only stay pending, and only the
+customers who sent them see that. One loss can stay hidden: that of records which
+enrichment had not reached yet, on a topic that kept its ID. The runbook says
+what to do after one.
+
+The entry names nobody: it has a reason and the end of a UTC day, and no
+customer, count, position or time of arrival. Losses for the same reason on one
+day are one entry. A customer learns that the deployment may have lost something
+by that day, and not whose it was, or how much.
+
+The ledger is as good as the login of intake. A source's credential cannot make
+it reach further back than it did, so it cannot take such an entry away from the
+others. But whoever holds the ingestion login itself decides what the ledger
+says. It can make the first entry of a partition, and it can leave entries out. It can
+also name the position of another customer's record. It learns nothing of the record. If that is damaged, the false
+claim can get the receipt. The true claim then stays pending as
+[disputed](RECOVERY.md#damaged-records) instead of getting lost. A restore forgets every
+claim that is newer than the backup, and with it an open dispute, also one about a record that is not
+damaged. Only the [saved list](RECOVERY.md#5-database-lost-restore-from-a-backup) puts that on record again. For a damaged
+record everybody is told that it may be theirs if it was set aside
+in the last hour before the backup (`forget_ledger()` does that) or is read after the restore, however
+many claims on it are left. A claim is still forgotten in silence if it came more than an hour after the
+receipt, and after the backup. Intake makes a true one within seconds, unless the broker had lost its log and
+gave the position out again. For that the runbook has [a step of its own](RECOVERY.md#5-database-lost-restore-from-a-backup).
+
+### Partitions
 
 Check partition assignments as well as lag. A consumer assigned just one
 partition can report zero lag while five partitions are unattended. On a
@@ -288,6 +380,67 @@ to two seconds in arrival order. Each customer can have one batch waiting.
 Queue limits also reserve request memory for unrelated work. Reservations
 are local to each ingestion process. In-flight sends and other replicas
 can make the measured lag exceed the target.
+
+A body has 20 seconds to arrive (`audit.ingestion.body-timeout`), and ten
+between two pieces of it. An event request that takes longer gets 503. The
+rest of a refused body is still read, so that its sender sees the answer, up to
+8 MB more and for the same 20 seconds.
+
+**A slow client keeps a thread that all customers need.** It can send a body that never
+ends, or not read its answer. `RequestThreads` shares the threads out, in ingestion and
+in the gateway alike. A request counts until its answer has left.
+
+| Threads | Ingestion, 250 | Gateway, 200 |
+| --- | --- | --- |
+| One customer, with all its sources, users and tabs | 125, then 503 | 50, then 429 |
+| One address without an identity, also for the files of the console | not let in | 50, then 429 |
+| All refused bodies that are still arriving, with or without a token | 50, then the connection is closed | 40, then the connection is closed |
+| All customers and addresses together | 175, then 503 | 140, then 429 |
+| Free of all of these, for look-ups, short answers and the health probes | 25 | 20 |
+
+Enrichment and alerting serve nothing but health. The same valve refuses every request with a body there, whatever
+its path, before anything reads it. It closes all but 40 of the connections whose body never ends, and keeps the
+other 160 threads for probes.
+
+So one customer who takes all that it can get leaves the others 50 threads in ingestion and 90
+in the gateway, and refused bodies cannot take any of them. `InFlight` is stricter for events:
+150 for everybody and 112 for one customer, counted in pieces of 64 KB. A service whose
+settings leave the others nothing does not start.
+
+What else can wait in a thread:
+
+- **A health probe waits for nothing.** It is not counted for anybody and gets no 429. A token that comes with
+  it is not looked at, and one with a body gets 400. Liveness needs neither the database nor Kafka. Readiness does, but `PolledHealth`
+  asks them every five seconds, and all requests get its last answer. After 20 seconds without a new one that is `DOWN`.
+- A look-up of a credential or a grant comes before the limits in this table, because only then it is known
+  whose request it is. But it comes after the request limit of its address, however the path is spelled: 200 per second in
+  ingestion after a burst of 500, and 20 in the gateway after a burst of 40. Outside `/api/` no credential is looked up.
+  Ingestion answers 404 there if a token came along and 401 if not. The gateway serves the files of the console without
+  counting them for the request limit, and answers 401 for what is closed, also to somebody who is signed in.
+- That look-up waits for the database, normally for milliseconds. If the database is gone, each
+  takes up to 2 seconds in ingestion and 5 in the gateway, and up to 3 more in ingestion if a
+  connection hangs. **During such an outage** nobody can be served anyway, but about 125
+  requests per second with credentials in ingestion, which one address may send, or 40 with valid tokens in
+  the gateway, which takes two, hold every thread. Liveness then waits for its turn too. Allow for that in the
+  timeout and the number of failures after which a task is replaced.
+- The gateway fetches the signing keys when a token names one that it does not know. Anybody can send such a token. If
+  the identity provider does not answer, a request waits 2 seconds for the fetch of another one, and its own fetch
+  gives up after 1 second without a connection and 2 without data. So it takes 5 seconds at most, and
+  one address holds 40 + 5 × 20 = 140 of the 200 threads at most. Tokens with a key that is cached, for five minutes, do not wait.
+  Finding the address of the provider in DNS has no limit here.
+- A coverage claim counts for its customer. One source has one at a time, so many
+  sources can only fill the share of their customer. Of the two database connections
+  for claims a customer uses one at a time. Its other claims wait up to two seconds and then get 503.
+- A small answer never waits. The connection holds all that it can ask for in one go.
+- Reports, summaries and dry runs have stricter limits of their own, `audit.database.heavy-requests`.
+
+`SlowClientsTest` and `AcceptedLedgerTest` hold these threads through the real services.
+
+**This is left to the load balancer:** how many connections one address opens, how many
+probes it sends per second, and clients with many addresses or many customers together. With slow bodies and answers they can
+fill the 175 or 140 threads. Then others are refused until the slow requests end. Liveness is still answered, so the task
+stays alive. With look-ups that wait they can hold **every** thread, and then liveness waits too: two addresses are
+enough while the identity provider does not answer.
 
 If no sample is available, or the last one is over ten seconds old, intake
 returns 429 for otherwise valid events. Check broker connectivity, group

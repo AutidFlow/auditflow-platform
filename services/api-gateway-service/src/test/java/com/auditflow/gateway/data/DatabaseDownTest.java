@@ -25,13 +25,14 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 /** Start with a verified login, then revoke only this pool's connectivity. */
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
-@TestPropertySource(properties = {"spring.datasource.username=outage", "spring.datasource.hikari.maximum-pool-size=1",
+@TestPropertySource(properties = {"spring.datasource.username=outage", "spring.datasource.hikari.maximum-pool-size=3",
+        "spring.datasource.hikari.minimum-idle=1", "audit.database.heavy-requests=1", "audit.database.look-ups=1",
         "spring.datasource.hikari.connection-timeout=250"})
 class DatabaseDownTest extends DatabaseTest {
 
     @BeforeAll
     void loseDatabase() throws java.sql.SQLException {
-        // NOLOGIN only blocks new connections. Fill the single slot before revoking
+        // NOLOGIN only blocks new connections. Fill the only idle slot before revoking
         // access so a connection already authenticating cannot race the eviction.
         assertThat(serviceJdbc.queryForObject("SELECT session_user", String.class)).isEqualTo("outage");
         jdbc.execute("ALTER ROLE outage NOLOGIN");

@@ -37,9 +37,6 @@ import java.util.Map;
 @Component
 public class RiskTable implements EventProcessor {
 
-    /** The tag that names the row that decided. The console shows it as the reason an event was flagged. */
-    public static final String REASON = "risk.reason";
-
     enum HitPolicy { HIGHEST_RISK }
 
     record Table(HitPolicy hitPolicy, List<Row> rows) {
@@ -91,12 +88,12 @@ public class RiskTable implements EventProcessor {
     public AuditEvent process(AuditEvent event) {
         Map<String, String> tags = new LinkedHashMap<>(event.getTags());
         // Tags come from the source. This one is not its to set.
-        tags.remove(REASON);
+        tags.remove(AuditEvent.RISK_REASON);
         AuditEvent.Builder judged = event.toBuilder().tags(tags);
         for (Rule rule : rules) {
             if (rule.when().test(event)) {
                 Row row = rule.then();
-                tags.put(REASON, row.name());
+                tags.put(AuditEvent.RISK_REASON, row.name());
                 judged.anomalous(event.isAnomalous() || row.anomalous());
                 if (row.risk().compareTo(event.getRiskLevel()) > 0) {
                     judged.riskLevel(row.risk());

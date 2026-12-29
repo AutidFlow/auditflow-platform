@@ -4,6 +4,14 @@ server:
 spring:
   application:
     name: enrichment-service
+  # Both read a body, for as long as it takes, and this port takes none (RequestThreads).
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
+  servlet:
+    multipart:
+      enabled: false
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     consumer:
@@ -53,8 +61,8 @@ audit:
     cloudwatch:
       enabled: false
   health:
-    # One describeCluster round trip per readiness probe, bounded so a
-    # hung broker turns into DOWN, not a hung probe.
+    # One describeCluster round trip every five seconds, however many ask for
+    # readiness, bounded so a hung broker turns into DOWN.
     kafka-timeout: 3s
   ingestion:
     topic: audit-events
@@ -87,6 +95,11 @@ audit:
       multiplier: 2.0
       max-interval: 8s
       max-retries: 8
+    # How often to compare what is stored with the broker's log, to publish the
+    # time through which everything accepted is stored or set aside, for
+    # operators, and to empty the ledger of accepted events behind storage.
+    # A stored event stays pending in reports until the next comparison.
+    confirm-interval: 1s
   storage:
     s3:
       bucket: ${AUDIT_S3_BUCKET:auditflow-events}

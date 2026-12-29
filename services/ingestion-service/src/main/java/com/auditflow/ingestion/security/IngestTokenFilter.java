@@ -31,7 +31,7 @@ public final class IngestTokenFilter extends OncePerRequestFilter {
     /** The {@link Source} of the request. Required by every controller, so one this filter missed fails. */
     public static final String SOURCE_ATTRIBUTE = "auditflow.ingestion.source";
 
-    static final String TOKEN_HEADER = "X-Audit-Token";
+    public static final String TOKEN_HEADER = "X-Audit-Token";
 
     private static final Set<String> PROBES =
             Set.of("/actuator/health", "/actuator/health/liveness", "/actuator/health/readiness");
@@ -51,6 +51,11 @@ public final class IngestTokenFilter extends OncePerRequestFilter {
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response,
                                     FilterChain chain) throws ServletException, IOException {
         var credentials = Collections.list(request.getHeaders(TOKEN_HEADER));
+        if (!credentials.isEmpty() && !RequestPaths.isApi(RequestPaths.decoded(request))) {
+            // Nothing is there for anybody. To look the token up would take a connection that all customers share
+            ApiError.of("not_found", "no such path").send(response, HttpServletResponse.SC_NOT_FOUND);
+            return;
+        }
         Optional<Source> source;
         try {
             source = credentials.size() > 1 ? Optional.empty() : tokens.resolve(request.getHeader(TOKEN_HEADER));

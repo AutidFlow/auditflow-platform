@@ -25,7 +25,8 @@ class CheckpointStoreTest {
     }
 
     private Checkpoint saved(long position) {
-        return new Checkpoint(position, "mysql-" + position, WHEN, new LogState(true, "TABLE", WHEN),
+        return new Checkpoint(position, "mysql-" + position, WHEN, new LogState(true, "TABLE", WHEN, WHEN,
+                new Traces(new Traces.Trace(null, false), new Traces.Trace(WHEN, true))), WHEN,
                 Map.of(42L, new OpenLogin("mysql-login", WHEN, false, true)));
     }
 
@@ -36,7 +37,8 @@ class CheckpointStoreTest {
         String old = Files.readString(file).replaceFirst(",\"openLogins\":\\{.*?\\}\\}", "");
         assertThat(old).doesNotContain("openLogins");
         Files.writeString(file, old);
-        assertThat(store().load()).contains(new Checkpoint(3, "mysql-3", WHEN, new LogState(true, "TABLE", WHEN), Map.of()));
+        assertThat(store().load()).contains(new Checkpoint(3, "mysql-3", WHEN, new LogState(true, "TABLE", WHEN, WHEN,
+                new Traces(new Traces.Trace(null, false), new Traces.Trace(WHEN, true))), WHEN, Map.of()));
     }
 
     @Test
@@ -45,6 +47,23 @@ class CheckpointStoreTest {
         store().save(saved(1));
         store().save(saved(2));
         assertThat(store().load()).contains(saved(2));
+    }
+
+    @Test
+    void aCheckpointOfTheLastReleaseKeepsItsPosition() throws Exception {
+        Files.writeString(dir.resolve("agent.checkpoint"), """
+                {"binding":{"customer":"one","source":"orders","instance":"00000000-0000-0000-0000-000000000001"},
+                 "cursor":{"position":3,"lastRow":"mysql-3","since":"2026-01-02T03:04:05.123456Z",
+                           "log":{"recording":true,"settings":"TABLE","changedAt":null}}}
+                """);
+        assertThat(store().load()).hasValueSatisfying(saved -> {
+            assertThat(saved.position()).isEqualTo(3);
+            assertThat(saved.lastRow()).isEqualTo("mysql-3");
+            assertThat(saved.since()).isEqualTo(WHEN);
+            assertThat(saved.log().recording()).isTrue();
+            assertThat(saved.log().traces()).as("nobody looked for any").isNull();
+            assertThat(saved.log().startedAt()).as("not known to have watched restarts").isNull();
+        });
     }
 
     @Test

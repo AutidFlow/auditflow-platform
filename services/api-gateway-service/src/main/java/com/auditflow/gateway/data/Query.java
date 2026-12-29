@@ -44,16 +44,26 @@ final class Query {
      * Only what comes after a given row, for lists that show the newest
      * first. Rows of the same instant are in the order of their id, so a
      * page boundary between two of them loses neither.
+     *
+     * @param to where the period of the list ends, or null
      */
-    Query olderThan(String timeColumn, Instant time, String idColumn, Object id) {
-        // Spelled out rather than as (time, id) < (?, ?): row-level security
-        // lets only the plain comparison on the time reach the index.
-        Timestamp cursor = Timestamp.from(time);
-        return add(" AND %1$s <= ? AND (%1$s < ? OR %2$s < ?)".formatted(timeColumn, idColumn), cursor, cursor, id);
+    Query olderThan(String timeColumn, Instant time, String idColumn, Object id, Instant to) {
+        // The index is read from one of the two bounds on, so it gets the one that leaves less to read
+        return to != null && !time.isBefore(to) ? and(timeColumn + " < ?", to)
+                : add(" AND (%s, %s) < (?, ?)".formatted(timeColumn, idColumn), time, id);
     }
 
     <T> List<T> list(JdbcOperations jdbc, RowMapper<T> mapper) {
         return jdbc.query(sql.toString(), mapper, args.toArray());
+    }
+
+    /**
+     * A page of a list that an index has in its order. Where the database expects
+     * only few rows in a period or at one time, it prefers to read and sort all of them.
+     */
+    <T> List<T> page(JdbcOperations jdbc, RowMapper<T> mapper) {
+        jdbc.execute("SET LOCAL enable_sort = off; SET LOCAL enable_incremental_sort = off");
+        return list(jdbc, mapper);
     }
 
     /** For results too large to hold. */

@@ -42,8 +42,7 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-        return !settings.enabled()
-                || !RequestPaths.decoded(request).startsWith(settings.pathPrefix());
+        return !settings.enabled() || !RequestPaths.isApi(RequestPaths.decoded(request));
     }
 
     @Override
@@ -62,8 +61,6 @@ public class RateLimitFilter extends OncePerRequestFilter {
 
     /** Package-private for the test; the resolver's rule is the interesting part. */
     String clientKey(HttpServletRequest request) {
-        String header = keyResolver.trustedHeader();
-        return keyResolver.resolve(header == null ? null : request.getHeader(header),
-                request.getRemoteAddr());
+        return keyResolver.resolve(request);
     }
 }

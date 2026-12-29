@@ -1,11 +1,19 @@
 package com.auditflow.gateway.security;
 
+import com.auditflow.common.web.RequestPaths;
+import com.auditflow.gateway.security.RateLimitConfig.GatewayRateLimitProperties;
+import com.nimbusds.jose.jwk.source.JWKSource;
+import com.nimbusds.jose.jwk.source.JWKSourceBuilder;
+import com.nimbusds.jose.proc.SecurityContext;
+import com.nimbusds.jose.util.DefaultResourceRetriever;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
 import org.springframework.core.env.Environment;
 import org.springframework.http.HttpMethod;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
@@ -20,6 +28,8 @@ import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtValidators;
 import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.oauth2.server.resource.web.BearerTokenResolver;
+import org.springframework.security.oauth2.server.resource.web.DefaultBearerTokenResolver;
 import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
@@ -29,6 +39,8 @@ import org.springframework.security.web.header.writers.ReferrerPolicyHeaderWrite
 import org.springframework.security.web.util.matcher.AnyRequestMatcher;
 import org.springframework.security.web.util.matcher.RequestMatcher;
 
+import java.net.MalformedURLException;
+import java.net.URL;
 import java.time.Duration;
 import java.util.Arrays;
 
@@ -38,11 +50,10 @@ import java.util.Arrays;
  * Session cookies and CSRF are off in both: the API is called with a
  * bearer token (or, locally, a header), never a browser form.
  *
- * <p>Both chains share one authorization table, {@link #authorize}, in
- * this order:
+ * <p>The health probe has a chain of its own, {@link #probeChain}. All others
+ * share one authorization table, {@link #authorize}, in this order:
  * <ul>
- *   <li>the health probe is open (the internal ALB has no token) and the
- *       rest of the actuator is closed;</li>
+ *   <li>the rest of the actuator is closed;</li>
  *   <li>{@code /api/v1/operator/**} needs the operator role, then
  *       {@code /api/**} needs an identity in enforced and guest modes
  *       (local development controllers answer 400 without a customer);</li>
@@ -60,7 +71,7 @@ import java.util.Arrays;
 @Configuration
 @EnableWebSecurity
 @EnableMethodSecurity
-@EnableConfigurationProperties(AuthProperties.class)
+@EnableConfigurationProperties({AuthProperties.class, GatewayRateLimitProperties.class})
 public class SecurityConfig {
 
     private static final Logger log = LoggerFactory.getLogger(SecurityConfig.class);
@@ -93,13 +104,7 @@ public class SecurityConfig {
 
     static void authorize(AuthorizeHttpRequestsConfigurer<HttpSecurity>.AuthorizationManagerRequestMatcherRegistry auth,
                           boolean requireIdentity) {
-        // The internal ALB probes health and has no token. Only that path
-        // is open; show-details=never keeps the body a bare {"status":"UP"}.
-        // Every other actuator path is closed in both modes. (At the edge,
-        // the infra repo routes /actuator/** through the JWT authorizer, so
-        // even health is never anonymous from the internet.)
-        auth.requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
-                .requestMatchers("/actuator/**").denyAll()
+        auth.requestMatchers("/actuator/**").denyAll()
                 .requestMatchers("/api/v1/operator/**").hasRole(Roles.OPERATOR);
         if (requireIdentity) {
             auth.requestMatchers("/api/**").authenticated();
@@ -109,6 +114,25 @@ public class SecurityConfig {
         auth.requestMatchers(HttpMethod.GET, CONSOLE_FILES).permitAll()
                 .requestMatchers(SPA_ROUTE).permitAll()
                 .anyRequest().denyAll();
+    }
+
+    /**
+     * The internal ALB probes health and has no token. Only that path is
+     * open; show-details=never keeps the body a bare {"status":"UP"}. (At the
+     * edge, the infra repo routes /actuator/** through the JWT authorizer, so
+     * even health is never anonymous from the internet.)
+     *
+     * <p>A probe is answered whatever else goes on. So a token that comes with
+     * it is not looked at, which could take the database or the signing keys,
+     * and its thread is no client's. {@link com.auditflow.common.health.PolledHealth} keeps it short.
+     */
+    @Bean
+    @Order(Ordered.HIGHEST_PRECEDENCE)
+    SecurityFilterChain probeChain(HttpSecurity http, AuthProperties props) throws Exception {
+        return shared(http, props)
+                .securityMatcher("/actuator/health", "/actuator/health/**")
+                .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
+                .build();
     }
 
     /**
@@ -146,11 +170,17 @@ public class SecurityConfig {
     static class Enforced {
 
         @Bean
-        JwtDecoder cognitoJwtDecoder(AuthProperties props, Environment environment) {
+        JwtDecoder cognitoJwtDecoder(AuthProperties props, Environment environment) throws MalformedURLException {
             props.requireComplete(onlyProfile(environment, "test"));
             // Keys are fetched from the pool's JWKS endpoint on first use and
             // cached; an unknown kid triggers one refresh (key rotation).
-            NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSetUri(props.resolvedJwkSetUri()).build();
+            // While one request does that, others with an unknown kid wait. If nothing answers, it all takes five
+            // seconds at most, so the request limit keeps one address from holding every thread.
+            JWKSource<SecurityContext> keys = JWKSourceBuilder.<SecurityContext>create(new URL(props.resolvedJwkSetUri()),
+                            new DefaultResourceRetriever(1_000, 2_000, JWKSourceBuilder.DEFAULT_HTTP_SIZE_LIMIT))
+                    .cache(JWKSourceBuilder.DEFAULT_CACHE_TIME_TO_LIVE, 2_000)
+                    .refreshAheadCache(false).rateLimited(false).build();
+            NimbusJwtDecoder decoder = NimbusJwtDecoder.withJwkSource(keys).build();
             decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<>(
                     JwtValidators.createDefaultWithIssuer(props.issuerUri()),
                     new CognitoTokenValidator(props.clientId())));
@@ -158,17 +188,23 @@ public class SecurityConfig {
         }
 
         @Bean
-        SecurityFilterChain enforcedChain(HttpSecurity http, AuthProperties props, IdentityGrants grants) throws Exception {
+        SecurityFilterChain enforcedChain(HttpSecurity http, AuthProperties props, IdentityGrants grants,
+                                                 GatewayRateLimitProperties limits) throws Exception {
             log.info("Gateway auth ENFORCED: Cognito ID tokens from {} for client {}",
                     props.issuerUri(), props.clientId());
             JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
             converter.setJwtGrantedAuthoritiesConverter(new CognitoGroupsConverter());
+            BearerTokenResolver tokens = new DefaultBearerTokenResolver();
             return shared(http, props)
                     .headers(SecurityConfig::alwaysHttps)
                     .addFilterBefore(new BearerBoundary(), BearerTokenAuthenticationFilter.class)
                     .addFilterBefore(new GrantFilter(grants), AnonymousAuthenticationFilter.class)
+                    .addFilterBefore(new ClientFilter(limits), AnonymousAuthenticationFilter.class)
                     .authorizeHttpRequests(auth -> authorize(auth, true))
                     .oauth2ResourceServer(rs -> rs
+                            // Only the API needs an identity, and only there the request limit counts the look-ups
+                            .bearerTokenResolver(request ->
+                                    RequestPaths.isApi(RequestPaths.decoded(request)) ? tokens.resolve(request) : null)
                             .jwt(jwt -> jwt.jwtAuthenticationConverter(converter))
                             .authenticationEntryPoint(JsonAuthErrors.bearerEntryPoint())
                             .accessDeniedHandler(JsonAuthErrors.accessDeniedHandler()))
@@ -184,11 +220,13 @@ public class SecurityConfig {
     static class Open {
 
         @Bean
-        SecurityFilterChain openChain(HttpSecurity http, AuthProperties props, Environment environment) throws Exception {
+        SecurityFilterChain openChain(HttpSecurity http, AuthProperties props, Environment environment,
+                                             GatewayRateLimitProperties limits) throws Exception {
             if (environment.matchesProfiles("guest")) {
                 log.warn("Synthetic guest snapshot only. Keep this gateway behind the password gate.");
                 return shared(http, props)
                         .addFilterBefore(new GuestAuthenticationFilter(), AnonymousAuthenticationFilter.class)
+                        .addFilterBefore(new ClientFilter(limits), AnonymousAuthenticationFilter.class)
                         .authorizeHttpRequests(auth -> authorize(auth, true))
                         .exceptionHandling(e -> e
                                 .authenticationEntryPoint(JsonAuthErrors.guestEntryPoint())
@@ -199,6 +237,7 @@ public class SecurityConfig {
                     + "customer is taken from the X-Customer-Id header. Local development only.");
             return shared(http, props)
                     .addFilterBefore(new DevHeaderAuthenticationFilter(), AnonymousAuthenticationFilter.class)
+                    .addFilterBefore(new ClientFilter(limits), AnonymousAuthenticationFilter.class)
                     .authorizeHttpRequests(auth -> authorize(auth, false))
                     .exceptionHandling(e -> e
                             .authenticationEntryPoint(JsonAuthErrors.devEntryPoint())

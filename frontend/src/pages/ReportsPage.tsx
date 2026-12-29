@@ -11,6 +11,7 @@ import StatCard from '../components/StatCard';
 import { useAsync } from '../hooks/useAsync';
 import { useTimeRange } from '../hooks/useTimeRange';
 import { formatCount, humanize } from '../util/format';
+import Coverage from './ReportCoverage';
 
 /** Fetch one summary at a time. Only explicit downloads request the underlying events. */
 export default function ReportsPage() {
@@ -104,12 +105,16 @@ function EvidenceSheet({ summary, canExport }: { summary: ReportSummary; canExpo
   const controls = onlyGaps ? current.filter((control) => control.events === 0) : summary.controls;
   return (
     <>
+      <Coverage coverage={summary.coverage} />
       <div className="stats stats-3">
         <StatCard label="Evidence events" value={formatCount(summary.events)} hint="Distinct events in this period" />
         <StatCard label="Controls with evidence" value={`${current.length - gaps} / ${current.length}`} hint="Current framework controls" />
         <StatCard label="Evidence gaps" value={formatCount(gaps)} hint="Controls with no matching events" />
       </div>
-      {summary.events === 0 && <EmptyState title={`No ${summary.title} evidence in this window`}>Try a wider date range to check earlier activity.</EmptyState>}
+      {summary.events === 0 && <EmptyState title={`No ${summary.title} evidence in this window`}>
+        {summary.coverage.status === 'COMPLETE' ? 'Try a wider date range to check earlier activity.'
+          : 'This period is not proven complete. Activity may be missing from it.'}
+      </EmptyState>}
       <div className="report-preview">
         <div className="card-title">
           <div>
