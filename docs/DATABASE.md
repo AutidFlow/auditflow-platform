@@ -207,10 +207,10 @@ before and alerts one less, but the new ones hold the ID too. For events they to
   is the customer of the transaction, with two counts and a time. The counts are upper bounds,
   because a batch that reaches into the period counts as a whole. Enrichment
   removes settled rows with `settle_accepted_batches`. Rows marked `lost`
-  stay, and so does the disclosure. A row marked `disputed` claims a set-aside
-  record that is or may be another customer's, or came long after its receipt. It stays until
+  stay, and so does the disclosure. A row marked `disputed` claims a position
+  that another row claims too, or a damaged record that is or may be another customer's, or came long after its receipt. It stays until
   [somebody has decided](RECOVERY.md#damaged-records). The owner does that with
-  `give_disputed_record`, which moves the receipt and keeps the event of whoever had it as lost.
+  `give_disputed_record`, which settles the claim. If the record is damaged, that moves the receipt and keeps the event of whoever had it as lost.
 - `alert_history.rule_id` stays when the rule is deleted. Taking it off every alert of a rule, as
   before V19, could take longer than any request may, and alerting waited for it. There is no foreign key any more. A trigger
   refuses an alert with the rule of another customer, and every query looks up a rule

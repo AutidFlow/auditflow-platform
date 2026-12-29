@@ -351,6 +351,9 @@ CREATE TABLE ${flyway:defaultSchema}.accepted_batches (
 );
 CREATE INDEX accepted_batches_position
     ON ${flyway:defaultSchema}.accepted_batches (topic, topic_id, partition, last_offset) WHERE NOT lost;
+-- To find other claims on a position. Few batches overlap, however many wait
+CREATE INDEX accepted_batches_overlap
+    ON ${flyway:defaultSchema}.accepted_batches USING gist (int8range(offsets[1], last_offset, '[]')) WHERE NOT lost;
 CREATE INDEX accepted_batches_period ON ${flyway:defaultSchema}.accepted_batches (customer_id, latest);
 REVOKE ALL ON ${flyway:defaultSchema}.accepted_batches FROM PUBLIC;
 ALTER TABLE ${flyway:defaultSchema}.accepted_batches ENABLE ROW LEVEL SECURITY;
@@ -475,15 +478,18 @@ $$;
 
 -- Remove what is stored. First give a receipt that is nobody's to the customer
 -- the record was accepted from: the entry may be newer than the receipt. If another
--- customer has the receipt, or also claims its position, the claim is disputed. So it is
+-- customer has the receipt, the claim is disputed. So it is
 -- if nobody has it and the entry came long after it, because intake makes the
--- entry within seconds of the record. Then nothing moves, and the entry stays,
--- pending for whoever made it, until an operator decides. Once the log is known
+-- entry within seconds of the record. And so is every claim on a position that another
+-- entry claims too, whoever made it and whatever the record is: one log gives
+-- a position to one record, so the broker lost the other one. Then nothing moves, and the
+-- entry stays, pending for whoever made it, until an operator decides. Once the log is known
 -- to be lost, an entry from after the last check can be of the new log. It then
 -- claims another record at that position.
 CREATE FUNCTION ${flyway:defaultSchema}.settle_accepted_batches(batch_size integer)
 RETURNS TABLE (settled integer, contested integer)
-LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+SET enable_seqscan = off AS $$ -- a plan from when the ledger was small is kept while it grows
 BEGIN
     IF (batch_size > 0) IS NOT TRUE THEN
         RAISE EXCEPTION 'invalid batch size' USING ERRCODE = '22023';
@@ -499,14 +505,28 @@ BEGIN
                s.topic, s.topic_id, s.partition, s.record_offset,
                s.customer_id IS DISTINCT FROM d.customer_id
                        AND (s.customer_id IS NOT NULL OR d.accepted_at > s.recorded_at + interval '1 minute')
-                   OR EXISTS (SELECT FROM ${flyway:defaultSchema}.accepted_batches o
-                              WHERE o.topic = d.topic AND o.topic_id = d.topic_id AND o.partition = d.partition AND NOT o.lost
-                                AND o.last_offset >= s.record_offset AND s.record_offset = ANY (o.offsets)
-                                AND o.customer_id <> d.customer_id
+                   OR EXISTS (SELECT FROM (SELECT * FROM ${flyway:defaultSchema}.accepted_batches a WHERE NOT a.lost
+                                                AND int8range(a.offsets[1], a.last_offset, '[]') @> s.record_offset OFFSET 0) o
+                              WHERE o.topic = d.topic AND o.topic_id = d.topic_id AND o.partition = d.partition
+                                AND s.record_offset = ANY (o.offsets) AND o.id <> d.id
                                 AND o.accepted_at <= s.recorded_at + interval '1 minute' AND o.accepted_at < d.claimed_by) AS disputed
           FROM done d JOIN ${flyway:defaultSchema}.set_aside_events s
             ON s.consumer = 'enrichment' AND s.topic = d.topic AND s.topic_id = d.topic_id AND s.partition = d.partition
            AND s.record_offset = ANY (d.offsets) AND s.log_lost_at = 'infinity' AND s.event_id IS NULL
+    ), disputes AS (
+        SELECT c.id, c.record_offset FROM claims c WHERE c.disputed
+        UNION
+        SELECT d.id, twice.at FROM done d
+         CROSS JOIN LATERAL (
+             SELECT both_have.at
+               -- OFFSET 0 keeps PostgreSQL from reading the whole partition instead, before it has statistics
+               FROM (SELECT * FROM ${flyway:defaultSchema}.accepted_batches a WHERE NOT a.lost
+                        AND int8range(a.offsets[1], a.last_offset, '[]') && int8range(d.offsets[1], d.last_offset, '[]') OFFSET 0) o
+              CROSS JOIN LATERAL (SELECT unnest(o.offsets) INTERSECT SELECT unnest(d.offsets)) AS both_have(at)
+              WHERE o.topic = d.topic AND o.topic_id = d.topic_id AND o.partition = d.partition
+                AND o.id <> d.id AND o.accepted_at < d.claimed_by) twice
+         -- What was set aside damaged is among the claims
+         WHERE NOT EXISTS (SELECT FROM claims c WHERE c.id = d.id AND c.record_offset = twice.at)
     ), attributed AS (
         UPDATE ${flyway:defaultSchema}.set_aside_events s
            SET customer_id = c.customer_id, source_id = c.source_id, occurred_at = c.occurred_at
@@ -515,12 +535,11 @@ BEGIN
            AND s.record_offset = c.record_offset AND s.log_lost_at = 'infinity' AND s.source_id IS NULL AND NOT c.disputed
     ), kept AS (
         UPDATE ${flyway:defaultSchema}.accepted_batches b SET disputed = true, offsets = c.offsets
-          FROM (SELECT id, array_agg(record_offset ORDER BY record_offset) AS offsets
-                  FROM claims WHERE claims.disputed GROUP BY id) c
+          FROM (SELECT id, array_agg(record_offset ORDER BY record_offset) AS offsets FROM disputes GROUP BY id) c
          WHERE b.id = c.id RETURNING b.id
     ), removed AS (
         DELETE FROM ${flyway:defaultSchema}.accepted_batches b USING done d
-         WHERE b.id = d.id AND NOT EXISTS (SELECT FROM claims c WHERE c.id = d.id AND c.disputed) RETURNING b.id
+         WHERE b.id = d.id AND NOT EXISTS (SELECT FROM disputes c WHERE c.id = d.id) RETURNING b.id
     )
     SELECT (SELECT count(*) FROM removed)::integer, (SELECT count(*) FROM kept)::integer;
 END $$;
@@ -529,7 +548,8 @@ END $$;
 -- like in every other query. The end of a period is not part of it.
 CREATE FUNCTION ${flyway:defaultSchema}.outstanding_events(of_customer text, window_from timestamptz, window_to timestamptz)
 RETURNS TABLE (pending bigint, lost bigint, earliest timestamptz)
-LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+SET enable_seqscan = off AS $$ -- a plan from when the ledger was small is kept while it grows
 DECLARE
     tenant text := current_setting('auditflow.customer_id', true);
 BEGIN
@@ -547,14 +567,27 @@ BEGIN
         FROM ${flyway:defaultSchema}.accepted_batches b
         LEFT JOIN ${flyway:defaultSchema}.processing_progress p
             ON p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition
+        -- Positions that another entry claims too, as in settle_accepted_batches. Looked up only if storage got there
+        CROSS JOIN LATERAL (
+            SELECT array_agg(both_have.at) AS at, array_agg(both_have.at) FILTER (WHERE c.customer_id = tenant) AS by_the_same
+              FROM (SELECT * FROM ${flyway:defaultSchema}.accepted_batches a WHERE NOT a.lost
+                       AND int8range(a.offsets[1], a.last_offset, '[]') && int8range(b.offsets[1], b.last_offset, '[]') OFFSET 0) c
+             CROSS JOIN LATERAL (SELECT unnest(c.offsets) INTERSECT SELECT unnest(b.offsets)) AS both_have(at)
+             WHERE NOT b.lost AND ${flyway:defaultSchema}.is_stored(b.offsets[1], b.accepted_at, p.next_offset, p.verified_at)
+               AND c.topic = b.topic AND c.topic_id = b.topic_id AND c.partition = b.partition AND c.id <> b.id
+               AND (p.broken_at IS NULL OR c.accepted_at < p.verified_at)) twice
         CROSS JOIN LATERAL unnest(b.offsets) AS o(at)
         WHERE b.customer_id = tenant AND b.latest >= window_from AND b.earliest < window_to
           AND (b.lost OR ${flyway:defaultSchema}.is_stored(o.at, b.accepted_at, p.next_offset, p.verified_at) IS NOT TRUE
-               -- Set aside, but its receipt does not say so to this customer yet
-               OR EXISTS (SELECT FROM ${flyway:defaultSchema}.set_aside_events s
-                          WHERE s.consumer = 'enrichment' AND s.topic = b.topic AND s.topic_id = b.topic_id
-                            AND s.partition = b.partition AND s.record_offset = o.at AND s.log_lost_at = 'infinity'
-                            AND s.event_id IS NULL AND s.customer_id IS DISTINCT FROM tenant));
+               -- Stored or set aside, but not certainly this event. Ours is null if the record was not damaged, and else
+               -- whether this customer has the receipt. That covers one event, so a second claim of theirs still waits
+               OR EXISTS (SELECT FROM (SELECT (
+                              SELECT s.customer_id IS NOT DISTINCT FROM tenant FROM ${flyway:defaultSchema}.set_aside_events s
+                               WHERE s.consumer = 'enrichment' AND s.topic = b.topic AND s.topic_id = b.topic_id
+                                 AND s.partition = b.partition AND s.record_offset = o.at AND s.log_lost_at = 'infinity'
+                                 AND s.event_id IS NULL) AS ours) receipt
+                          WHERE NOT ours OR o.at = ANY (twice.by_the_same)
+                             OR ours IS NULL AND (b.disputed OR o.at = ANY (twice.at))));
 END $$;
 
 -- The end can come from the broker's clock, which may run a little ahead. Intake
@@ -572,7 +605,7 @@ END $$;
 
 -- Whose a damaged record of the raw topic is, for its receipt. Call within the
 -- transaction that writes it. One row, and nulls mean nobody can tell. Only the
--- ledger names a customer, and only if no other one claims the position. The key of
+-- ledger names a customer, and only if it has one claim on the position. The key of
 -- the record can be damaged like the rest. If the ledger reaches back to the position and
 -- has no entry, intake told nobody that the record was accepted, or is about to write
 -- the entry, which then gets the receipt when it is settled. Where the ledger does not
@@ -604,7 +637,7 @@ BEGIN
     END IF;
     -- One statement: intake can write the entry and the start of the ledger at any moment.
     -- The time is known only if the whole batch has one.
-    SELECT count(DISTINCT b.customer_id), min(b.customer_id), min(b.source_id),
+    SELECT count(*), min(b.customer_id), min(b.source_id),
            CASE WHEN min(b.earliest) = max(b.latest) THEN min(b.earliest) END,
            EXISTS (SELECT FROM ${flyway:defaultSchema}.ledger_starts l WHERE l.topic = from_topic AND l.topic_id = from_topic_id
                    AND l.partition = from_partition AND l.ledgered_from <= at_offset),
@@ -641,8 +674,9 @@ BEGIN
     DELETE FROM ${flyway:defaultSchema}.ledger_starts;
 END $$;
 
--- For the owner, once the record at a disputed position is proven to be of the customer
--- who made this claim. The receipt is theirs then, with the time of their event. The
+-- For the owner, once the record at a disputed position is proven to be the one of
+-- this claim. If it was not set aside as damaged, its event is stored or has a receipt of its own, and only
+-- the claim goes. Otherwise the receipt is theirs then, with the time of their event. The
 -- event of whoever had the receipt is neither stored nor on the topic. If their own claim is
 -- settled, only the receipt knows of it, so it goes on record as lost. A claim that is newer than
 -- the receipt is not the one that got it. Without a time the event can be
@@ -658,12 +692,12 @@ BEGIN
     LOCK TABLE ${flyway:defaultSchema}.accepted_batches, ${flyway:defaultSchema}.set_aside_events IN SHARE ROW EXCLUSIVE MODE;
     SELECT * INTO claim FROM ${flyway:defaultSchema}.accepted_batches b
         WHERE b.id = claim_id AND b.disputed AND at_offset = ANY (b.offsets);
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'no such dispute' USING ERRCODE = '22023';
+    END IF;
     SELECT * INTO receipt FROM ${flyway:defaultSchema}.set_aside_events s
         WHERE s.consumer = 'enrichment' AND s.topic = claim.topic AND s.topic_id = claim.topic_id AND s.partition = claim.partition
           AND s.record_offset = at_offset AND s.log_lost_at = 'infinity' AND s.event_id IS NULL;
-    IF receipt.topic IS NULL THEN
-        RAISE EXCEPTION 'no such dispute' USING ERRCODE = '22023';
-    END IF;
     IF receipt.customer_id IS NOT NULL AND NOT EXISTS (SELECT FROM ${flyway:defaultSchema}.accepted_batches b
             WHERE b.topic = receipt.topic AND b.topic_id = receipt.topic_id AND b.partition = receipt.partition
               AND at_offset = ANY (b.offsets) AND NOT b.lost

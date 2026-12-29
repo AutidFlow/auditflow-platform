@@ -398,8 +398,8 @@ show one customer the line of another.
 11. **Put every loss on record again that the backup does not know**, before anybody
     reads a report.
     - Run `give_disputed_record` again for each one after the backup whose row is still in
-      `accepted_batches`. If the row is not there, the claim was newer than the backup. Then add
-      a lost event for the customer who was given the record,
+      `accepted_batches`. If the row is not there, the claim was newer than the backup. Then, if the record
+      was damaged, add a lost event for the customer who was given the record,
       [as for one that is found missing](PUBLICATION.md#events-that-are-found-missing-later).
       Both procedures end with saving what is on record. **Do not do that yet.**
     - Read the pair of files from step 1 back, with `psql` as the owner. What is there already
@@ -549,7 +549,8 @@ can write to the topic. The alarm can come a moment too early, when enrichment
 is faster than the ledger. Then the receipt gets its customer within seconds.
 Never guess one, and do not take one from the key.
 
-**Two customers can claim one record.** There are two explanations:
+**Two entries can claim one record**, of two customers or of one, and whether the record is damaged
+or not. There are two explanations:
 
 - **The broker lost records that enrichment had not read yet, and gave their
   positions out again.** Then both claims are honest. One event is gone, and this
@@ -558,9 +559,10 @@ Never guess one, and do not take one from the key.
   only records positions that Kafka acknowledged for that source. It takes the login of
   ingestion or a compromised instance of it.
 
-The receipt keeps the customer it has, or none, and nothing moves from
+The receipt of a damaged record keeps the customer it has, or none, and nothing moves from
 one customer to the other. A claim that does not match the receipt stays in the
-ledger as `disputed`, and the event is pending in the reports of whoever made it.
+ledger as `disputed`, and so do all claims on a position that has more than one, also if its record is stored.
+The event is pending in the reports of whoever made the claim, unless they have the receipt.
 The counter `auditflow.enrichment.disputed` goes up and the log has an error.
 Create an alarm for it too.
 
@@ -585,16 +587,17 @@ counts as lost for everybody who claimed it, and the rows are not disputed any m
    settled those claims, so nothing here shows them. [Put them on record
    again](PUBLICATION.md#events-that-are-found-missing-later).
 2. Find out from the logs of intake and of both sources who sent the record that is
-   on the topic now. Tell neither customer about the other.
-3. If the record is proven to be from a customer with a disputed row, run this as the
+   on the topic now. A record that is not damaged says so itself: compare its customer, source and
+   time with the disputed rows, and its event ID with the stored events. Tell neither customer about the other.
+3. If the record is proven to be the one of a disputed row, run this as the
    owner, with the `id` of that row and the disputed offset. Never change the receipt by hand:
 
    ```sql
    SELECT give_disputed_record(:id, :offset);
    ```
 
-   The receipt then stands for the event of that customer and has its time, and the claim
-   on that offset is settled. If another customer had the receipt, their event is
+   That settles the claim on that offset. If the record is damaged,
+   its receipt then stands for the event of that customer and has its time. If another customer had the receipt, their event is
    neither stored nor on the topic. Unless their own claim is still in the ledger, the function puts
    that event on record as lost and returns the `id` of the new row. If the receipt had no
    time, that row concerns every period up to its arrival.

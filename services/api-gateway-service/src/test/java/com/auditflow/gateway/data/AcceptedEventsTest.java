@@ -865,6 +865,92 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(report("third")).isEqualTo("INCOMPLETE lost=1");
     }
 
+    /**
+     * The broker lost an accepted record that nobody had read and gave its position to another one, which is stored. One
+     * log never gives a position out twice, so two entries for it are proof of a loss.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"third", "first"})
+    void aStoredRecordThatIsClaimedTwiceLeavesNoReportOnEitherClaimComplete(String other) throws Exception {
+        byte[] first = theLedgerIsKept();
+        byte[] second = other.equals("first") ? first : covered(other);
+        Instant early = T.minusSeconds(5400);
+        accept(login("ingestion"), first, TOPIC, "{4,5,6}", early, early);
+        accept(second, TOPIC, "{5}");
+        event("stored", other, T);
+        progress(TOPIC, 7);
+        for (int sweep = 0; sweep < 3; sweep++) {
+            assertThat(report("first", early)).as("after sweep " + sweep).isEqualTo("UNVERIFIED pending=1");
+            assertThat(report(other)).isEqualTo("UNVERIFIED pending=1");
+            assertThat(report("foreign")).isEqualTo("COMPLETE");
+            sweep();
+        }
+        assertThat(jdbc.queryForList("SELECT offsets::text FROM accepted_batches WHERE disputed", String.class))
+                .as("the other events of the batch are stored").containsExactly("{5}", "{5}");
+
+        // As in the runbook. The record that is there is proven to be the one that was accepted later
+        long gone = jdbc.queryForObject("SELECT min(id) FROM accepted_batches", Long.class);
+        long there = jdbc.queryForObject("SELECT max(id) FROM accepted_batches", Long.class);
+        assertThat(jdbc.queryForObject("SELECT give_disputed_record(?, 5)", Long.class, there)).as("nobody else had it").isNull();
+        jdbc.update(MARK_LOST, gone);
+        for (int sweep = 0; sweep < 2; sweep++) {
+            assertThat(report("first", early)).isEqualTo("INCOMPLETE lost=1");
+            assertThat(report(other)).isEqualTo("COMPLETE");
+            sweep();
+        }
+        assertState("22023", () -> jdbc.queryForObject("SELECT give_disputed_record(?, 5)", Long.class, there));
+    }
+
+    /** The receipt would get the time of only one of the two events, and the period of the other one read complete. */
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aDamagedRecordThatOneCustomerClaimsTwiceIsPendingInBothPeriods(boolean readFirst) throws Exception {
+        byte[] first = theLedgerIsKept();
+        Instant early = T.minusSeconds(5400);
+        if (readFirst) {
+            setAsideDamaged(5);
+        }
+        accept(login("ingestion"), first, TOPIC, "{5}", early, early);
+        accept(login("ingestion"), first, TOPIC, "{5}", T, T);
+        setAsideDamaged(5);
+        progress(TOPIC, 6);
+        for (int sweep = 0; sweep < 2; sweep++) {
+            sweep();
+            assertThat(report("first", early)).isEqualTo("UNVERIFIED pending=1");
+            reports("UNVERIFIED pending=1", "COMPLETE");
+        }
+        assertThat(jdbc.queryForObject("SELECT give_disputed_record(max(id), 5) FROM accepted_batches", Long.class)).isNull();
+        jdbc.update("UPDATE accepted_batches SET lost = true, disputed = false");
+        assertThat(report("first", early)).isEqualTo("INCOMPLETE lost=1");
+        reports("INCOMPLETE setAside=1", "COMPLETE");
+    }
+
+    /** Requests of many customers are on their way at once, so their positions alternate. */
+    @Test
+    void entriesThatOnlyOverlapAreNotDisputed() {
+        byte[] first = source("first");
+        accept(first, TOPIC, "{4,6,9}");
+        accept(source("second"), TOPIC, "{5,7,8}");
+        accept(first, NEW_TOPIC, "{4,5}");
+        progress(TOPIC, 10);
+        assertThat(outstanding("first")).isEqualTo("2/0 0");
+        assertThat(outstanding("second")).isEqualTo("0/0 -");
+        assertThat(sweep()).isEqualTo(2);
+    }
+
+    /** What was accepted after the last check of a log that is known to be lost can be of the new log. */
+    @Test
+    void anEntryOfTheNewLogDoesNotDisputeWhatIsStoredFromTheOldOne() {
+        byte[] first = source("first");
+        accept(first, TOPIC, "{5}");
+        progress(TOPIC, 6);
+        accept(source("second"), TOPIC, "{5}");
+        check(6, "clock_timestamp()", 3);
+        assertThat(outstanding("first")).isEqualTo("0/0 -");
+        assertThat(sweep()).isOne();
+        assertThat(outstanding("second")).isEqualTo("1/0 0");
+    }
+
     /** One claim got the receipt and was settled before the backup. The other one came later, and a restore forgets the dispute. */
     @Test
     void aDisputeThatIsNewerThanTheBackupConcernsEverybodyAfterTheRestore() throws Exception {

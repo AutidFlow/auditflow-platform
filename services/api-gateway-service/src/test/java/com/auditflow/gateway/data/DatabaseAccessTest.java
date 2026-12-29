@@ -65,7 +65,7 @@ class DatabaseAccessTest extends DatabaseTest {
                 SELECT p.oid::regprocedure::text FROM pg_proc p
                 WHERE p.pronamespace = 'public'::regnamespace AND p.prosecdef
                   AND (EXISTS (SELECT FROM aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a WHERE a.grantee = 0)
-                       OR NOT coalesce(array_to_string(p.proconfig, ' ') ~ '^search_path=pg_catalog, .*pg_temp$', false))""",
+                       OR NOT EXISTS (SELECT FROM unnest(p.proconfig) c WHERE c ~ '^search_path=pg_catalog, .*pg_temp$'))""",
                 String.class)).isEmpty();
         assertThat(jdbc.queryForList("""
                 SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace

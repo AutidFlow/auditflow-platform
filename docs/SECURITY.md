@@ -315,8 +315,8 @@ The ledger is as good as the login of intake. A source's credential cannot make
 it reach further back than it did, so it cannot take such an entry away from the
 others. But whoever holds the ingestion login itself decides what the ledger
 says. It can make the first entry of a partition, and it can leave entries out. It can
-also name the position of another customer's record. If that record is damaged, the false
-claim can get the receipt. It shows nothing of the record, and the true claim then stays pending as
+also name the position of another customer's record. It learns nothing of the record. If that is damaged, the false
+claim can get the receipt. The true claim then stays pending as
 [disputed](RECOVERY.md#damaged-records) instead of getting lost. A restore forgets every
 claim that is newer than the backup. So everybody is told that a damaged record may be theirs if it was set aside
 in the last hour before the backup (`forget_ledger()` does that) or is read after the restore, however

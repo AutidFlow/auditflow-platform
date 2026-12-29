@@ -90,7 +90,7 @@ class ProcessingConfirmer {
                 int contested = (int) batches.get("contested");
                 if (contested > 0) {
                     disputed.increment(contested);
-                    log.error("{} accepted batches claim a set-aside record that is or may be another customer's", contested);
+                    log.error("{} accepted batches claim a position that another one claims too, or a damaged record that may be another's", contested);
                 }
                 swept = (int) batches.get("settled") + contested;
             } while (swept == SWEEP);

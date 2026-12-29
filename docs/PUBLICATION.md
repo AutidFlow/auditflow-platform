@@ -185,7 +185,9 @@ What this cannot find:
 - A loss of records that storage had not reached yet. If a partition is cut
   exactly at or after the stored position and grows again, everything that
   storage claims is still there, and the lost events count as stored once the
-  position passes theirs. The size of that risk is the lag of enrichment.
+  position passes theirs. The size of that risk is the lag of enrichment. It shows only if
+  the ledger still has the entry of a lost event when the one of the new event at that position is
+  made. Then both are [disputed](RECOVERY.md#damaged-records).
 - A new log that has a record from the same millisecond at that very offset.
 - A new log in the same leader epoch, if the last stored record had expired
   before the loss and the new log also begins after it.
@@ -195,7 +197,7 @@ What this cannot find:
 After such an incident stop ingestion and enrichment before more is accepted, and [put
 the missing events on record](#events-that-are-found-missing-later).
 A [disputed record](RECOVERY.md#damaged-records) can be the first sign of such a loss:
-the broker gave the position of a lost record to another customer's.
+the broker gave the position of a lost record to another one.
 
 #### Events that are found missing later
 
