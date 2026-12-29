@@ -80,7 +80,12 @@ class AuditDeadLettersTest {
         var reached = new boolean[1];
         var letters = new AuditDeadLetters(new KafkaTemplate<>(producers), "dead", Duration.ofMillis(300),
                 runtime, "alerting", () -> TOPIC, passed -> reached[0] = true, new SimpleMeterRegistry());
-        assertThatThrownBy(() -> letters.setAside(record)).isInstanceOf(RuntimeException.class).matches(e -> reached[0] || KafkaRetries.mustHold(e));
+        try {
+            assertThatThrownBy(() -> letters.setAside(record)).isInstanceOf(RuntimeException.class).matches(e -> reached[0] || KafkaRetries.mustHold(e));
+        } finally {
+            // Left open, it goes on looking for its broker and fills the log that other tests count
+            producers.reset();
+        }
         return reached[0];
     }
 
