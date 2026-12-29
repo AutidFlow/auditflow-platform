@@ -150,7 +150,7 @@ export function hardware(text, project, from, to) {
   for (const name of new Set([...rounds.values()].flatMap(r => [...r.keys()]))) {
     const cpu = [...rounds.values()].map(r => r.get(name)?.cpu ?? 0);
     services[name] = {
-      cpuPercentMean: Math.round(sum(cpu) / cpu.length * 10) / 10, cpuPercentMax: Math.max(...cpu),
+      cpuPercentMean: Math.round(sum(cpu) / cpu.length * 10) / 10, cpuPercentMax: Math.round(Math.max(...cpu) * 10) / 10,
       memoryMiBMax: Math.round(Math.max(...[...rounds.values()].map(r => r.get(name)?.memory ?? 0)))
     };
   }

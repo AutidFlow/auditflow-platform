@@ -184,6 +184,8 @@ the kinds of refusal. The other files are the samples behind the result.
   others. `never`, or `null` in the file, means that the percentile falls on one.
 - Events of a batch share its times. In a short run a small customer has few
   batches, so its high percentiles rest on one or two of them. Run longer to compare.
+- The worst customer is the one with the slowest 95% for search in the scored
+  time. The verdict checks every customer.
 - Unfinished events are listed by the stage they reached: never accepted,
   accepted but not stored, stored but not published, or set aside. If there are
   any, the runner skips the final reconciliation, which needs every event.
