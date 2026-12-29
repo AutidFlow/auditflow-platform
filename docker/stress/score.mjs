@@ -17,7 +17,6 @@ const FIRST_MINUTE_MS = 60000;
 const PHASES = ['warmup', 'steady', 'burst'];
 const STAGES = ['neverAccepted', 'acceptedNotStored', 'storedNotPublished', 'setAside'];
 
-
 function longestGap(times, from, to) {
   const sorted = times.filter(t => t > from && t < to).sort((a, b) => a - b);
   let gap = 0, last = from;

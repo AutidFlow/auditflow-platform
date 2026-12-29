@@ -86,10 +86,14 @@ for (const [name, u] of Object.entries(services)) {
 }
 for (const reason of d?.breaches ?? []) console.log('Check failed.', reason);
 if (d?.faulty.required > d?.faulty.delivered) {
-  console.log(`Not judged. ${d.faulty.required - d.faulty.delivered} of ${d.faulty.required} required alerts of deliberately faulty receivers were not delivered.`);
+  console.log(`Not judged. ${d.faulty.required - d.faulty.delivered} of ${d.faulty.required} required alerts of ` +
+    'deliberately faulty receivers were not delivered.');
 }
 for (const reason of result.missed) console.log('Limit missed.', reason);
 for (const reason of result.unfit) console.log('Unfit to score.', reason);
-console.log({pass: d?.faulty.alerts ? 'All limits were met for the customers with a healthy receiver.' : 'All limits were met.', missed: 'The limits were missed.', unfit: 'This run cannot be scored.',
-  breach: 'An alert reached the wrong place, or its record is wrong.'}[result.verdict]);
+console.log({
+  pass: d?.faulty.alerts ? 'All limits were met for the customers with a healthy receiver.' : 'All limits were met.',
+  missed: 'The limits were missed.', unfit: 'This run cannot be scored.',
+  breach: 'An alert reached the wrong place, or its record is wrong.'
+}[result.verdict]);
 process.exitCode = exitCode(result.verdict);

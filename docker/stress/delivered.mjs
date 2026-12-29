@@ -10,8 +10,12 @@ const STATES = {SENT: 'delivered', SUPPRESSED: 'suppressed', FAILED: 'failed', P
 const OUTCOMES = [...Object.values(STATES), 'notRecorded'];
 
 function* exportsOf(batch) {
-  if (batch.kind === 'private') yield 'private-' + batch.customer;
-  else for (let n = Math.ceil(batch.first / EVENTS_PER_ALERT) * EVENTS_PER_ALERT; n < batch.first + batch.count; n += EVENTS_PER_ALERT) yield 'evt-' + n;
+  if (batch.kind === 'private') {
+    yield 'private-' + batch.customer;
+    return;
+  }
+  const first = Math.ceil(batch.first / EVENTS_PER_ALERT) * EVENTS_PER_ALERT;
+  for (let n = first; n < batch.first + batch.count; n += EVENTS_PER_ALERT) yield 'evt-' + n;
 }
 
 const count = (list, outcome) => list.filter(a => a.outcome === outcome).length;
