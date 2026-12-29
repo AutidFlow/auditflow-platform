@@ -4,6 +4,7 @@
 -- The 100-customer run uses -v tenants=100 -v per_tenant=97086 -v extra_events=42.
 -- For a byte-level check of every evidence reference, pipe the output of
 -- node evidence.mjs --copy into that command and add -v evidence=1.
+-- Add -v delivery=1 after a run that delivered alerts to its own receiver.
 \set ON_ERROR_STOP on
 \if :{?tenants}
 \else
@@ -219,10 +220,36 @@ WHERE e.event_type IS DISTINCT FROM 'DATA_EXPORT'
    OR h.evidence_key IS DISTINCT FROM e.evidence_key
    OR h.evidence_sha256 IS DISTINCT FROM e.evidence_sha256::text;
 
+\if :{?delivery}
+-- Exactly one customer has no approval for the address it has configured.
+CREATE TEMP TABLE approved AS
+SELECT customer_id FROM fixture JOIN alert_destination_approvals USING (customer_id)
+WHERE channel = 'slack' AND destination_sha256 = encode(sha256(convert_to('https://receivers:8443/' || customer_id, 'UTF8')), 'hex');
+INSERT INTO checks SELECT 'one customer without approval', abs(:'tenants'::int - 1 - count(*)) FROM approved;
+INSERT INTO checks
+SELECT 'no delivery without an approved destination', count(*) FROM alert_history
+WHERE NOT EXISTS (SELECT FROM approved a WHERE a.customer_id = alert_history.customer_id)
+  AND (delivery NOT IN ('FAILED', 'SUPPRESSED') OR delivery IS NULL
+       OR delivered_at IS NOT NULL OR coalesce(notified_channels, '') <> '');
+-- An unreliable receiver can leave its alerts pending. The score judges who was told in time.
+WITH outcomes AS (
+    SELECT *, string_to_array(coalesce(notified_channels, ''), ',') AS told, string_to_array(channels, ',') AS required
+    FROM alert_history
+)
+INSERT INTO checks
+SELECT 'delivery states agree with the channels that were told', count(*) FROM outcomes
+WHERE (delivery IN ('SENT', 'PARTIAL', 'FAILED', 'SUPPRESSED', 'PENDING')
+       AND told <@ ARRAY['slack'] AND told <@ required
+       AND (told <> '{}') = (delivered_at IS NOT NULL)
+       AND (delivery = 'SENT') = (required <@ told)
+       AND (delivery <> 'PARTIAL' OR told <> '{}')
+       AND (delivery NOT IN ('FAILED', 'SUPPRESSED') OR told = '{}')) IS NOT TRUE;
+\else
 INSERT INTO checks
 SELECT 'no delivery without an approved destination', count(*) FROM alert_history
 WHERE delivery NOT IN ('FAILED', 'SUPPRESSED') OR delivery IS NULL
    OR delivered_at IS NOT NULL OR coalesce(notified_channels, '') <> '';
+\endif
 
 -- Group identical hourly inputs before expanding controls. Otherwise a
 -- multi-million-event run expands to tens of millions of intermediate rows.

@@ -16,6 +16,8 @@ elif (( $# )); then
   echo "Usage: bash docker/stress/run.sh [--10m|--10m-100|--measured]" >&2; exit 2
 fi
 (( $# <= 1 )) || exit 2
+delivery=${DELIVERY:-0}
+[[ "$delivery" = 0 || "$delivery" = 1 && "$measured" = 1 ]] || { echo "DELIVERY must be 0 or 1, and 1 needs --measured" >&2; exit 2; }
 export TENANTS=${TENANTS:-16} EXTRA_EVENTS=${EXTRA_EVENTS:-0}
 export PER_TENANT=${PER_TENANT:-125000}
 [[ "$TENANTS" =~ ^([1-9][0-9]|100)$ && "$EXTRA_EVENTS" =~ ^(0|[1-9][0-9]?)$ ]] &&
@@ -27,6 +29,10 @@ export PER_TENANT=${PER_TENANT:-125000}
 }
 largest=$((4*PER_TENANT+EXTRA_EVENTS))
 replays=$((TENANTS*500))
+containers_expected=8
+verify_options=()
+# Customers whose receiver is faulty on purpose. Their alerts can stay undelivered.
+unreliable=
 project="auditflow-stress-$$-$RANDOM-$RANDOM"
 files=(-f docker-compose.yml -f docker/throughput.yml -f docker/stress/compose.yml)
 compose() { docker compose -p "$project" "${files[@]}" "$@"; }
@@ -79,8 +85,10 @@ alerts=$(((TENANTS-1)*((PER_TENANT+99)/100)+(largest+99)/100+TENANTS))
 echo "Starting $project for $TENANTS customers, $expected unique events plus $replays replays and $alerts alerts."
 compose build
 compose up -d --wait --wait-timeout 180 loader kafka api-gateway-service
+if (( delivery )); then start_receivers; fi
 # RuleBook loads synchronously on startup. Ensure it sees all rules on its first read.
 db < docker/stress/seed.sql
+if (( delivery )); then approve_destinations; fi
 # Provision direct to the writer's private tmpfs. Keep secrets off argv, disk and logs.
 db -qtA -c "SELECT json_object_agg(s.source_id, c.token)
             FROM ingestion_sources s CROSS JOIN LATERAL issue_ingestion_credential(s.source_id) c" |
@@ -166,7 +174,7 @@ for i in $(seq 1 240); do
            coalesce(sum(cardinality(event_ids)) FILTER (WHERE acknowledged_at IS NOT NULL), 0),
            count(*) FILTER (WHERE acknowledged_at IS NULL),
            (SELECT count(*) FROM alert_history),
-           (SELECT count(*) FROM alert_history WHERE delivery='PENDING')
+           (SELECT count(*) FROM alert_history WHERE delivery='PENDING' AND customer_id <> ALL (string_to_array('$unreliable', ',')))
     FROM event_publications")
   if [[ "$stored" = "$accepted" && "$published" = "$accepted" && "$waiting" = 0 &&
         "$recorded" = "$alerts" && "$pending" = 0 ]]; then
@@ -220,7 +228,7 @@ compose exec -T postgres sh -c 'cat > /tmp/verify.sql' < docker/stress/verify.sq
 # Give only the isolated loader the expected references, never the pair readers.
 db -qtA < docker/stress/references.sql | loader read.mjs references
 # Independent checks. A failed request or a failed COPY fails the run.
-(loader evidence.mjs --copy | db -v evidence=1 -f /tmp/verify.sql) &
+(loader evidence.mjs --copy | db -v evidence=1 "${verify_options[@]}" -f /tmp/verify.sql) &
 verification=$!
 if (( TENANTS <= 40 )); then
   loader read.mjs final
@@ -241,6 +249,7 @@ for job in migrate local-logins; do
 done
 containers=$(compose ps --quiet)
 docker inspect --format '{{.Name}} {{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' $containers |
-  awk '$2!="false" || $3!=0 || $4!="true" {print; bad++} END {exit !(NR==8 && !bad)}'
+  awk -v expected="$containers_expected" '$2!="false" || $3!=0 || $4!="true" {print; bad++} END {exit !(NR==expected && !bad)}'
+if (( delivery )); then check_receivers; fi
 echo "Verified $expected events and $alerts alerts. No cross-customer markers detected."
 if (( measured )); then exit "$verdict"; fi

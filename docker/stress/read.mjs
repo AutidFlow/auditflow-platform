@@ -4,6 +4,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { consistent } from './delivery.mjs';
+import { settings } from './schedule.mjs';
 
 const mode = process.argv[2] ?? 'final';
 // A separate pair reader has neither a signing key nor a fixture clock.
@@ -24,6 +26,9 @@ const admin = ['customer-admins'];
 const operator = ['operators'];
 const adminOperator = [...admin, ...operator];
 const afterDrain = ['final', 'owners', 'reports'].includes(mode);
+// Without this option nothing may be delivered. With it, one customer still has no approval.
+const receivers = afterDrain && settings(process.env).delivery?.receivers;
+const approved = tenant => Boolean(receivers) && receivers[tenant] !== 'unapproved';
 const referenceFile = tenant => '/tmp/references-' + tenant + '.json';
 const references = new Map();
 
@@ -162,8 +167,7 @@ function checkAlert(tenant, alert, context) {
     alert.event?.eventType === 'DATA_EXPORT' && alert.evidenceVerified === true,
     tenant + ' unexpected rule or unverified alert join');
   checkReference(tenant, alert.eventId, alert);
-  if (afterDrain) check(['FAILED', 'SUPPRESSED'].includes(alert.delivery) && !alert.notifiedChannels &&
-    !alert.deliveredAt, tenant + ' unexpected alert delivery');
+  if (afterDrain) check(consistent(alert, approved(tenant)), tenant + ' unexpected alert delivery');
   if (context) check(alert.evidenceKey === context.evidenceKey && alert.evidenceSha256 === context.evidenceSha256,
     tenant + ' alert evidence differs from event context');
   checkEvent(tenant, alert.event, alert.eventId);

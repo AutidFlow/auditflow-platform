@@ -7,21 +7,23 @@ files+=(-f docker/stress/measured.yml)
 results=${RESULTS:-target/stress/$project}
 stats_job=
 verdict=0
+if (( delivery )); then source docker/stress/delivery.sh; fi
 
 plan_measurement() {
   local volumes
   volumes=$(compose run --rm --no-deps -T loader node schedule.mjs) || exit 2
   read -r PER_TENANT largest <<<"$volumes"
   export PER_TENANT LARGEST=$largest
+  if (( delivery )); then plan_delivery; fi
   mkdir -p "$results"
 }
 
-# psql runs in the database container and answers the loader through this pipe.
+# psql runs in the database container and answers a service through this pipe.
 check_clock() {
   local answers questions pid
   coproc CLOCK { db -qtA; }
   answers=${CLOCK[0]} questions=${CLOCK[1]} pid=$CLOCK_PID
-  loader clock.mjs "$1" <&"$answers" >&"$questions"
+  compose exec -T "$1" node clock.mjs "$2" <&"$answers" >&"$questions"
   exec {questions}>&- {answers}<&-
   wait "$pid" || true
 }
@@ -59,7 +61,8 @@ pause_stage() {
 }
 
 start_measurement() {
-  check_clock before
+  check_clock loader before
+  if (( delivery )); then check_clock receivers before; fi
   db -qtA -c "SET application_name = 'stress-queues'" -f - < docker/stress/queues.sql > "$results/queues.txt" 2> "$results/queues.err" &
   queues_job=$!
   (while :; do
@@ -79,20 +82,25 @@ start_measurement() {
 
 # Wait until nothing is waiting any more, but not beyond the drain deadline.
 finish_measurement() {
-  local left until receipts stored waiting
+  local left until receipts stored waiting told
   wait "$pairs_job"
   left=$(loader -e 'console.log(Math.max(0, Math.ceil((require("/tmp/started.json").deadlineMs - Date.now()) / 1000)))')
   until=$((SECONDS+left))
   receipts=$(loader -e 'console.log(require("/tmp/intake.json").accepted)')
   while :; do
-    read -r stored waiting < <(db -tA -F ' ' -c "
+    read -r stored waiting told < <(db -tA -F ' ' -c "
       SELECT (SELECT coalesce(sum(n),0) FROM audit_event_counts WHERE dimension='total'),
-             count(*) FROM event_publications WHERE acknowledged_at IS NULL")
-    if [[ "$receipts" = "$expected" && "$stored" = "$expected" && "$waiting" = 0 ]] || (( SECONDS >= until )); then break; fi
+             count(*),
+             (SELECT count(*) = $alerts AND count(*) FILTER (
+                WHERE delivery='PENDING' AND customer_id <> ALL (string_to_array('$unreliable', ','))) = 0 FROM alert_history)
+      FROM event_publications WHERE acknowledged_at IS NULL")
+    if (( ! delivery )); then told=t; fi
+    if [[ "$receipts" = "$expected" && "$stored" = "$expected" && "$waiting" = 0 && "$told" = t ]] || (( SECONDS >= until )); then break; fi
     sleep 2
   done
   db -qtA -v batch="${BATCH:-100}" -f - < docker/stress/stages.sql > "$results/stages.txt"
-  check_clock after
+  if (( delivery )); then collect_deliveries; fi
+  check_clock loader after
   stop_samplers
   kill -0 "$queues_job" 2>/dev/null || echo "The sampling of waiting events ended early. See $results/queues.err" >&2
   end_sessions stress-queues
@@ -106,15 +114,15 @@ finish_measurement() {
   loader -e 'process.stdout.write(require("fs").readFileSync("/tmp/result.json"))' > "$results/result.json"
   loader -e 'process.stdout.write(JSON.stringify(require("/tmp/run.json").batches))' > "$results/batches.json"
   echo "Full result in $results/result.json"
-  [[ "$verdict" =~ ^[034]$ ]] || { echo "The run could not be scored" >&2; exit 1; }
+  [[ "$verdict" =~ ^[034]$ ]] || { echo "The run could not be scored, or an alert reached the wrong place" >&2; exit 1; }
 }
 
 # The remaining checks reconcile every single event, so they need all of them.
 require_all_finished() {
   local unfinished
-  unfinished=$(loader -e 'console.log(require("/tmp/result.json").unfinished.total)')
-  if [[ "$unfinished" != 0 ]]; then
-    echo "Skipped reconciliation, because $unfinished events did not finish."
+  unfinished=$(loader -e 'const r = require("/tmp/result.json"); console.log(r.unfinished.total, r.delivery?.waiting ?? 0)')
+  if [[ "$unfinished" != '0 0' ]]; then
+    echo "Skipped reconciliation, because ${unfinished% *} events and ${unfinished#* } required alerts did not finish."
     [[ "$verdict" != 0 ]] || verdict=1
     exit "$verdict"
   fi
