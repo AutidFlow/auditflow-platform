@@ -177,8 +177,8 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         boolean rotated = !page.matches;
         if (rotated) {
             // Replaying retained rows is safe. Guessing a new offset can lose evidence.
-            page = read(jdbc, new Checkpoint(0, null, settled.since(), settled.log(), settled.openLogins()),
-                    settings.startedAt());
+            // They can be older than the open logins, so they cannot prove one.
+            page = read(jdbc, new Checkpoint(0, null, settled.since(), settled.log(), Map.of()), settings.startedAt());
         }
         LogState state = new LogState(settings.toTable() && !settings.silent(), settings.text(), settings.changedAt());
         return finish(page, settings, state, rotated);

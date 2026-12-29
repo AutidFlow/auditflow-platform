@@ -212,6 +212,20 @@ class MySqlGeneralLogCollectorIntegrationTest {
     }
 
     @Test
+    void aLogThatWasReplacedProvesNothingAboutTheLoginsBeforeIt() throws Exception {
+        drain(collector(500, Duration.ZERO));
+        try (var client = java.sql.DriverManager.getConnection(MYSQL.getJdbcUrl(), "test", "test")) {
+            keepOnlyTheLoginOf(idOf(client));
+            assertThat(actions(drain(collector(500, Duration.ZERO)))).contains("LOGIN_ATTEMPT");
+            db.execute("TRUNCATE TABLE mysql.general_log");
+            client.createStatement().execute("SELECT 1 AS after_replacement");
+            // What is in the new table can be older than the login, and of another session with its number
+            assertThat(actions(drain(collector(500, Duration.ZERO)))).contains("SELECT", "AUDIT_CONFIG_CHANGE")
+                    .doesNotContain("LOGIN_SUCCESS");
+        }
+    }
+
+    @Test
     void aLoginThatADatabaseRefusedNeverLooksLikeASuccess() {
         var collector = collector(1, Duration.ZERO);
         drain(collector);

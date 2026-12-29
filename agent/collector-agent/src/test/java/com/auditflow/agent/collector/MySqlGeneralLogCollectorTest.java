@@ -201,6 +201,49 @@ class MySqlGeneralLogCollectorTest {
     }
 
     @Test
+    void theEndOfASessionThatWasRefusedProvesNothingWhenItsLoginNamedNobody() {
+        LogRow connect = new LogRow("mysql-unnamed", NOW, "[] @  [127.0.0.1]", 42, false, "Connect", "");
+        LogRow denied = row("Init DB", "Access denied for user 'private'@'%' to database 'x'");
+        Instant start = NOW.minusSeconds(3600);
+        for (LogRow next : new LogRow[] {row("Quit", ""), row("Query", "SET autocommit=1")}) {
+            var together = interpreter();
+            together.add(connect);
+            together.add(denied);
+            together.add(next);
+            var first = interpreter();
+            first.add(connect);
+            var second = interpreter(first.openLogins(), start);
+            second.add(denied);
+            var third = interpreter(second.openLogins(), start);
+            third.add(next);
+
+            String[] expected = next.command().equals("Quit") ? new String[0] : new String[] {"LOGIN_SUCCESS"};
+            assertThat(third.events()).extracting(AuditEvent::getAction).containsExactly(expected);
+            assertThat(together.events()).extracting(AuditEvent::getAction).startsWith("LOGIN_FAILURE");
+            assertThat(together.events().subList(1, together.events().size())).isEqualTo(third.events());
+        }
+    }
+
+    @Test
+    void aSecondRefusalProvesNothingEitherWhenTheLoginNamedNobody() {
+        var rows = interpreter();
+        rows.add(new LogRow("mysql-unnamed", NOW, "[] @  [127.0.0.1]", 42, false, "Connect", ""));
+        for (String id : new String[] {"mysql-refused-1", "mysql-refused-2"}) {
+            rows.add(new LogRow(id, NOW, "private[private] @ localhost [127.0.0.1]", 42, false, "Init DB",
+                    "Access denied for user 'private'@'%' to database 'x'"));
+        }
+        assertThat(rows.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE", "LOGIN_FAILURE");
+        assertThat(rows.events()).extracting(AuditEvent::getEventId).doesNotHaveDuplicates();
+    }
+
+    @Test
+    void aRefusalInALaterReadIsAFailedLoginEvenWhenTheServerDoesNotSayWhenItStarted() {
+        var later = interpreter(afterALogin(), null);
+        later.add(row("Init DB", "Access denied for user 'private'@'%' to database 'x'"));
+        assertThat(later.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+    }
+
+    @Test
     void afterARestartARefusedDatabaseIsNotTheOutcomeOfAnOlderLogin() {
         var restarted = interpreter(afterALogin(), NOW.plusSeconds(1));
         restarted.add(new LogRow("mysql-later", NOW.plusSeconds(2), "other[other] @ localhost []", 42, false,
@@ -216,10 +259,29 @@ class MySqlGeneralLogCollectorTest {
                     "Query", "SET autocommit=1"));
             assertThat(restarted.events()).isEmpty();
         }
-        // read late, but written before the restart
+        // Both from before the last restart: there can have been another one between them
         var backlog = interpreter(afterALogin(), NOW.plusSeconds(1));
         backlog.add(row("Query", "SET autocommit=1"));
-        assertThat(backlog.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_SUCCESS");
+        assertThat(backlog.events()).isEmpty();
+        var refused = interpreter(afterALogin(), NOW.plusSeconds(1));
+        refused.add(row("Init DB", "Access denied for user 'private'@'%' to database 'x'"));
+        assertThat(refused.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+    }
+
+    @Test
+    void anAttemptThatWasDeliveredNeverComesBackAsSomethingElseUnderItsId() {
+        String attempt = afterALogin().get(42L).eventId();
+        for (LogRow next : new LogRow[] {row("Query", "SET autocommit=1"), row("Quit", ""),
+                row("Init DB", "Access denied for user 'private'@'%' to database 'x'")}) {
+            // the agent stopped before it could commit, and reads the login again together with what followed
+            var again = interpreter();
+            again.add(row("Connect", "user@host on db using TCP/IP"));
+            again.add(next);
+            assertThat(again.events()).singleElement().satisfies(event -> {
+                assertThat(event.getAction()).isIn("LOGIN_SUCCESS", "LOGIN_FAILURE");
+                assertThat(event.getEventId()).startsWith("mysql-").isNotEqualTo(attempt);
+            });
+        }
     }
 
     @Test

@@ -67,6 +67,18 @@ class CheckpointStoreTest {
     }
 
     @Test
+    void aDamagedOpenLoginIsNeverTrusted() throws Exception {
+        store().save(saved(3));
+        Path file = dir.resolve("agent.checkpoint");
+        String good = Files.readString(file);
+        for (String part : new String[] {"\"eventId\":\"mysql-login\",", "\"time\":\"" + WHEN + "\",", "\"unnamed\":false,"}) {
+            assertThat(good).contains(part);
+            Files.writeString(file, good.replace(part, ""));
+            assertThatIllegalStateException().as(part).isThrownBy(store()::load);
+        }
+    }
+
+    @Test
     void aLeftoverTempFileIsNeverTrustedOrOverwritten() throws Exception {
         Path tmp = dir.resolve("agent.checkpoint.tmp");
         Files.writeString(tmp, "not a checkpoint");

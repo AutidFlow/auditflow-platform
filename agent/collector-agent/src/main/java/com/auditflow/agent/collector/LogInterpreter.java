@@ -109,21 +109,26 @@ final class LogInterpreter {
 
     private boolean awaitsOutcome(LogRow row) {
         OpenLogin login = earlier.get(row.threadId());
-        return attempts.containsKey(row.threadId()) || login != null && !login.refused() && sameServerRun(login, row);
+        // A refusal counts unless a restart is known to lie between. Only a success needs the proof that none does.
+        // A second refusal shows that the session is logged in, except when its login named nobody
+        return attempts.containsKey(row.threadId()) || login != null && (!login.refused() || login.unnamed())
+                && (startedAt == null || !login.time().isBefore(startedAt) || row.time().isBefore(startedAt));
     }
 
     private void loginFailed(LogRow row) {
         AuditEvent failure = event(row, EventType.AUTH_EVENT, LOGIN_FAILURE, null);
-        earlier.remove(row.threadId());
+        OpenLogin login = earlier.remove(row.threadId());
+        boolean unnamed = login != null && login.unnamed();
         Integer attempt = attempts.remove(row.threadId());
         if (attempt == null) {
             events.add(failure);
         } else {
+            unnamed = events.get(attempt).getUserId().equals(Account.UNKNOWN);
             events.set(attempt, failure);
         }
         if (row.command().equals("Init DB")) {
             // Somebody who is logged in gets the same row. Whatever follows then tells
-            earlier.put(row.threadId(), new OpenLogin(row.id(), row.time(), false, true));
+            earlier.put(row.threadId(), new OpenLogin(row.id(), row.time(), unnamed, true));
         }
     }
 
@@ -144,7 +149,9 @@ final class LogInterpreter {
         // follows is its end, nothing tells whether it was refused.
         boolean refusedPerhaps = attempt.getUserId().equals(Account.UNKNOWN) && row.command().equals("Quit");
         Account account = Account.of(row.userHost());
+        // The attempt can have been delivered under its own id, by an agent that stopped before it could commit
         events.set(index, attempt.toBuilder()
+                .eventId("mysql-" + Hash.of(16, attempt.getEventId(), "|", row.id()))
                 .userId(account.user())
                 .ipAddress(account.address())
                 .action(refusedPerhaps ? LOGIN_ATTEMPT : LOGIN_SUCCESS)
@@ -153,16 +160,16 @@ final class LogInterpreter {
 
     private void earlierLoginSucceeded(LogRow row) {
         OpenLogin login = earlier.remove(row.threadId());
-        if (login == null || login.unnamed() && row.command().equals("Quit") || !sameServerRun(login, row)) {
+        if (login == null || login.unnamed() && row.command().equals("Quit") || !ofThisServerRun(login)) {
             return;
         }
         events.add(event(row, EventType.AUTH_EVENT, LOGIN_SUCCESS, null).toBuilder()
                 .eventId("mysql-" + Hash.of(16, login.eventId(), "|", row.id(), "|later")).build());
     }
 
-    /** After a restart the same number is another session. */
-    private boolean sameServerRun(OpenLogin login, LogRow row) {
-        return startedAt != null && (!login.time().isBefore(startedAt) || row.time().isBefore(startedAt));
+    /** After a restart the same number is another session, and of earlier restarts nothing is known. */
+    private boolean ofThisServerRun(OpenLogin login) {
+        return startedAt != null && !login.time().isBefore(startedAt);
     }
 
     private void reportUse(LogRow row) {
