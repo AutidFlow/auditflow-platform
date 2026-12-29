@@ -889,10 +889,8 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                 .as("the other events of the batch are stored").containsExactly("{5}", "{5}");
 
         // As in the runbook. The record that is there is proven to be the one that was accepted later
-        long gone = jdbc.queryForObject("SELECT min(id) FROM accepted_batches", Long.class);
         long there = jdbc.queryForObject("SELECT max(id) FROM accepted_batches", Long.class);
         assertThat(jdbc.queryForObject("SELECT give_disputed_record(?, 5)", Long.class, there)).as("nobody else had it").isNull();
-        jdbc.update(MARK_LOST, gone);
         for (int sweep = 0; sweep < 2; sweep++) {
             assertThat(report("first", early)).isEqualTo("INCOMPLETE lost=1");
             assertThat(report(other)).isEqualTo("COMPLETE");
@@ -920,9 +918,58 @@ class AcceptedEventsTest extends RuntimeLoginTest {
             reports("UNVERIFIED pending=1", "COMPLETE");
         }
         assertThat(jdbc.queryForObject("SELECT give_disputed_record(max(id), 5) FROM accepted_batches", Long.class)).isNull();
-        jdbc.update("UPDATE accepted_batches SET lost = true, disputed = false");
-        assertThat(report("first", early)).isEqualTo("INCOMPLETE lost=1");
-        reports("INCOMPLETE setAside=1", "COMPLETE");
+        for (int sweep = 0; sweep < 2; sweep++) {
+            assertThat(report("first", early)).isEqualTo("INCOMPLETE lost=1");
+            reports("INCOMPLETE setAside=1", "COMPLETE");
+            sweep();
+        }
+    }
+
+    /** The receipt is of the first event. It must not stand for the second one, however the sweeps fall. */
+    @ParameterizedTest
+    @CsvSource({"500, {5}", "1, {5}", "500, '{5,9}'"})
+    void aReceiptDoesNotCoverALaterEventOfTheSameSource(int atOnce, String later) throws Exception {
+        byte[] first = theLedgerIsKept();
+        Instant early = T.minusSeconds(5400);
+        accept(login("ingestion"), first, TOPIC, "{5}", early, early);
+        setAsideDamaged(5);
+        jdbc.update("UPDATE accepted_batches SET accepted_at = accepted_at - interval '2 minutes'");
+        jdbc.update("UPDATE set_aside_events SET recorded_at = recorded_at - interval '2 minutes'");
+        accept(login("ingestion"), first, TOPIC, later, T, T);
+        progress(TOPIC, 7);
+        for (int sweep = 0; sweep < 4; sweep++) {
+            sweep(login("enrichment"), atOnce);
+            if (sweep == 1) {
+                progress(TOPIC, 10);
+            }
+            assertThat(report("first")).as("after sweep " + sweep).startsWith("UNVERIFIED pending=");
+        }
+        reports("UNVERIFIED pending=1", "COMPLETE");
+        assertThat(report("first", early)).isEqualTo("INCOMPLETE setAside=1");
+    }
+
+    /** Storage has not passed the whole batch of the other claim, so no sweep has looked at it yet. */
+    @ParameterizedTest
+    @CsvSource({"third, false", "first, false", "first, true"})
+    void aDecisionAlsoSettlesAClaimWhoseBatchIsNotStoredYet(String other, boolean damaged) throws Exception {
+        byte[] first = theLedgerIsKept();
+        byte[] second = other.equals("first") ? first : covered(other);
+        Instant early = T.minusSeconds(5400);
+        accept(login("ingestion"), first, TOPIC, "{5}", early, early);
+        accept(second, TOPIC, "{5,9}");
+        if (damaged) {
+            setAsideDamaged(5);
+        }
+        progress(TOPIC, 7);
+        sweep();
+        assertThat(give("first", 5)).as("nobody else had it").isNull();
+        assertThat(report(other)).isEqualTo("INCOMPLETE pending=1 lost=1");
+        progress(TOPIC, 10);
+        for (int sweep = 0; sweep < 2; sweep++) {
+            sweep();
+            assertThat(report(other)).isEqualTo("INCOMPLETE lost=1");
+            assertThat(report("first", early)).isEqualTo(damaged ? "INCOMPLETE setAside=1" : "COMPLETE");
+        }
     }
 
     /** Requests of many customers are on their way at once, so their positions alternate. */
@@ -1036,7 +1083,6 @@ class AcceptedEventsTest extends RuntimeLoginTest {
 
         // As in the runbook. The record that is there is proven to be the third customer's
         assertThat(give("third", 5)).as("nobody had it").isNull();
-        jdbc.update(MARK_LOST, disputed("first"));
         for (int sweep = 0; sweep < 2; sweep++) {
             reports("INCOMPLETE lost=1", "COMPLETE");
             assertThat(report("third")).isEqualTo("INCOMPLETE setAside=1");
@@ -1074,8 +1120,7 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         if (settled) {
             assertThat(jdbc.queryForObject("SELECT customer_id FROM accepted_batches WHERE id = ? AND lost", String.class, lost)).isEqualTo("third");
         } else {
-            assertThat(lost).as("its own claim is still there").isNull();
-            jdbc.update(MARK_LOST, disputed("third"));
+            assertThat(lost).as("its own claim was still there, and is on record as lost now").isNull();
         }
         for (int sweep = 0; sweep < 2; sweep++) {
             reports("INCOMPLETE setAside=1", "COMPLETE");
@@ -1126,7 +1171,6 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         sweep();
 
         assertThat(give("first", 5)).isNotNull();
-        jdbc.update(MARK_LOST, disputed("third"));
         assertThat(report("third", early)).isEqualTo("INCOMPLETE lost=1");
         assertThat(report("third")).isEqualTo("INCOMPLETE lost=2");
         reports("INCOMPLETE setAside=1", "COMPLETE");
@@ -1313,8 +1357,6 @@ class AcceptedEventsTest extends RuntimeLoginTest {
                 FROM owner_of_damaged('audit-events', ?, 0, ?, ?::timestamptz) o
                 ON CONFLICT DO NOTHING""", TOPIC, offset, T.toString(), TOPIC, offset, T.toString());
     }
-
-    private static final String MARK_LOST = "UPDATE accepted_batches SET lost = true, disputed = false WHERE id = ?";
 
     private long disputed(String customer) {
         return jdbc.queryForObject("SELECT id FROM accepted_batches WHERE disputed AND customer_id = ?", Long.class, customer);

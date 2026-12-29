@@ -210,7 +210,7 @@ before and alerts one less, but the new ones hold the ID too. For events they to
   stay, and so does the disclosure. A row marked `disputed` claims a position
   that another row claims too, or a damaged record that is or may be another customer's, or came long after its receipt. It stays until
   [somebody has decided](RECOVERY.md#damaged-records). The owner does that with
-  `give_disputed_record`, which settles the claim. If the record is damaged, that moves the receipt and keeps the event of whoever had it as lost.
+  `give_disputed_record`, which settles the claim. If the record is damaged, that moves the receipt and keeps the event of whoever had it as lost. All other claims on the position become lost too.
 - `alert_history.rule_id` stays when the rule is deleted. Taking it off every alert of a rule, as
   before V19, could take longer than any request may, and alerting waited for it. There is no foreign key any more. A trigger
   refuses an alert with the rule of another customer, and every query looks up a rule

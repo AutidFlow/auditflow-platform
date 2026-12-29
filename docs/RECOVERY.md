@@ -401,6 +401,8 @@ show one customer the line of another.
       `accepted_batches`. If the row is not there, the claim was newer than the backup. Then, if the record
       was damaged, add a lost event for the customer who was given the record,
       [as for one that is found missing](PUBLICATION.md#events-that-are-found-missing-later).
+      Do the same for every other claim that the decision made lost and that is not in
+      `accepted_batches` now. The rows that you saved after the decision show them.
       Both procedures end with saving what is on record. **Do not do that yet.**
     - Read the pair of files from step 1 back, with `psql` as the owner. What is there already
       stays as it is:
@@ -456,7 +458,7 @@ would do to that report if nobody repeated it.
 | Mark or add a lost event by hand | yes | **reads complete**, step 11 |
 | `note_interruption` | yes | **reads complete** for everybody, step 11 |
 | `accept_lost_log`, `accept_replaced_topic` | yes, with the time you gave | **can read complete**: the events are gone from the topic. The worker always finds a replaced topic again, step 10, but a lost log only if its older position is affected. So note an interruption for each lost log, step 11 |
-| `give_disputed_record` | yes, with the row's customer, source, position and event time | **can read complete** for the customer who was given the record, if their claim is newer than the backup. Step 11 |
+| `give_disputed_record` | yes, with the row's customer, source, position and event time | **can read complete** for the customer who was given the record, and for whoever else claimed the position, if their claim is newer than the backup. Step 11 |
 | `forget_ledger` | yes | its notices are gone, and this restore needs its own. Steps 9 and 11 |
 | Delete a claim or a lost row that is proven false | yes, with the proof | incomplete, step 11 |
 | Enroll a source | list of changes | **reads complete** without it, step 6 |
@@ -562,18 +564,28 @@ or not. There are two explanations:
 The receipt of a damaged record keeps the customer it has, or none, and nothing moves from
 one customer to the other. A claim that does not match the receipt stays in the
 ledger as `disputed`, and so do all claims on a position that has more than one, also if its record is stored.
-The event is pending in the reports of whoever made the claim, unless they have the receipt.
+The event is pending in the reports of whoever made the claim, unless the receipt is of that very event.
 The counter `auditflow.enrichment.disputed` goes up and the log has an error.
 Create an alarm for it too.
 
-An entry that was made more than a minute after a receipt without a customer is
+An entry that was made more than a minute after the receipt is
 disputed as well. Intake needs only seconds, so the entry can be about another
 record. It was stopped for that long, or its claim is false. The event stays pending
 for that customer until you decide.
 
+This lists every claim on a disputed position:
+
 ```sql
-SELECT id, customer_id, source_id, topic_id, partition, offsets, accepted_at FROM accepted_batches WHERE disputed;
+SELECT id, disputed, customer_id, source_id, topic_id, partition, offsets, earliest, latest, accepted_at
+FROM accepted_batches b
+WHERE NOT lost AND EXISTS (SELECT FROM accepted_batches d WHERE d.disputed AND d.topic = b.topic AND d.topic_id = b.topic_id
+                           AND d.partition = b.partition AND d.offsets && b.offsets)
+ORDER BY topic_id, partition, offsets, accepted_at;
 ```
+
+A row that is not `disputed` yet belongs to a batch that storage has not passed. Step 3 deals with it
+too. If the record can be the one of that row, or before step 4, wait until it is disputed as well. Otherwise it counts as stored later, because
+the only other claim is gone.
 
 If the topic loses its log, the dispute is about a record that is gone. When
 [the owner accepts that](PUBLICATION.md#a-raw-topic-that-lost-its-log), the event
@@ -596,7 +608,8 @@ counts as lost for everybody who claimed it, and the rows are not disputed any m
    SELECT give_disputed_record(:id, :offset);
    ```
 
-   That settles the claim on that offset. If the record is damaged,
+   That settles the claim on that offset, and all other claims on it become lost, because the log has only
+   one record there. Decide a position only once. If the record is damaged,
    its receipt then stands for the event of that customer and has its time. If another customer had the receipt, their event is
    neither stored nor on the topic. Unless their own claim is still in the ledger, the function puts
    that event on record as lost and returns the `id` of the new row. If the receipt had no
@@ -606,7 +619,8 @@ counts as lost for everybody who claimed it, and the rows are not disputed any m
    First write down the customer, source, position and time of the claim, because the row
    can be gone afterwards.
 4. **Never delete a claim whose event is neither stored nor on the topic.** Nothing else
-   tells its customer, and the report would read complete. Mark it as lost:
+   tells its customer, and the report would read complete. If step 3 has not done it, because the record is
+   from none of the disputed rows, mark each of them as lost:
 
    ```sql
    UPDATE accepted_batches SET lost = true, disputed = false WHERE id = :id;
@@ -615,7 +629,7 @@ counts as lost for everybody who claimed it, and the rows are not disputed any m
    Do that for the whole row, even if only some of its `offsets` are gone. In doubt,
    treat a claim like this too. A disputed row has only the offsets in dispute. The other
    events of its batch are not in it, so if they are gone, step 1 applies to them.
-5. Delete a claim, or the row that step 3 returned, only if it is proven that intake never
+5. Delete a claim, or a row that step 3 marked as lost, only if it is proven that intake never
    accepted such an event.
    Then somebody else used the login of ingestion. Replace that login and every instance,
    and distrust all that the ledger got since. No customer's source is to blame.

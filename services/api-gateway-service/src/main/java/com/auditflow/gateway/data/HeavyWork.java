@@ -15,8 +15,8 @@ import java.util.function.Supplier;
 /**
  * Room for the requests that can cost far more than the rest. Each keeps a
  * database connection for as long as it takes, and the pool is shared by
- * every customer. So a customer gets only a few at a time, and all of them
- * together always leave connections for everything else. Whoever does not
+ * every customer. So a customer gets only a few at a time, and all long work and
+ * look-ups together always leave connections for everything else. Whoever does not
  * fit is told to come back (429), which the console does by itself. The answer
  * does not say which limit that was, because one of them is about the load of
  * the others. That is for the operator, in a metric.
@@ -28,7 +28,9 @@ import java.util.function.Supplier;
  *
  * <p>A change of a rule is short too, but it can wait for alerting, which
  * holds the rules of a whole batch. A customer waits with one connection
- * at most.
+ * at most. There is no limit for all of them together, so many customers who change
+ * rules at the same moment can take every connection until alerting is done or the
+ * statement times out.
  *
  * <p>Per instance of the gateway, like the pool it protects.
  */

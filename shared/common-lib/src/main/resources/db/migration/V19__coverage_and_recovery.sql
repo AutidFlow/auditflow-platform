@@ -478,8 +478,8 @@ $$;
 
 -- Remove what is stored. First give a receipt that is nobody's to the customer
 -- the record was accepted from: the entry may be newer than the receipt. If another
--- customer has the receipt, the claim is disputed. So it is
--- if nobody has it and the entry came long after it, because intake makes the
+-- customer has the receipt, or it is of another event, the claim is disputed. So it is
+-- if the entry came long after the receipt, because intake makes the
 -- entry within seconds of the record. And so is every claim on a position that another
 -- entry claims too, whoever made it and whatever the record is: one log gives
 -- a position to one record, so the broker lost the other one. Then nothing moves, and the
@@ -503,8 +503,9 @@ BEGIN
     ), claims AS (
         SELECT d.id, d.customer_id, d.source_id, CASE WHEN d.earliest = d.latest THEN d.earliest END AS occurred_at,
                s.topic, s.topic_id, s.partition, s.record_offset,
-               s.customer_id IS DISTINCT FROM d.customer_id
-                       AND (s.customer_id IS NOT NULL OR d.accepted_at > s.recorded_at + interval '1 minute')
+               s.customer_id IS NOT NULL AND s.customer_id <> d.customer_id OR d.accepted_at > s.recorded_at + interval '1 minute'
+                   OR s.source_id IS NOT NULL AND (s.source_id <> d.source_id OR s.occurred_at IS DISTINCT FROM
+                                                   CASE WHEN d.earliest = d.latest THEN d.earliest END)
                    OR EXISTS (SELECT FROM (SELECT * FROM ${flyway:defaultSchema}.accepted_batches a WHERE NOT a.lost
                                                 AND int8range(a.offsets[1], a.last_offset, '[]') @> s.record_offset OFFSET 0) o
                               WHERE o.topic = d.topic AND o.topic_id = d.topic_id AND o.partition = d.partition
@@ -580,9 +581,14 @@ BEGIN
         WHERE b.customer_id = tenant AND b.latest >= window_from AND b.earliest < window_to
           AND (b.lost OR ${flyway:defaultSchema}.is_stored(o.at, b.accepted_at, p.next_offset, p.verified_at) IS NOT TRUE
                -- Stored or set aside, but not certainly this event. Ours is null if the record was not damaged, and else
-               -- whether this customer has the receipt. That covers one event, so a second claim of theirs still waits
+               -- whether its receipt is of this event. A second claim of the same customer is about another one
                OR EXISTS (SELECT FROM (SELECT (
-                              SELECT s.customer_id IS NOT DISTINCT FROM tenant FROM ${flyway:defaultSchema}.set_aside_events s
+                              SELECT s.customer_id IS NOT DISTINCT FROM tenant
+                                     AND b.accepted_at <= s.recorded_at + interval '1 minute'
+                                     AND (s.source_id IS NULL
+                                          OR s.source_id = b.source_id AND s.occurred_at IS NOT DISTINCT FROM
+                                                                           CASE WHEN b.earliest = b.latest THEN b.earliest END)
+                                FROM ${flyway:defaultSchema}.set_aside_events s
                                WHERE s.consumer = 'enrichment' AND s.topic = b.topic AND s.topic_id = b.topic_id
                                  AND s.partition = b.partition AND s.record_offset = o.at AND s.log_lost_at = 'infinity'
                                  AND s.event_id IS NULL) AS ours) receipt
@@ -675,7 +681,8 @@ BEGIN
 END $$;
 
 -- For the owner, once the record at a disputed position is proven to be the one of
--- this claim. If it was not set aside as damaged, its event is stored or has a receipt of its own, and only
+-- this claim. Every other claim on the position is about an event that is gone, so it goes on
+-- record as lost, also if storage has not passed the rest of its batch yet. If the record was not set aside as damaged, its event is stored or has a receipt of its own, and only
 -- the claim goes. Otherwise the receipt is theirs then, with the time of their event. The
 -- event of whoever had the receipt is neither stored nor on the topic. If their own claim is
 -- settled, only the receipt knows of it, so it goes on record as lost. A claim that is newer than
@@ -710,6 +717,24 @@ BEGIN
                     receipt.recorded_at, true)
             RETURNING id INTO lost_id;
     END IF;
+    WITH others AS (
+        SELECT b.* FROM ${flyway:defaultSchema}.accepted_batches b
+        LEFT JOIN ${flyway:defaultSchema}.processing_progress p
+            ON p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition
+        WHERE b.topic = claim.topic AND b.topic_id = claim.topic_id AND b.partition = claim.partition
+          AND at_offset = ANY (b.offsets) AND b.id <> claim_id AND NOT b.lost
+          -- Else it can be of the new log
+          AND (p.broken_at IS NULL OR b.accepted_at < p.verified_at)
+    ), gone AS (
+        INSERT INTO ${flyway:defaultSchema}.accepted_batches
+            (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at, lost)
+        SELECT o.topic, o.topic_id, o.partition, ARRAY[at_offset], o.customer_id, o.source_id, o.earliest, o.latest,
+               o.accepted_at, true FROM others o
+    ), emptied AS (
+        DELETE FROM ${flyway:defaultSchema}.accepted_batches b USING others o WHERE b.id = o.id AND cardinality(o.offsets) = 1
+    )
+    UPDATE ${flyway:defaultSchema}.accepted_batches b SET offsets = array_remove(b.offsets, at_offset)
+      FROM others o WHERE b.id = o.id AND cardinality(o.offsets) > 1;
     UPDATE ${flyway:defaultSchema}.set_aside_events s
        SET customer_id = claim.customer_id, source_id = claim.source_id,
            occurred_at = CASE WHEN claim.earliest = claim.latest THEN claim.earliest END
