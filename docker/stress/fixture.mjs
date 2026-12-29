@@ -6,7 +6,7 @@ import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 
 function setting(name, fallback, min, max) {
-  const value = Number(process.env[name] ?? fallback);
+  const value = Number(process.env[name] || fallback);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
     throw Error(`${name} must be ${min}..${max}`);
   }
@@ -15,7 +15,8 @@ function setting(name, fallback, min, max) {
 export const tenants = Array.from({length:setting('TENANTS',16,16,100)},
   (_, i) => 'load-' + String(i+1).padStart(2, '0'));
 export const perTenant = setting('PER_TENANT',125000,500,500000);
-const largest = 4 * perTenant + setting('EXTRA_EVENTS',0,0,42);
+// Only a measured run sets the volume of the largest customer itself.
+const largest = setting('LARGEST', 4 * perTenant + setting('EXTRA_EVENTS',0,0,42), 500, 2000042);
 export const countFor = tenant => tenant === tenants[0] ? largest : perTenant;
 export const totalEvents = tenants.reduce((total,tenant) => total + countFor(tenant) + 1, 0);
 let credentials;

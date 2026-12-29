@@ -1,0 +1,27 @@
+# For measured runs only, on top of compose.yml.
+services:
+  postgres:
+    # The time at which a row became visible is not in the row. now() is the start of its transaction.
+    command: ["postgres", "-c", "track_commit_timestamp=on"]
+  loader:
+    environment:
+      LARGEST: ${LARGEST:-}
+      PROJECT: ${PROJECT:-}
+      REVISION: ${REVISION:-}
+      RATE: ${RATE:-}
+      BATCH: ${BATCH:-}
+      LARGEST_PERCENT: ${LARGEST_PERCENT:-}
+      WARMUP_SECONDS: ${WARMUP_SECONDS:-}
+      MEASURE_SECONDS: ${MEASURE_SECONDS:-}
+      BURST_RATE: ${BURST_RATE:-}
+      BURST_SECONDS: ${BURST_SECONDS:-}
+      DRAIN_SECONDS: ${DRAIN_SECONDS:-}
+      PAUSE_STAGE: ${PAUSE_STAGE:-}
+      PAUSE_AT: ${PAUSE_AT:-}
+      PAUSE_SECONDS: ${PAUSE_SECONDS:-}
+      ACCEPT_LIMIT_MS: ${ACCEPT_LIMIT_MS:-}
+      SEARCH_LIMIT_MS: ${SEARCH_LIMIT_MS:-}
+      EMPTY_LIMIT_SECONDS: ${EMPTY_LIMIT_SECONDS:-}
+      CLOCK_LIMIT_MS: ${CLOCK_LIMIT_MS:-}
+      OWN_DELAY_LIMIT_MS: ${OWN_DELAY_LIMIT_MS:-}
+      OTHER_CPU_LIMIT_PERCENT: ${OTHER_CPU_LIMIT_PERCENT:-}

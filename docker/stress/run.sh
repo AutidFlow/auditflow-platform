@@ -3,12 +3,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_PROFILES=app MSYS_NO_PATHCONV=1
-if [[ "${1:-}" = "--10m-100" ]]; then
+measured=0
+if [[ "${1:-}" = "--measured" ]]; then
+  measured=1
+  # The schedule sets the volumes, from RATE and the other settings in the README.
+  unset PER_TENANT EXTRA_EVENTS LARGEST
+elif [[ "${1:-}" = "--10m-100" ]]; then
   export TENANTS=100 PER_TENANT=97086 EXTRA_EVENTS=42
 elif [[ "${1:-}" = "--10m" ]]; then
   export TENANTS=32 PER_TENANT=285713 EXTRA_EVENTS=13
 elif (( $# )); then
-  echo "Usage: bash docker/stress/run.sh [--10m|--10m-100]" >&2; exit 2
+  echo "Usage: bash docker/stress/run.sh [--10m|--10m-100|--measured]" >&2; exit 2
 fi
 (( $# <= 1 )) || exit 2
 export TENANTS=${TENANTS:-16} EXTRA_EVENTS=${EXTRA_EVENTS:-0}
@@ -20,14 +25,15 @@ export PER_TENANT=${PER_TENANT:-125000}
 [[ "$PER_TENANT" =~ ^[1-9][0-9]{2,5}$ ]] && (( PER_TENANT >= 500 && PER_TENANT <= 500000 )) || {
   echo "PER_TENANT must be 500..500000" >&2; exit 2
 }
-expected=$(((TENANTS+3)*PER_TENANT+TENANTS+EXTRA_EVENTS))
-alerts=$(((TENANTS-1)*((PER_TENANT+99)/100)+(4*PER_TENANT+EXTRA_EVENTS+99)/100+TENANTS))
+largest=$((4*PER_TENANT+EXTRA_EVENTS))
 replays=$((TENANTS*500))
 project="auditflow-stress-$$-$RANDOM-$RANDOM"
-compose() { docker compose -p "$project" -f docker-compose.yml -f docker/throughput.yml -f docker/stress/compose.yml "$@"; }
-db() { compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -v tenants="$TENANTS" -v extra_events="$EXTRA_EVENTS" -v per_tenant="$PER_TENANT" -U auditflow "$@"; }
+files=(-f docker-compose.yml -f docker/throughput.yml -f docker/stress/compose.yml)
+compose() { docker compose -p "$project" "${files[@]}" "$@"; }
+db() { compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -v tenants="$TENANTS" -v extra_events="$EXTRA_EVENTS" -v per_tenant="$PER_TENANT" -v largest="$largest" -U auditflow "$@"; }
 loader() { compose exec -T loader node "$@"; }
 kafka() { compose exec -T -e KAFKA_HEAP_OPTS=-Xmx96m kafka "/opt/kafka/bin/$1.sh" --bootstrap-server kafka:19092 "${@:2}"; }
+loader_tests() { compose run --rm --no-deps -T loader sh -c 'node --test --test-reporter=dot *.test.mjs'; }
 pair_readers() (
   jobs_to_check=()
   readers=10
@@ -51,6 +57,7 @@ pair_readers() (
 )
 finish() {
   local code=$?
+  if (( measured )); then stop_samplers; fi
   if (( code != 0 )); then compose ps -a || true; fi
   if (( code != 0 )) && [[ "${KEEP_ON_FAILURE:-0}" = 1 ]]; then
     echo "Retained isolated Docker project $project for diagnosis."
@@ -62,7 +69,13 @@ finish() {
 # Refuse to touch a pre-existing project, even on an unlikely name collision.
 source docker/local-project.sh
 require_fresh_project "$project"
+if (( measured )); then source docker/stress/measured.sh; fi
 trap finish EXIT
+compose build loader
+loader_tests
+if (( measured )); then plan_measurement; fi
+expected=$(((TENANTS-1)*PER_TENANT+largest+TENANTS))
+alerts=$(((TENANTS-1)*((PER_TENANT+99)/100)+(largest+99)/100+TENANTS))
 echo "Starting $project for $TENANTS customers, $expected unique events plus $replays replays and $alerts alerts."
 compose build
 compose up -d --wait --wait-timeout 180 loader kafka api-gateway-service
@@ -90,7 +103,12 @@ loader security.mjs before
 db -q < docker/stress/revoke.sql
 loader security.mjs after
 started=$SECONDS
-loader write.mjs &
+if (( measured )); then
+  start_measurement
+  loader measure.mjs &
+else
+  loader write.mjs &
+fi
 writer=$!
 loader read.mjs live &
 reader=$!
@@ -122,7 +140,9 @@ while kill -0 "$writer" 2>/dev/null; do
   fi
 done
 wait "$writer"
+if (( measured )); then finish_measurement; fi
 wait "$reader"
+if (( measured )); then require_all_finished; fi
 read -r accepted replayed < <(loader -e 'const result = require("/tmp/intake.json"); console.log(result.accepted,result.replayed)')
 [[ "$accepted" = "$expected" && "$replayed" = "$replays" ]]
 if (( TENANTS > 40 && expected >= 10000000 )); then
@@ -215,3 +235,4 @@ containers=$(compose ps --quiet)
 docker inspect --format '{{.Name}} {{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' $containers |
   awk '$2!="false" || $3!=0 || $4!="true" {print; bad++} END {exit !(NR==8 && !bad)}'
 echo "Verified $expected events and $alerts alerts. No cross-customer markers detected."
+if (( measured )); then exit "$verdict"; fi

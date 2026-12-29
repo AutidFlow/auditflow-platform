@@ -17,6 +17,10 @@
 \else
   \set extra_events 0
 \endif
+\if :{?largest}
+\else
+  SELECT 4 * :'per_tenant'::int + :'extra_events'::int AS largest \gset
+\endif
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL work_mem = '8MB';
@@ -25,11 +29,11 @@ SET LOCAL max_parallel_workers_per_gather = 0;
 -- A failing constraint prints the invariant and number of violations, never event contents.
 CREATE TEMP TABLE checks (invariant text, violations bigint NOT NULL CHECK (violations = 0));
 INSERT INTO checks SELECT 'fixture sizes', 1 WHERE :'tenants'::int NOT BETWEEN 2 AND 100
-    OR :'per_tenant'::int <= 0 OR :'extra_events'::int < 0;
+    OR :'per_tenant'::int <= 0 OR :'largest'::int < :'per_tenant'::int OR :'extra_events'::int < 0;
 CREATE TEMP TABLE fixture (customer_id text PRIMARY KEY, n integer CHECK (n > 0));
 INSERT INTO fixture
 SELECT CASE WHEN i < 10 THEN 'load-0' ELSE 'load-' END || i,
-       CASE i WHEN 1 THEN 4 * :'per_tenant'::int + :'extra_events'::int ELSE :'per_tenant'::int END
+       CASE i WHEN 1 THEN :'largest'::int ELSE :'per_tenant'::int END
 FROM generate_series(1, :'tenants'::int) i;
 ANALYZE fixture;
 
