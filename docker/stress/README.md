@@ -18,7 +18,9 @@ builds and the full development demo to avoid timeouts.
 | `PER_TENANT=500 bash docker/stress/run.sh` | 16 | 9,516 | 8,000 |
 
 The last command skips the expensive 50,000-candidate preview bursts.
-The live read lasts a minute even on the smallest run. For custom sizes,
+The live read lasts a minute even on the smallest run. A
+[measured run](#measure-how-long-each-customer-waits) reports the waiting
+time of each customer instead. For custom sizes of the runs above,
 set `TENANTS` to 16–100, `PER_TENANT` to 500–500,000 and `EXTRA_EVENTS`
 to 0–42. The `--10m` preset uses 32, 285713 and 13 respectively.
 The `--10m-100` preset uses 100, 97086 and 42. Customer IDs run from
@@ -117,6 +119,103 @@ receiver tests cover physical retransmission and successful notifications.
    removes its containers and volumes by default. For diagnosis only,
    `KEEP_ON_FAILURE=1` retains a failed test's isolated project. Remove
    only that project's resources after investigation.
+
+## Measure how long each customer waits
+
+The default run answers whether a volume gets through intact. It sends the
+next batch only after the previous one was accepted, so a slow platform also
+receives less load. A measured run sends on a fixed schedule and reports the
+waiting time of every customer. It uses the same isolated stack.
+
+```bash
+RATE=1000 LARGEST_PERCENT=40 bash docker/stress/run.sh --measured
+```
+
+[schedule.mjs](schedule.mjs) fixes when each batch is due before the load
+starts. [measure.mjs](measure.mjs) gives each customer one sender that keeps
+its events in order. A batch that is refused, slow or lost is tried again
+until the drain deadline, respecting Retry-After, and the customer's later
+batches wait behind it. The schedule does not wait. `PER_TENANT` and
+`EXTRA_EVENTS` do not apply, because the schedule sets the volumes.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `RATE` | 1000 | Events per second for all customers together |
+| `TENANTS` | 16 | Customers, 16 to 100 |
+| `LARGEST_PERCENT` | four times each other customer | Share of `load-01`. The others split the rest equally. |
+| `WARMUP_SECONDS` | 30 | Load before the scored time, reported separately |
+| `MEASURE_SECONDS` | 60 | Scored steady load |
+| `BURST_RATE`, `BURST_SECONDS` | none | A burst after the steady load, reported separately |
+| `BATCH` | 100 | Events per request. Must divide 500. |
+| `DRAIN_SECONDS` | 300 | Time after the last scheduled event before the run gives up |
+| `ACCEPT_LIMIT_MS`, `SEARCH_LIMIT_MS` | 2000, 10000 | Limits for 95% of each customer's events from the first attempt |
+| `EMPTY_LIMIT_SECONDS` | 300 | Limit for empty queues after the last scheduled event |
+| `CLOCK_LIMIT_MS`, `OWN_DELAY_LIMIT_MS`, `OTHER_CPU_LIMIT_PERCENT` | 250, 250, 10 | When a run is unfit to score |
+| `PAUSE_STAGE`, `PAUSE_AT`, `PAUSE_SECONDS` | none | Stop `storage` or `publication` on purpose, this long after the load began. Zero seconds, the default, lasts until the result is taken. |
+| `RESULTS` | `target/stress/<project>` | Folder for the full result. Git ignores the default, and `mvn clean` removes it. |
+
+The warm-up must be long enough for the smallest customer to send its first
+500 events and repeat them. The runner refuses a shorter one. A larger `RATE`
+needs a larger `BATCH`, because all senders share the request limit of one address.
+
+### Read the result
+
+The runner prints a summary and writes `result.json`. `batches.json` has one
+record per batch with its schedule, first attempt, acceptance, attempts and
+the kinds of refusal. The other files are the samples behind the result.
+
+| Exit code | Meaning |
+| ---: | --- |
+| 0 | All limits were met and all other checks passed |
+| 1 | A check failed, for example for isolation or evidence. This comes before any verdict. |
+| 2 | Invalid settings |
+| 3 | A limit was missed |
+| 4 | The run cannot be scored |
+
+- **Accepted** ends when the loader has the successful answer. **Searchable**
+  ends when the event is committed. PostgreSQL records commit times in this
+  stack only. The default time in a row is the start of its transaction and
+  would hide the storage time. Look-ups through the gateway follow a few
+  batches from missing to found and must agree with the commit times within 250 ms.
+- Times start at the first attempt, so they include refusals and pauses
+  between attempts. The limits use these. Times from the schedule also include
+  the wait behind an earlier batch of the same customer.
+- Percentiles count events. An event that never finished is slower than all
+  others. `never`, or `null` in the file, means that the percentile falls on one.
+- Events of a batch share its times. In a short run a small customer has few
+  batches, so its high percentiles rest on one or two of them. Run longer to compare.
+- Unfinished events are listed by the stage they reached: never accepted,
+  accepted but not stored, stored but not published, or set aside. If there are
+  any, the runner skips the final reconciliation, which needs every event.
+- `queues` in the file has a sample every two seconds with the number and
+  the oldest age of events waiting to be accepted, stored and published, in
+  total and for the customer that waited longest. The age of an unpublished
+  event counts from the start of its storage. Only the owner of the
+  disposable database reads these across customers.
+- A run is unfit if the clocks of loader and database moved apart, if the
+  loader sent more than 1% of the scored events late for its own reasons, if
+  other containers used too much of the machine, if the host withheld more than
+  5% of the CPU time, or if measurements are missing. Programs outside Docker
+  are visible only through the last two effects on the loader. Close them.
+- The hardware lines cover the scored time and any burst. 100% is one processor.
+  Several copies of a service are added together.
+
+The same isolation, evidence and reconciliation checks as in the default run
+follow. They stay exact. If a request fails after Kafka took its events, the
+loader sends them again and the count of raw records no longer matches. Such
+a run writes its result and then exits with 1.
+
+To see that a delay cannot pass, stop a stage on purpose. Stored events stay
+readable meanwhile.
+
+```bash
+RATE=1000 PAUSE_STAGE=storage PAUSE_SECONDS=20 bash docker/stress/run.sh --measured
+RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --measured
+```
+
+The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
+[score.test.mjs](score.test.mjs) and [clock.test.mjs](clock.test.mjs). Every
+run of `run.sh` starts with them.
 
 ## Interpreting the measurements
 
