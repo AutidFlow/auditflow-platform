@@ -161,7 +161,8 @@ wait_for_state 'storage at rest' "NOT EXISTS (SELECT FROM accepted_batches) AND 
 compose exec -T collector-tls node collector-proxy.mjs journal > "$results/journal.json"
 compose exec -T collector-sample cat /tmp/samples.jsonl > "$results/samples.jsonl"
 compose exec -T collector-sample node collector-sample.mjs final > "$results/final.json"
-mysql_owner demo-mysql < docker/stress/collector-rows.sql > "$results/rows.txt"
+# Without the history, which was in the log before the collector was enrolled
+mysql_owner demo-mysql < docker/stress/collector-rows.sql | tail -n +$((history+1)) > "$results/rows.txt"
 db -qtA < docker/stress/collector-stages.sql > "$results/stages.txt"
 for file in journal.json samples.jsonl final.json rows.txt stages.txt stats.txt; do into_loader "$file" < "$results/$file"; done
 verdict=0

@@ -53,11 +53,12 @@ export function score(input) {
   const violations = [], unfit = [], missed = [];
   const requests = [...input.requests].sort((a, b) => a.arrived - b.arrived);
 
-  // One record for each generated row, in the order of the log.
+  // One record for each generated row, in the order of the log. The history in front of it is not in the records.
   const byMarker = new Map();
   const otherRows = {collector: 0, others: 0};
   let duplicates = 0;
-  log.forEach(([time, marker, who], index) => {
+  log.forEach(([time, marker, who], recorded) => {
+    const index = s.historyRows + recorded;
     if (!marker) return void otherRows[who === 'agent' ? 'collector' : 'others']++;
     if (byMarker.has(marker)) duplicates++;
     const n = marker.startsWith('r_') ? Number(marker.slice(2)) : null;
@@ -258,7 +259,7 @@ export function score(input) {
     verdict: violations.length ? 'failed' : unfit.length ? 'unfit' : missed.length ? 'missed' : 'pass',
     violations, unfit, missed, reconciled, unfinished, repeated, otherRows, phases, most, catchUp,
     impliedRowsPerSecond: tenth(p.impliedRowsPerSecond), capacityRowsPerSecond: full.length ? tenth(mean(full)) : null,
-    capacityPerCycle: full.map(tenth), keptUp: !left && scored.length >= 2, logRows: log.length,
+    capacityPerCycle: full.map(tenth), keptUp: !left && scored.length >= 2, logRows: s.historyRows + log.length,
     checks: {claims: claims.length, reports: reports.length, confirming: answers.length, lookups: seen, contradicted},
     cycles: all.map(({start, end, ...rest}) => rest),
     hardware: {cpus: input.cpus, busyPercentMean: readings.length ? tenth(mean(readings.map(x => x.busy))) : null,

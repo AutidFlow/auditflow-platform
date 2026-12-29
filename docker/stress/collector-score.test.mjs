@@ -123,6 +123,16 @@ test('an accepted page that is not in the checkpoint yet is not waiting, lost or
   assert.equal(r.verdict, 'pass');
 });
 
+test('rows from before the enrollment count for the position and for nothing else', () => {
+  const r = fixture(input => {
+    input.finalPosition += 5000;
+    for (const x of input.samples) x.position += 5000;
+  }, {HISTORY_ROWS: '5000'});
+  assert.equal(r.verdict, 'pass');
+  assert.equal(r.reconciled.end.generated, 900);
+  assert.equal(r.logRows, 5910);
+});
+
 test('a page that is delivered again counts once', () => {
   const r = fixture(({requests}) => {
     const batch = requests.find(q => q.kind === 'batch');
