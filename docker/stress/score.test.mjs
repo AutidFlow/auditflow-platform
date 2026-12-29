@@ -1,0 +1,161 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {exitCode, hardware, percentile, score} from './score.mjs';
+import {settings} from './schedule.mjs';
+
+const START = 1_700_000_000_000;
+
+test('percentiles count events, not batches', () => {
+  assert.equal(percentile([[10, 1], [900, 99]], 0.50), 900);
+  assert.equal(percentile([[10, 95], [900, 5]], 0.95), 10);
+  assert.equal(percentile([[10, 94], [900, 6]], 0.95), 900);
+  assert.equal(percentile([[7, 0], [5, 1]], 0.99), 5);
+});
+
+test('an unfinished event is slower than any other', () => {
+  assert.equal(percentile([[10, 95], [null, 5]], 0.95), 10);
+  assert.equal(percentile([[10, 94], [null, 6]], 0.95), null);
+  assert.equal(percentile([], 0.95), null);
+});
+
+// Two customers with ten batches of 100 each. Everything takes 100 ms to accept,
+// 1 s to store and 1.5 s to publish, unless a test changes it.
+function fixture(change = () => {}, env = {}) {
+  const s = settings({MEASURE_SECONDS: '10', WARMUP_SECONDS: '1', ...env});
+  const batches = [];
+  const stored = [];
+  for (const customer of ['load-01', 'load-02']) {
+    for (let i = 0; i < 10; i++) {
+      const due = 1000 + i * 1000;
+      batches.push({customer, kind: 'ordinary', first: i * 100, count: 100, phase: 'steady', due,
+        attempted: due, accepted: due + 100, attempts: 1, refusals: {}, ownDelay: 1});
+      // The database runs 40 ms ahead of the loader.
+      stored.push([customer, i * 100, START + due + 1040, START + due + 1540, 100]);
+    }
+  }
+  const input = {
+    settings: s, project: 'p', stored, aside: [],
+    run: {startedAtMs: START, endMs: 11000, batches},
+    samples: [{at: START + 5140, customers: {'load-01': [300, 100, 500, 0], 'load-02': [400, 0, 0, 0]}}],
+    clocks: {before: {offsetMs: 40, uncertaintyMs: 5}, after: {offsetMs: 40, uncertaintyMs: 5}},
+    stats: `${(START + 5000) / 1000}\tp-postgres-1\t50.0%\t100MiB / 384MiB\n`,
+    machine: {cpus: 8, samples: [{at: 5000, busy: 50, stolen: 0}]},
+    lookups: [{customer: 'load-01', first: 0, lastMissing: 1900, found: 2100}]
+  };
+  change(input);
+  return score(input);
+}
+
+test('a quick run passes and reports both starting points', () => {
+  const r = fixture(({run}) => { for (const b of run.batches) b.attempted = b.due + 60; });
+  assert.deepEqual([r.missed, r.unfit], [[], []]);
+  assert.equal(r.verdict, 'pass');
+  const {accepted, searchable, storedToPublished} = r.customers['load-01'].steady;
+  assert.equal(accepted.fromFirstAttempt.p95, 40);
+  assert.equal(accepted.fromSchedule.p95, 100);
+  assert.equal(searchable.fromFirstAttempt.p99, 940);
+  assert.equal(searchable.fromSchedule.p50, 1000);
+  assert.equal(storedToPublished.p95, 500);
+  assert.equal(r.emptyAfterMs, 500);
+});
+
+test('one slow customer fails the run although all events together would pass', () => {
+  const r = fixture(({run}) => {
+    const own = run.batches.filter(b => b.customer === 'load-02');
+    own[3].accepted = own[3].attempted + 2500;
+    // Together 95% are quick. For this customer only 90% are.
+  });
+  assert.equal(r.all.steady.accepted.fromFirstAttempt.p95, 100);
+  assert.equal(r.customers['load-02'].steady.accepted.fromFirstAttempt.p95, 2500);
+  assert.equal(r.verdict, 'missed');
+  assert.match(r.missed.join(), /^load-02: 95% accepted within 2500 ms/);
+});
+
+test('unfinished events are listed by customer and stage and count as misses', () => {
+  const r = fixture(input => {
+    const [a, b] = ['load-01', 'load-02'].map(c => input.run.batches.filter(x => x.customer === c));
+    Object.assign(a[9], {attempted: null, accepted: null, attempts: 0});
+    a[8].accepted = null;
+    b[9].accepted = b[9].due + 100;
+    const drop = (customer, first) => input.stored.splice(input.stored.findIndex(s => s[0] === customer && s[1] === first), 1);
+    drop('load-01', 900);
+    drop('load-01', 800);
+    drop('load-02', 900);
+    input.aside.push(['load-02', 900, 30]);
+    input.stored.find(s => s[0] === 'load-02' && s[1] === 800)[3] = null;
+  });
+  assert.deepEqual(r.customers['load-01'].unfinished,
+    {neverAccepted: 200, acceptedNotStored: 0, storedNotPublished: 0, setAside: 0});
+  assert.deepEqual(r.customers['load-02'].unfinished,
+    {neverAccepted: 0, acceptedNotStored: 70, storedNotPublished: 100, setAside: 30});
+  assert.equal(r.unfinished.total, 400);
+  assert.equal(r.customers['load-01'].steady.searchable.fromFirstAttempt.p95, null);
+  assert.equal(r.customers['load-01'].steady.searchable.fromFirstAttempt.unfinished, 200);
+  assert.equal(r.emptyAfterMs, null);
+  assert.equal(r.worst, 'load-01');
+  assert.equal(r.verdict, 'missed');
+});
+
+test('a batch stored in two transactions counts each part at its own time', () => {
+  const r = fixture(({stored}) => {
+    stored[0][4] = 40;
+    stored.push([stored[0][0], stored[0][1], stored[0][2] + 3000, stored[0][3] + 3000, 60]);
+  }, {});
+  // The look-up of that batch now contradicts its commit time.
+  assert.equal(r.customers['load-01'].steady.searchable.fromFirstAttempt.p99, 4000);
+  assert.equal(r.lookups.contradicted, 1);
+  assert.equal(r.verdict, 'unfit');
+});
+
+test('samples say how many events wait and since when', () => {
+  const {queues: [q]} = fixture();
+  // At 5100 ms both have five batches due and accepted. Three and four are stored.
+  assert.equal(q.atMs, 5100);
+  assert.deepEqual(q.unstored, {count: 300, oldestMs: 1000, worst: {customer: 'load-01', count: 200, oldestMs: 1000}});
+  assert.deepEqual(q.unpublished, {count: 100, oldestMs: 500, worst: {customer: 'load-01', count: 100, oldestMs: 500}});
+  assert.deepEqual(q.unaccepted, {count: 0, oldestMs: 0, worst: null});
+});
+
+test('a run that cannot be trusted is rejected even if it met the limits', () => {
+  const unfit = change => { const r = fixture(change); assert.equal(r.verdict, 'unfit'); return r.unfit.join(); };
+  assert.match(unfit(i => { i.clocks.after.offsetMs = 400; }), /clocks/);
+  assert.match(unfit(i => { i.clocks.before.uncertaintyMs = 300; }), /clocks/);
+  assert.match(unfit(i => { i.run.batches[4].ownDelay = 800; }), /loader itself sent 100 of 2000/);
+  assert.match(unfit(i => { i.stats += `${(START + 5000) / 1000}\tsomething-else\t160%\t1GiB / 2GiB\n`; }), /Other containers used 20%/);
+  assert.match(unfit(i => { i.machine.samples[0].stolen = 12; }), /withheld 12%/);
+  assert.match(unfit(i => { i.stats = ''; }), /not recorded/);
+  assert.match(unfit(i => { i.lookups = []; }), /No gateway look-up/);
+  assert.match(unfit(i => { i.lookups[0].lastMissing = null; }), /No gateway look-up/);
+  assert.match(unfit(i => { i.lookups[0].found = 1500; i.lookups[0].lastMissing = 1400; }), /contradict/);
+  assert.match(unfit(i => { i.samples = []; }), /not sampled/);
+});
+
+test('time that the platform made the loader wait does not make a run unfit', () => {
+  const r = fixture(({run}) => { for (const b of run.batches) b.accepted = b.attempted + 9000; });
+  assert.equal(r.verdict, 'missed');
+});
+
+test('a paused stage never passes', () => {
+  assert.equal(fixture(undefined, {PAUSE_STAGE: 'storage', PAUSE_AT: '5'}).verdict, 'unfit');
+});
+
+test('impossible database contents stop the scoring', () => {
+  assert.throws(() => fixture(({stored}) => stored.push([...stored[0]])), /twice/);
+  assert.throws(() => fixture(({stored}) => stored.push(['load-01', 5000, 1, 1, 1])), /never sent/);
+  assert.throws(() => fixture(({stored}) => { stored[0][2] = null; }), /commit times/);
+});
+
+test('hardware use adds up the copies of a service and separates other containers', () => {
+  const at = START / 1000;
+  const {samples, services} = hardware([
+    `${at}\tp-ingestion-service-1\t40.0%\t200MiB / 512MiB`, `${at}\tp-ingestion-service-2\t20.0%\t0.5GiB / 1GiB`,
+    `${at}\telse\t10%\t1MiB / 2MiB`, `${at + 5}\tp-ingestion-service-1\t0.0%\t100MiB / 512MiB`, `${at + 5}\tp-kafka-1\t--\t-- / --`,
+    `${at + 500}\telse\t800%\t1MiB / 2MiB`].join('\n'), 'p', START, START + 10000);
+  assert.equal(samples, 2);
+  assert.deepEqual(services['ingestion-service'], {cpuPercentMean: 30, cpuPercentMax: 60, memoryMiBMax: 712});
+  assert.equal(services.other.cpuPercentMax, 10);
+});
+
+test('each verdict has its own exit code', () => {
+  assert.deepEqual(['pass', 'missed', 'unfit'].map(exitCode), [0, 3, 4]);
+});
