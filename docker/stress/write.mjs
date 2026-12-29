@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict';
-import {renameSync, writeFileSync} from 'node:fs';
 import {setTimeout as sleep} from 'node:timers/promises';
-import {ingestionToken, tenants, countFor, timestamp, totalEvents} from './fixture.mjs';
+import {tenants, countFor, totalEvents} from './fixture.mjs';
+import {event, post, refusalKind, retryDelay, saveReceipts} from './intake.mjs';
 
-const endpoint = 'http://ingestion-service:8081/api/v1/events/batch';
 const started = Date.now();
 const latencies = [];
 const responses = {};
@@ -11,27 +10,7 @@ const finished = new Map();
 const retries = Object.fromEntries(tenants.map(t => [t, {maxConsecutive:0, delayMs:0, reasons:{}}]));
 let accepted = 0;
 let replayed = 0;
-function snapshot() {
-  const tmp = '/tmp/intake-' + process.pid + '.tmp';
-  writeFileSync(tmp, JSON.stringify({accepted,replayed,seconds:(Date.now()-started)/1000}), {mode:0o600});
-  renameSync(tmp, '/tmp/intake.json');
-}
-function event(tenant,n) {
-  const isPrivate = n < 0;
-  const k = isPrivate ? 0 : n;
-  const type = k%100 === 0 ? 'DATA_EXPORT' : ['AUTH_EVENT','DATABASE_QUERY','API_CALL'][k%3];
-  const action = {DATA_EXPORT:'EXPORT_CSV', AUTH_EVENT:'LOGIN_SUCCESS', DATABASE_QUERY:'SELECT', API_CALL:'GET'}[type];
-  return {
-    customerId:tenant, eventId:isPrivate ? 'private-'+tenant : 'evt-'+n, occurredAt:timestamp(k),
-    userId:tenant+'-user-'+k%1000, resource:tenant+'-resource-'+k%31, sessionId:tenant+'-s-'+n,
-    type, action, userAgent:tenant+'-client',
-    query: type==='DATABASE_QUERY' ? "SELECT id FROM events WHERE marker='hide-this-literal'" : undefined
-  };
-}
-function post(tenant, body, remainingMs) {
-  return fetch(endpoint, {method:'POST',headers:{'Content-Type':'application/json','X-Audit-Token':ingestionToken(tenant)},
-    body, signal:AbortSignal.timeout(Math.min(30000, Math.ceil(remainingMs)))});
-}
+const snapshot = () => saveReceipts({accepted,replayed,seconds:(Date.now()-started)/1000});
 
 // Reserve at most half of the default 200 requests/s for mixed batches.
 // All workers and retries share the same address, budget and server limits.
@@ -57,19 +36,11 @@ async function send(tenant, events, kind='ordinary') {
     if ([429,503].includes(response.status)) {
       const refusal = await response.text();
       assert.ok(!/load-\d+|must-never-appear/.test(refusal),'customer marker in retry response');
-      let message = '';
-      try { message = JSON.parse(refusal).message || ''; } catch { /* classify by HTTP status */ }
-      // Backlog and tenant quota deliberately share the same public refusal.
-      const reason = message.startsWith('too many events') ? '429-event-capacity'
-        : message.startsWith('too many requests are waiting') ? '503-in-flight'
-        : message.startsWith('too many requests') ? '429-ip'
-        : message.startsWith('the events could not be stored') ? '503-storage'
-        : String(response.status);
+      const reason = refusalKind(response.status, refusal);
       retry.reasons[reason] = (retry.reasons[reason] || 0) + 1;
       retry.maxConsecutive = Math.max(retry.maxConsecutive,attempt+1);
-      const seconds = Math.max(1,Number(response.headers.get('retry-after'))||1);
       const before = performance.now();
-      const delay = seconds*1000 + Math.random()*200;
+      const delay = retryDelay(response);
       const budget = deadline - before;
       if (budget <= 0) break;
       await sleep(Math.ceil(Math.min(budget,delay)));
