@@ -6,12 +6,44 @@ const REPLAYED = 500;
 // Every sender shares the loader's address, which may make 200 requests/s.
 // The checks with mixed batches reserve half of that.
 const MAX_REQUESTS_PER_SECOND = 90;
+// One event in 100 is an export, and each customer has one rule for exports.
+export const EVENTS_PER_ALERT = 100;
+// With fewer, a 95% figure is only the slowest alert.
+export const MIN_ALERTS = 20;
+// The receiver keeps one small record for each alert.
+export const MAX_ALERTS = 100000;
+const FAULTS = ['slow', 'refuse', 'fail', 'hang', 'partial'];
+const UNAPPROVED = 2;
 
 function number(env, name, fallback, min, max) {
   const given = env[name] === undefined || env[name] === '' ? fallback : env[name];
   const value = Number(given);
   if (!Number.isSafeInteger(value) || value < min || value > max) throw Error(`${name} must be ${min}..${max}`);
   return value;
+}
+
+export const customerName = i => 'load-' + String(i).padStart(2, '0');
+
+// Which customers have a receiver that is not healthy, from settings such as
+// "hang=3-11 refuse=12,13". One customer is never approved, in every run.
+function receivers(text, customers) {
+  const kinds = {[customerName(UNAPPROVED)]: 'unapproved'};
+  for (const entry of text.trim().split(/\s+/).filter(Boolean)) {
+    const [, kind, list] = /^([a-z]+)=(\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*)$/.exec(entry) ?? [];
+    if (!FAULTS.includes(kind)) throw Error(`RECEIVERS takes ${FAULTS.join(', ')}, each with customer numbers as in hang=3-11`);
+    for (const range of list.split(',')) {
+      const [first, last = first] = range.split('-').map(Number);
+      if (first < 1 || last > customers || last < first) throw Error(`RECEIVERS must name customers 1..${customers}`);
+      for (let i = first; i <= last; i++) {
+        const customer = customerName(i);
+        if (i === UNAPPROVED) throw Error(`RECEIVERS cannot name ${customer}, which has no approved destination`);
+        if (kinds[customer]) throw Error(`RECEIVERS names ${customer} twice`);
+        kinds[customer] = kind;
+      }
+    }
+  }
+  if (Object.keys(kinds).length === customers) throw Error('RECEIVERS must leave a customer with a healthy receiver');
+  return kinds;
 }
 
 export function settings(env) {
@@ -42,6 +74,15 @@ export function settings(env) {
   if (Math.max(s.rate, s.burstRate) / s.batch > MAX_REQUESTS_PER_SECOND) {
     throw Error(`BATCH is too small. The loader can send at most ${MAX_REQUESTS_PER_SECOND} batches per second`);
   }
+  s.delivery = number(env, 'DELIVERY', 0, 0, 1) ? {
+    limitMs: number(env, 'DELIVERY_LIMIT_MS', 30000, 1, 3600000),
+    // A cooldown hides a delay, because alerts that arrive together are suppressed.
+    cooldownSeconds: number(env, 'COOLDOWN_SECONDS', 0, 0, 3600),
+    copies: number(env, 'ALERTING_COPIES', 1, 1, 2),
+    receivers: receivers(env.RECEIVERS ?? '', customers),
+    slowMs: number(env, 'RECEIVER_SLOW_MS', 2000, 0, 60000),
+    retryAfterSeconds: number(env, 'RECEIVER_RETRY_AFTER_SECONDS', 5, 0, 600)
+  } : null;
   s.pause = null;
   if (env.PAUSE_STAGE) {
     if (!['storage', 'publication'].includes(env.PAUSE_STAGE)) throw Error('PAUSE_STAGE must be storage or publication');
@@ -81,11 +122,27 @@ export function plan(s) {
     const seconds = Math.ceil(REPLAYED * (s.customers - 1) / (s.rate * (1 - s.largestShare))) + 1;
     throw Error(`WARMUP_SECONDS must be at least ${seconds}, so that the deliberate repeats stay out of the scored time`);
   }
+  const phase = due => due < warmup ? 'warmup' : due < steadyEnd ? 'steady' : 'burst';
+  if (s.delivery) {
+    let all = 0;
+    for (let customer = 0; customer < s.customers; customer++) {
+      let scored = 0;
+      for (let n = 0; n < count(customer) * s.batch; n += EVENTS_PER_ALERT, all++) {
+        if (phase(dueMs(customer, Math.floor(n / s.batch))) === 'steady') scored++;
+      }
+      if (scored < MIN_ALERTS) {
+        const each = s.rate * Math.min(s.largestShare, (1 - s.largestShare) / (s.customers - 1));
+        const seconds = Math.ceil((MIN_ALERTS * EVENTS_PER_ALERT + Math.max(s.batch, EVENTS_PER_ALERT)) / each);
+        throw Error(`MEASURE_SECONDS must be at least ${seconds}, so that every customer has ${MIN_ALERTS} alerts in the scored time`);
+      }
+    }
+    if (all + s.customers > MAX_ALERTS) throw Error(`The receiver can remember at most ${MAX_ALERTS} alerts`);
+  }
   return {
     replayedBatches, endMs: end, warmupMs: warmup, steadyEndMs: steadyEnd,
     largest: largest * s.batch, perTenant: other * s.batch,
     batches: count, dueMs,
-    phase: due => due < warmup ? 'warmup' : due < steadyEnd ? 'steady' : 'burst',
+    phase,
     // In the order in which one customer sends them.
     * sends(customer) {
       yield {kind: 'private', first: -1, count: 1, due: 0};

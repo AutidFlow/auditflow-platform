@@ -1,6 +1,8 @@
 // Turns the records of a measured run into waiting times for each customer and
 // a verdict. No I/O, so tests need no stack. All times are in milliseconds
 // since the load began, on the clock of the loader.
+import {scoreDelivery} from './delivered.mjs';
+import {clockError, highest, plus, round, sum, waiting} from './percentiles.mjs';
 
 const OWN_DELAY_SHARE = 0.01;
 const STOLEN_PERCENT = 5;
@@ -15,11 +17,6 @@ const FIRST_MINUTE_MS = 60000;
 const PHASES = ['warmup', 'steady', 'burst'];
 const STAGES = ['neverAccepted', 'acceptedNotStored', 'storedNotPublished', 'setAside'];
 
-const sum = values => values.reduce((a, b) => a + b, 0);
-const round = value => value === null ? null : Math.round(value);
-// A long run has more batches than a function can take as arguments.
-const highest = values => values.reduce((a, b) => Math.max(a, b), -Infinity);
-
 function longestGap(times, from, to) {
   const sorted = times.filter(t => t > from && t < to).sort((a, b) => a - b);
   let gap = 0, last = from;
@@ -29,27 +26,6 @@ function longestGap(times, from, to) {
   }
   return gap;
 }
-
-// Nearest rank over events. A null value is an event that never finished. It
-// is slower than any other, so it cannot improve a percentile by its absence.
-export function percentile(weighted, p) {
-  const sorted = weighted.filter(([, n]) => n > 0).sort(([a], [b]) => (a ?? Infinity) - (b ?? Infinity));
-  // An integer comparison. 0.95 * 100 is not exactly 95 in floating point.
-  const rank = Math.ceil(Math.round(p * 1000) * sum(sorted.map(([, n]) => n)) / 1000);
-  let reached = 0;
-  for (const [value, n] of sorted) {
-    reached += n;
-    if (reached >= rank) return value;
-  }
-  return null;
-}
-
-function waiting(weighted) {
-  const at = p => round(percentile(weighted, p));
-  return {p50: at(0.50), p95: at(0.95), p99: at(0.99), unfinished: sum(weighted.filter(([v]) => v === null).map(([, n]) => n))};
-}
-
-const plus = (time, from) => time === null || from === null ? null : time - from;
 
 // Join what the loader saw with what the database holds. A batch can be stored
 // in several transactions, so each batch keeps groups of events.
@@ -113,7 +89,7 @@ function measure(batches) {
 // How many events of one customer waited at each stage at the time of a sample.
 // Its events are sent and stored in order, so the counts say which is the oldest.
 function waitingAt(batches, sample) {
-  const {at, stored, unpublished, unpublishedAge, aside} = sample;
+  const {at, stored, unpublished, unpublishedAge, aside, undelivered, undeliveredAge} = sample;
   let due = 0, accepted = 0, oldestUnaccepted = null, oldestUnstored = null;
   for (const b of batches) {
     if (b.due > at) break;
@@ -128,7 +104,9 @@ function waitingAt(batches, sample) {
     unaccepted: {count: due - accepted, oldestMs: age(oldestUnaccepted)},
     // A row can commit just before the loader reads its receipt.
     unstored: {count: Math.max(0, accepted - stored - aside), oldestMs: age(oldestUnstored)},
-    unpublished: {count: unpublished, oldestMs: round(unpublishedAge)}
+    unpublished: {count: unpublished, oldestMs: round(unpublishedAge)},
+    // Alerts, not events. Their age counts from the time they were recorded.
+    undelivered: {count: undelivered, oldestMs: round(undeliveredAge)}
   };
 }
 
@@ -138,10 +116,10 @@ export function queues(batches, samples, toLoader) {
   return samples.map(({at, customers}) => {
     const row = {atMs: round(toLoader(at))};
     const each = [...byCustomer].map(([customer, list]) => {
-      const [stored, unpublished, unpublishedAge, aside] = customers[customer] ?? [0, 0, 0, 0];
-      return [customer, waitingAt(list, {at: toLoader(at), stored, unpublished, unpublishedAge, aside})];
+      const [stored = 0, unpublished = 0, unpublishedAge = 0, aside = 0, undelivered = 0, undeliveredAge = 0] = customers[customer] ?? [];
+      return [customer, waitingAt(list, {at: toLoader(at), stored, unpublished, unpublishedAge, aside, undelivered, undeliveredAge})];
     });
-    for (const stage of ['unaccepted', 'unstored', 'unpublished']) {
+    for (const stage of ['unaccepted', 'unstored', 'unpublished', 'undelivered']) {
       const [customer, worst] = each.reduce((a, b) => b[1][stage].oldestMs > a[1][stage].oldestMs ? b : a);
       row[stage] = {count: sum(each.map(([, w]) => w[stage].count)), oldestMs: worst[stage].oldestMs,
         worst: worst[stage].count ? {customer, ...worst[stage]} : null};
@@ -201,7 +179,7 @@ function checkLookups(lookups, joined) {
   return {confirmed, contradicted, tooSlow, late, unseen, errors, maxMsAfterCommit: behindCommit.length ? round(highest(behindCommit)) : null};
 }
 
-export function score({settings, run, stored, aside, samples, clocks, stats, project, machine, lookups}) {
+export function score({settings, run, stored, aside, samples, clocks, stats, project, machine, lookups, alerts, receipts, receiverClocks}) {
   const {limits} = settings;
   const offset = (clocks.before.offsetMs + clocks.after.offsetMs) / 2;
   const toLoader = ms => ms - offset - run.startedAtMs;
@@ -227,7 +205,9 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const stages = Object.fromEntries(STAGES.map(s => [s, sum(roster.map(c => customers[c].unfinished[s]))]));
   const unfinished = {total: sum(Object.values(stages)), ...stages};
   const published = joined.flatMap(b => b.groups.map(g => g.published));
-  const emptyAfterMs = published.includes(null) || unfinished.total ? null : Math.max(0, round(highest(published) - run.endMs));
+  const delivery = settings.delivery && scoreDelivery({settings, joined, alerts, receipts, receiverClocks, toLoader});
+  const emptyAfterMs = published.includes(null) || unfinished.total || delivery?.waiting ? null
+    : Math.max(0, round(highest([...published, ...delivery?.arrivals ?? []]) - run.endMs));
 
   const missed = [];
   for (const [customer, result] of Object.entries(customers)) {
@@ -247,13 +227,15 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   if (unfinished.total) missed.push(`${unfinished.total} events did not finish before the drain deadline`);
   else if (emptyAfterMs > limits.emptyMs) missed.push(`Queues were empty after ${emptyAfterMs} ms, limit ${limits.emptyMs} ms`);
 
+  if (delivery) missed.push(...delivery.missed);
+
   const checked = checkLookups(lookups, joined);
   if (checked.tooSlow) {
     missed.push(`${checked.tooSlow} gateway look-ups did not find a committed event within ${LOOKUP_LIMIT_MS} ms`);
   }
 
-  const unfit = [];
-  const drift = Math.abs(clocks.after.offsetMs - clocks.before.offsetMs) + clocks.before.uncertaintyMs + clocks.after.uncertaintyMs;
+  const unfit = delivery ? [...delivery.unfit] : [];
+  const drift = clockError(clocks);
   if (!(drift <= limits.clockMs)) unfit.push(`The clocks of loader and database can differ by ${round(drift)} ms more at the end than at the start`);
   const scored = joined.filter(b => b.phase === 'steady');
   const late = sum(scored.filter(b => b.ownDelay > limits.ownDelayMs).map(b => b.count));
@@ -285,16 +267,17 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const p95 = c => customers[c].steady?.searchable.fromFirstAttempt.p95;
   const slower = (a, b) => (p95(b) ?? Infinity) > (p95(a) ?? Infinity) ? b : a;
   return {
-    verdict: unfit.length ? 'unfit' : missed.length ? 'missed' : 'pass',
+    // A delivery to the wrong place is a failed check, whatever else was measured.
+    verdict: delivery?.breaches.length ? 'breach' : unfit.length ? 'unfit' : missed.length ? 'missed' : 'pass',
     missed, unfit, unfinished, emptyAfterMs, firstMinuteScored: window[0] < FIRST_MINUTE_MS,
     worst: roster.reduce(slower),
     smallest: roster.reduce((a, b) => volume[b] <= volume[a] ? b : a),
     largest: roster.reduce((a, b) => volume[b] > volume[a] ? b : a),
-    customers,
+    customers, ...delivery && {delivery: delivery.result},
     all: Object.fromEntries(PHASES.map(p => [p, joined.filter(b => b.phase === p)]).filter(([, b]) => b.length).map(([p, b]) => [p, measure(b)])),
     clocks: {...clocks, driftLimitMs: limits.clockMs}, ownDelay: {eventsTooLate: late, scoredEvents},
     lookups: checked, hardware: {...totals, ...usage}, queues: series
   };
 }
 
-export const exitCode = verdict => ({pass: 0, missed: 3, unfit: 4})[verdict];
+export const exitCode = verdict => ({pass: 0, breach: 1, missed: 3, unfit: 4})[verdict];

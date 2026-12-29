@@ -11,11 +11,15 @@ const run = JSON.parse(read('run.json'));
 const stored = [];
 const aside = [];
 for (const [kind, ...row] of rows('stages.txt')) (kind === 'stored' ? stored : aside).push(row);
+const deliveries = s.delivery && {
+  alerts: rows('alerts.txt'), receipts: rows('receipts.txt'),
+  receiverClocks: {before: JSON.parse(read('receiver-clock-before.json')), after: JSON.parse(read('receiver-clock-after.json'))}
+};
 const result = {
   revision: process.env.REVISION, takenAt: new Date(run.startedAtMs).toISOString(), settings: s,
   ...score({settings: s, run, stored, aside, samples: rows('queues.txt'), stats: read('stats.txt'), project: process.env.PROJECT,
     clocks: {before: JSON.parse(read('clock-before.json')), after: JSON.parse(read('clock-after.json'))},
-    machine: run.machine, lookups: run.lookups})
+    machine: run.machine, lookups: run.lookups, ...deliveries})
 };
 writeFileSync('/tmp/result.json', JSON.stringify(result, null, 1));
 
@@ -43,10 +47,32 @@ for (const [customer, c] of Object.entries(result.customers)) {
 const refused = {};
 for (const c of Object.values(result.customers)) for (const [k, n] of Object.entries(c.refusals)) refused[k] = (refused[k] ?? 0) + n;
 console.log('Refused attempts', JSON.stringify(refused));
-for (const [stage, text] of [['unaccepted', 'to be accepted'], ['unstored', 'to be stored'], ['unpublished', 'to be published']]) {
+const d = result.delivery;
+if (d) {
+  console.log('\nRequired alerts, seconds at p50 / p95 / p99 until the receiver confirmed them. Scored time only.');
+  console.log('customer  receiver    required  from first attempt       from schedule            recorded to confirmed');
+  for (const [customer, c] of Object.entries(d.customers)) {
+    const m = c.steady;
+    if (m) console.log(customer.padEnd(9), c.receiver.padEnd(11), String(m.required).padStart(8), '', three(m.delivered.fromFirstAttempt),
+      three(m.delivered.fromSchedule), three(m.recordedToConfirmed));
+  }
+  console.log('Alerts of the whole run. Only the healthy receivers are judged.');
+  for (const group of ['healthy', 'faulty', 'unapproved']) if (d[group].alerts) console.log(' ', group.padEnd(11), JSON.stringify(d[group]));
+  for (const [customer, c] of Object.entries(d.customers)) {
+    if (c.receiver !== 'healthy' || c.alerts !== c.delivered || c.deliveredAgain) {
+      const {warmup, steady, burst, receiver, ...counts} = c;
+      console.log(' ', customer, receiver, JSON.stringify(counts));
+    }
+  }
+  console.log('Receiver times against recorded delivery times', JSON.stringify(d.check));
+  console.log(`Clock offsets of receivers and database ${d.receiverClocks.before.offsetMs.toFixed(1)} and ${d.receiverClocks.after.offsetMs.toFixed(1)} ms.\n`);
+}
+const stages = [['unaccepted', 'to be accepted'], ['unstored', 'to be stored'], ['unpublished', 'to be published']];
+if (d) stages.push(['undelivered', 'to be delivered']);
+for (const [stage, text] of stages) {
   const most = result.queues.reduce((a, q) => q[stage].count > a[stage].count ? q : a, result.queues[0]);
   const oldest = result.queues.reduce((a, q) => q[stage].oldestMs > a[stage].oldestMs ? q : a, result.queues[0]);
-  if (most) console.log(`Most events waiting ${text}: ${most[stage].count} after ${seconds(most.atMs)} s. ` +
+  if (most) console.log(`Most ${stage === 'undelivered' ? 'alerts' : 'events'} waiting ${text}: ${most[stage].count} after ${seconds(most.atMs)} s. ` +
     `Longest wait: ${seconds(oldest[stage].oldestMs)} s, ${oldest[stage].worst?.customer ?? 'nobody'} after ${seconds(oldest.atMs)} s.`);
 }
 console.log(result.emptyAfterMs === null ? 'The queues did not become empty.'
@@ -58,7 +84,16 @@ console.log('Machine', JSON.stringify({...machine, samples}));
 for (const [name, u] of Object.entries(services)) {
   console.log(`  ${name.padEnd(20)} CPU mean ${u.cpuPercentMean}%, max ${u.cpuPercentMax}%, memory max ${u.memoryMiBMax} MiB`);
 }
+for (const reason of d?.breaches ?? []) console.log('Check failed.', reason);
+if (d?.faulty.required > d?.faulty.delivered) {
+  console.log(`Not judged. ${d.faulty.required - d.faulty.delivered} of ${d.faulty.required} required alerts of ` +
+    'deliberately faulty receivers were not delivered.');
+}
 for (const reason of result.missed) console.log('Limit missed.', reason);
 for (const reason of result.unfit) console.log('Unfit to score.', reason);
-console.log({pass: 'All limits were met.', missed: 'The limits were missed.', unfit: 'This run cannot be scored.'}[result.verdict]);
+console.log({
+  pass: d?.faulty.alerts ? 'All limits were met for the customers with a healthy receiver.' : 'All limits were met.',
+  missed: 'The limits were missed.', unfit: 'This run cannot be scored.',
+  breach: 'An alert reached the wrong place, or its record is wrong.'
+}[result.verdict]);
 process.exitCode = exitCode(result.verdict);
