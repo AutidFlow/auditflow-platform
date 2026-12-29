@@ -1057,6 +1057,62 @@ class AcceptedEventsTest extends RuntimeLoginTest {
         assertThat(report("third")).isEqualTo("INCOMPLETE lost=1");
     }
 
+    /**
+     * 80,000 events that nobody has read yet, beside many old losses and with statistics from before the backlog.
+     * Each of these took minutes, or grew with the square of the backlog.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"accept_replaced_topic('audit-events', '" + NEW_TOPIC + "', now())",
+                            "record_expired_records('audit-events', '" + TOPIC + "', 0, 99999999, now())",
+                            "count(*) FROM settle_accepted_batches(500)",
+                            "count(*) FROM outstanding_events('first', '-infinity', 'infinity')"})
+    void aLargeBacklogIsLookedThroughInSeconds(String work) {
+        boolean stored = work.startsWith("count");
+        progress(TOPIC, 0);
+        String entries = """
+                INSERT INTO accepted_batches (topic, topic_id, partition, offsets, customer_id, source_id, earliest, latest, accepted_at, lost)
+                SELECT 'audit-events', ?, 0, %s, 'first', 'db-first', now(), now(), now() - interval '1 hour', ? FROM generate_series(0, ?) i""";
+        jdbc.execute("ALTER TABLE accepted_batches SET (autovacuum_enabled = false)");
+        try {
+            jdbc.update(entries.formatted("ARRAY[i::bigint]"), TOPIC, true, 29_999);
+            jdbc.execute("ANALYZE accepted_batches");
+            jdbc.update(entries.formatted("ARRAY(SELECT i / 4 * 2000 + i % 4 + 4 * k FROM generate_series(0, 499) k)"),
+                    TOPIC, false, stored ? 2999 : 159);
+            jdbc.update("UPDATE processing_progress SET verified_at = now(), next_offset = ?", stored ? 99_999_999 : 0);
+            if (work.contains("outstanding_events")) {
+                tenant.read("first", (JdbcOperations scope) -> {
+                    scope.execute("SET LOCAL statement_timeout = '8s'");
+                    return scope.queryForList("SELECT " + work);
+                });
+            } else {
+                jdbc.execute((ConnectionCallback<Void>) connection -> {
+                    try (var statement = connection.createStatement()) {
+                        statement.execute("SET statement_timeout = '8s'");
+                        statement.execute("SELECT " + work);
+                        statement.execute("RESET statement_timeout");
+                    }
+                    return null;
+                });
+            }
+        } finally {
+            jdbc.execute("ALTER TABLE accepted_batches RESET (autovacuum_enabled)");
+        }
+    }
+
+    /** Enrichment can write the receipt just before intake writes the entry. */
+    @Test
+    void theHolderOfAnEarlyReceiptWithoutASourceLosesNothingByGettingIt() {
+        byte[] first = source("first");
+        setAside(TOPIC, 5, "first", null);
+        accept(first, TOPIC, "{5}");
+        accept(source("second"), TOPIC, "{5}");
+        progress(TOPIC, 6);
+        sweep();
+        assertThat(give("first", 5)).isNull();
+        assertThat(outstanding("first", Instant.EPOCH, T.plusSeconds(3600))).isEqualTo("0/0 -");
+        assertThat(outstanding("second")).isEqualTo("0/1 0");
+    }
+
     /** Requests of many customers are on their way at once, so their positions alternate. */
     @Test
     void entriesThatOnlyOverlapAreNotDisputed() {

@@ -253,7 +253,9 @@ even if all events of a customer have the same time. All customers together get
 `audit.database.heavy-requests` (4) of the first two and
 `audit.database.look-ups` (4) of the others. The gateway does not start unless
 both together are fewer than `AUDIT_DATABASE_POOL` (10). A customer can replace or delete
-one rule at a time, because that can wait until alerting has recorded a batch. Beyond that a request
+one rule at a time, because that can wait until alerting has recorded a batch. **Rule changes have no limit for all
+customers together.** As many customers as the pool has connections can hold all of them until alerting is done
+or the statement times out, and the others wait. Beyond a limit a request
 gets 429, and the console asks once more after two seconds. The answer is the same
 whether the customer's own limit was reached or the one for all. Only the metric
 `auditflow.gateway.refused` tells them apart, with the tag `limit`. Because the

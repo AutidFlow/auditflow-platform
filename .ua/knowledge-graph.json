@@ -1907,7 +1907,7 @@
       "type": "file",
       "name": "ProcessingConfirmer.java",
       "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
-      "summary": "Has every stored position checked against the broker, which reports wait for. Gives operators the time through which everything accepted is stored or set aside, and removes settled entries from the ledger. Alarms the operator when a claim on a set-aside record is in dispute.",
+      "summary": "Has every stored position checked against the broker, which reports wait for. Gives operators the time through which everything accepted is stored or set aside, and removes settled entries from the ledger. Alarms the operator when two entries claim one position, or a claim does not match the receipt of a damaged record.",
       "tags": [
         "recovery",
         "coverage"

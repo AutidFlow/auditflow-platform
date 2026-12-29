@@ -351,9 +351,10 @@ CREATE TABLE ${flyway:defaultSchema}.accepted_batches (
 );
 CREATE INDEX accepted_batches_position
     ON ${flyway:defaultSchema}.accepted_batches (topic, topic_id, partition, last_offset) WHERE NOT lost;
--- To find other claims on a position. Few batches overlap, however many wait
+-- To find other claims on a position. Few batches overlap, however many wait. For other_claims, which has the same
+-- expression. Not WHERE NOT lost: with that PostgreSQL can read all of accepted_batches_position instead
 CREATE INDEX accepted_batches_overlap
-    ON ${flyway:defaultSchema}.accepted_batches USING gist (int8range(offsets[1], last_offset, '[]')) WHERE NOT lost;
+    ON ${flyway:defaultSchema}.accepted_batches USING gist ((CASE WHEN NOT lost THEN int8range(offsets[1], last_offset, '[]') END));
 CREATE INDEX accepted_batches_period ON ${flyway:defaultSchema}.accepted_batches (customer_id, latest);
 REVOKE ALL ON ${flyway:defaultSchema}.accepted_batches FROM PUBLIC;
 ALTER TABLE ${flyway:defaultSchema}.accepted_batches ENABLE ROW LEVEL SECURITY;
@@ -476,6 +477,20 @@ CREATE FUNCTION ${flyway:defaultSchema}.is_stored(
     SELECT at_offset < next_offset AND accepted_at < verified_at
 $$;
 
+-- Which of these positions, in ascending order, other live entries of the partition claim too, once for each such
+-- entry. Call it once per batch and not per position. OFFSET 0 leaves the index on the range as the only way in, whatever
+-- the statistics say. PostgreSQL puts the query into the one that calls this, but not if this has a SET.
+CREATE FUNCTION ${flyway:defaultSchema}.other_claims(
+    of_id bigint, of_topic text, of_topic_id text, of_partition integer, of_offsets bigint[]
+) RETURNS TABLE (at bigint, customer_id varchar, accepted_at timestamptz) LANGUAGE sql STABLE AS $$
+    SELECT both_have.at, c.customer_id, c.accepted_at
+      FROM (SELECT * FROM ${flyway:defaultSchema}.accepted_batches a
+             WHERE CASE WHEN NOT a.lost THEN int8range(a.offsets[1], a.last_offset, '[]') END
+                   && int8range(of_offsets[1], of_offsets[cardinality(of_offsets)], '[]') OFFSET 0) c
+     CROSS JOIN LATERAL (SELECT unnest(c.offsets) INTERSECT SELECT unnest(of_offsets)) AS both_have(at)
+     WHERE c.topic = of_topic AND c.topic_id = of_topic_id AND c.partition = of_partition AND c.id <> of_id
+$$;
+
 -- Whether the receipt of a damaged record is certainly of the event of this ledger entry.
 -- A receipt that names no source yet covers whatever its customer claims. Null if
 -- the receipt is nobody's so far and could be of it. Intake makes the entry within
@@ -518,11 +533,8 @@ BEGIN
                s.topic, s.topic_id, s.partition, s.record_offset,
                ${flyway:defaultSchema}.receipt_covers(s.customer_id, s.source_id, s.occurred_at, s.recorded_at,
                                 d.customer_id, d.source_id, d.earliest, d.latest, d.accepted_at) IS FALSE
-                   OR EXISTS (SELECT FROM (SELECT * FROM ${flyway:defaultSchema}.accepted_batches a WHERE NOT a.lost
-                                                AND int8range(a.offsets[1], a.last_offset, '[]') @> s.record_offset OFFSET 0) o
-                              WHERE o.topic = d.topic AND o.topic_id = d.topic_id AND o.partition = d.partition
-                                AND s.record_offset = ANY (o.offsets) AND o.id <> d.id
-                                AND o.accepted_at <= s.recorded_at + interval '1 minute' AND o.accepted_at < d.claimed_by) AS disputed
+                   OR EXISTS (SELECT FROM ${flyway:defaultSchema}.other_claims(d.id, d.topic, d.topic_id, d.partition, ARRAY[s.record_offset]) o
+                              WHERE o.accepted_at <= s.recorded_at + interval '1 minute' AND o.accepted_at < d.claimed_by) AS disputed
           FROM done d JOIN ${flyway:defaultSchema}.set_aside_events s
             ON s.consumer = 'enrichment' AND s.topic = d.topic AND s.topic_id = d.topic_id AND s.partition = d.partition
            AND s.record_offset = ANY (d.offsets) AND s.log_lost_at = 'infinity' AND s.event_id IS NULL
@@ -530,16 +542,9 @@ BEGIN
         SELECT c.id, c.record_offset FROM claims c WHERE c.disputed
         UNION
         SELECT d.id, twice.at FROM done d
-         CROSS JOIN LATERAL (
-             SELECT both_have.at
-               -- OFFSET 0 keeps PostgreSQL from reading the whole partition instead, before it has statistics
-               FROM (SELECT * FROM ${flyway:defaultSchema}.accepted_batches a WHERE NOT a.lost
-                        AND int8range(a.offsets[1], a.last_offset, '[]') && int8range(d.offsets[1], d.last_offset, '[]') OFFSET 0) o
-              CROSS JOIN LATERAL (SELECT unnest(o.offsets) INTERSECT SELECT unnest(d.offsets)) AS both_have(at)
-              WHERE o.topic = d.topic AND o.topic_id = d.topic_id AND o.partition = d.partition
-                AND o.id <> d.id AND o.accepted_at < d.claimed_by) twice
+         CROSS JOIN LATERAL ${flyway:defaultSchema}.other_claims(d.id, d.topic, d.topic_id, d.partition, d.offsets) twice
          -- What was set aside damaged is among the claims
-         WHERE NOT EXISTS (SELECT FROM claims c WHERE c.id = d.id AND c.record_offset = twice.at)
+         WHERE twice.accepted_at < d.claimed_by AND NOT EXISTS (SELECT FROM claims c WHERE c.id = d.id AND c.record_offset = twice.at)
     ), attributed AS (
         UPDATE ${flyway:defaultSchema}.set_aside_events s
            SET customer_id = c.customer_id, source_id = c.source_id, occurred_at = c.occurred_at
@@ -582,12 +587,9 @@ BEGIN
             ON p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition
         -- Positions that another entry claims too, as in settle_accepted_batches. Looked up only if storage got there
         CROSS JOIN LATERAL (
-            SELECT array_agg(both_have.at) AS at, array_agg(both_have.at) FILTER (WHERE c.customer_id = tenant) AS by_the_same
-              FROM (SELECT * FROM ${flyway:defaultSchema}.accepted_batches a WHERE NOT a.lost
-                       AND int8range(a.offsets[1], a.last_offset, '[]') && int8range(b.offsets[1], b.last_offset, '[]') OFFSET 0) c
-             CROSS JOIN LATERAL (SELECT unnest(c.offsets) INTERSECT SELECT unnest(b.offsets)) AS both_have(at)
+            SELECT array_agg(c.at) AS at, array_agg(c.at) FILTER (WHERE c.customer_id = tenant) AS by_the_same
+              FROM ${flyway:defaultSchema}.other_claims(b.id, b.topic, b.topic_id, b.partition, b.offsets) c
              WHERE NOT b.lost AND ${flyway:defaultSchema}.is_stored(b.offsets[1], b.accepted_at, p.next_offset, p.verified_at)
-               AND c.topic = b.topic AND c.topic_id = b.topic_id AND c.partition = b.partition AND c.id <> b.id
                AND (p.broken_at IS NULL OR c.accepted_at < p.verified_at)) twice
         CROSS JOIN LATERAL unnest(b.offsets) AS o(at)
         WHERE b.customer_id = tenant AND b.latest >= window_from AND b.earliest < window_to
@@ -716,7 +718,9 @@ BEGIN
           AND s.record_offset = at_offset AND s.log_lost_at = 'infinity' AND s.event_id IS NULL;
     IF receipt.customer_id IS NOT NULL AND NOT EXISTS (SELECT FROM ${flyway:defaultSchema}.accepted_batches b
             WHERE b.topic = receipt.topic AND b.topic_id = receipt.topic_id AND b.partition = receipt.partition
-              AND at_offset = ANY (b.offsets) AND NOT b.lost AND b.accepted_at <= receipt.recorded_at
+              AND at_offset = ANY (b.offsets) AND NOT b.lost
+              -- The sweep that settles a claim gives its source to the receipt. Without one, none was settled
+              AND (receipt.source_id IS NULL OR b.accepted_at <= receipt.recorded_at)
               AND ${flyway:defaultSchema}.receipt_covers(receipt.customer_id, receipt.source_id, receipt.occurred_at, receipt.recorded_at,
                                    b.customer_id, b.source_id, b.earliest, b.latest, b.accepted_at)) THEN
         INSERT INTO ${flyway:defaultSchema}.accepted_batches
@@ -763,23 +767,20 @@ CREATE FUNCTION ${flyway:defaultSchema}.lose_accepted(
     from_topic text, from_topic_id text, from_partition integer, first_gone bigint, first_left bigint, accepted_by timestamptz
 ) RETURNS bigint LANGUAGE sql SET search_path = pg_catalog, pg_temp SET enable_seqscan = off AS $$
     WITH events AS (
-        SELECT b.id, o.at, o.at >= first_gone AND o.at < first_left AND NOT stored.already AND NOT doubt.open AS gone,
-               o.at >= first_gone AND o.at < first_left AND doubt.open AS disputed
+        SELECT b.id, o.at, o.at >= first_gone AND o.at < first_left AND NOT stored.already AND NOT doubt.here AS gone,
+               o.at >= first_gone AND o.at < first_left AND doubt.here AS disputed
         FROM ${flyway:defaultSchema}.accepted_batches b
         LEFT JOIN ${flyway:defaultSchema}.processing_progress p
             ON p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition
-        CROSS JOIN LATERAL unnest(b.offsets) AS o(at)
-        CROSS JOIN LATERAL (SELECT ${flyway:defaultSchema}.is_stored(o.at, b.accepted_at, p.next_offset, p.verified_at) IS TRUE) AS stored(already)
         -- If another entry claims the position and only one of them counts as stored, either event can be the
         -- one that is gone. Not in a log that is known to be lost: there the newer entry can be of the new one
         CROSS JOIN LATERAL (
-            SELECT o.at >= first_gone AND o.at < first_left AND p.broken_at IS NULL AND EXISTS (
-                SELECT FROM (SELECT * FROM ${flyway:defaultSchema}.accepted_batches a WHERE NOT a.lost
-                                AND int8range(a.offsets[1], a.last_offset, '[]') @> o.at OFFSET 0) c
-                 WHERE c.topic = b.topic AND c.topic_id = b.topic_id AND c.partition = b.partition
-                   AND o.at = ANY (c.offsets) AND c.id <> b.id
-                   AND stored.already <> (${flyway:defaultSchema}.is_stored(o.at, c.accepted_at, p.next_offset, p.verified_at) IS TRUE))
-        ) AS doubt(open)
+            SELECT array_agg(c.at) AS at FROM ${flyway:defaultSchema}.other_claims(b.id, b.topic, b.topic_id, b.partition, b.offsets) c
+             WHERE p.broken_at IS NULL AND (${flyway:defaultSchema}.is_stored(c.at, b.accepted_at, p.next_offset, p.verified_at) IS TRUE)
+                                        <> (${flyway:defaultSchema}.is_stored(c.at, c.accepted_at, p.next_offset, p.verified_at) IS TRUE)) one_stored
+        CROSS JOIN LATERAL unnest(b.offsets) AS o(at)
+        CROSS JOIN LATERAL (SELECT ${flyway:defaultSchema}.is_stored(o.at, b.accepted_at, p.next_offset, p.verified_at) IS TRUE) AS stored(already)
+        CROSS JOIN LATERAL (SELECT (o.at = ANY (one_stored.at)) IS TRUE) AS doubt(here)
         WHERE b.topic = from_topic AND b.topic_id = from_topic_id AND b.partition = from_partition
           AND NOT b.lost AND NOT b.disputed AND b.accepted_at <= accepted_by
     ), hit AS (
@@ -833,7 +834,7 @@ END $$;
 -- Every customer is concerned only if the ledger does not reach back to what was
 -- stored in each partition.
 CREATE FUNCTION ${flyway:defaultSchema}.accept_replaced_topic(replaced text, new_topic_id text, replaced_at timestamptz)
-RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+RETURNS bigint LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp SET enable_seqscan = off AS $$
 DECLARE
     gone bigint;
 BEGIN
@@ -855,10 +856,9 @@ BEGIN
         UPDATE ${flyway:defaultSchema}.accepted_batches b
            SET lost = true, disputed = false,
                -- Of two events at one position one is gone, and with the topic nobody can tell which
-               offsets = ARRAY(SELECT o FROM unnest(b.offsets) o WHERE b.disputed OR EXISTS (
-                   SELECT FROM ${flyway:defaultSchema}.accepted_batches c
-                    WHERE c.topic = b.topic AND c.topic_id = b.topic_id AND c.partition = b.partition AND NOT c.lost
-                      AND c.last_offset >= o AND o = ANY (c.offsets) AND c.id <> b.id) OR NOT EXISTS (
+               offsets = ARRAY(SELECT o FROM unnest(b.offsets) o WHERE b.disputed
+                   OR o = ANY (ARRAY(SELECT c.at FROM ${flyway:defaultSchema}.other_claims(b.id, b.topic, b.topic_id, b.partition, b.offsets) c))
+                   OR NOT EXISTS (
                    SELECT FROM ${flyway:defaultSchema}.processing_progress p
                     WHERE p.topic = b.topic AND p.topic_id = b.topic_id AND p.partition = b.partition
                       AND ${flyway:defaultSchema}.is_stored(o, b.accepted_at, p.next_offset, p.verified_at)) ORDER BY o)
@@ -942,6 +942,7 @@ REVOKE ALL ON FUNCTION ${flyway:defaultSchema}.record_processing_progress(text, 
     ${flyway:defaultSchema}.record_accepted_batch(bytea, text, text, integer, bigint[], timestamptz, timestamptz),
     ${flyway:defaultSchema}.owner_of_damaged(text, text, integer, bigint, timestamptz),
     ${flyway:defaultSchema}.is_stored(bigint, timestamptz, bigint, timestamptz),
+    ${flyway:defaultSchema}.other_claims(bigint, text, text, integer, bigint[]),
     ${flyway:defaultSchema}.receipt_covers(text, text, timestamptz, timestamptz, text, text, timestamptz, timestamptz, timestamptz),
     ${flyway:defaultSchema}.settle_accepted_batches(integer),
     ${flyway:defaultSchema}.outstanding_events(text, timestamptz, timestamptz),
