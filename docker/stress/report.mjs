@@ -34,6 +34,7 @@ for (const phase of ['warmup', 'steady', 'burst']) {
       three(m.accepted.fromSchedule), three(m.searchable.fromFirstAttempt).padEnd(26), three(m.searchable.fromSchedule));
   }
 }
+if (result.firstMinuteScored) console.log('\nThe scored time includes part of the first minute on an empty database.');
 console.log(`\nWorst customer ${result.worst}, smallest ${result.smallest}, largest ${result.largest}.`);
 console.log('Unfinished events', JSON.stringify(result.unfinished));
 for (const [customer, c] of Object.entries(result.customers)) {

@@ -19,7 +19,7 @@ export function settings(env) {
   const s = {
     customers,
     rate: number(env, 'RATE', 1000, 100, 50000),
-    warmupSeconds: number(env, 'WARMUP_SECONDS', 30, 0, 3600),
+    warmupSeconds: number(env, 'WARMUP_SECONDS', 60, 0, 3600),
     steadySeconds: number(env, 'MEASURE_SECONDS', 60, 10, 86400),
     burstSeconds: number(env, 'BURST_SECONDS', 0, 0, 3600),
     batch: number(env, 'BATCH', 100, 10, REPLAYED),
@@ -28,6 +28,7 @@ export function settings(env) {
     drainSeconds: number(env, 'DRAIN_SECONDS', 300, 1, 3600),
     limits: {
       acceptMs: number(env, 'ACCEPT_LIMIT_MS', 2000, 1, 3600000),
+      scheduleMs: number(env, 'SCHEDULE_LIMIT_MS', 2000, 1, 3600000),
       searchMs: number(env, 'SEARCH_LIMIT_MS', 10000, 1, 3600000),
       emptyMs: 1000 * number(env, 'EMPTY_LIMIT_SECONDS', 300, 1, 3600),
       clockMs: number(env, 'CLOCK_LIMIT_MS', 250, 1, 10000),

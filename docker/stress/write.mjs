@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {tenants, countFor, totalEvents} from './fixture.mjs';
-import {event, post, refusalKind, retryDelay, saveReceipts} from './intake.mjs';
+import {event, post, saveReceipts} from './intake.mjs';
+import {isRefusal, refusalKind, retryDelay} from './refusal.mjs';
 
 const started = Date.now();
 const latencies = [];
@@ -33,7 +34,7 @@ async function send(tenant, events, kind='ordinary') {
     const start=Date.now();
     const response=await post(tenant,body,remaining);
     if (kind!=='mixed') responses[response.status]=(responses[response.status]||0)+1;
-    if ([429,503].includes(response.status)) {
+    if (isRefusal(response.status)) {
       const refusal = await response.text();
       assert.ok(!/load-\d+|must-never-appear/.test(refusal),'customer marker in retry response');
       const reason = refusalKind(response.status, refusal);

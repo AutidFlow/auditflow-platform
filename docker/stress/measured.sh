@@ -60,7 +60,7 @@ pause_stage() {
 
 start_measurement() {
   check_clock before
-  db -qtA -c "SET application_name = 'stress-queues'" -f - < docker/stress/queues.sql > "$results/queues.txt" 2>/dev/null &
+  db -qtA -c "SET application_name = 'stress-queues'" -f - < docker/stress/queues.sql > "$results/queues.txt" 2> "$results/queues.err" &
   queues_job=$!
   (while :; do
     now=$(date +%s)
@@ -94,6 +94,7 @@ finish_measurement() {
   db -qtA -v batch="${BATCH:-100}" -f - < docker/stress/stages.sql > "$results/stages.txt"
   check_clock after
   stop_samplers
+  kill -0 "$queues_job" 2>/dev/null || echo "The sampling of waiting events ended early. See $results/queues.err" >&2
   end_sessions stress-queues
   wait "$queues_job" || true
   if [[ -n "$pause_job" ]]; then

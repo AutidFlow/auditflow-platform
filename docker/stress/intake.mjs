@@ -26,16 +26,3 @@ export function post(tenant, body, remainingMs) {
   return fetch(endpoint, {method:'POST',headers:{'Content-Type':'application/json','X-Audit-Token':ingestionToken(tenant)},
     body, signal:AbortSignal.timeout(Math.min(30000, Math.ceil(remainingMs)))});
 }
-export function refusalKind(status, refusal) {
-  let message = '';
-  try { message = JSON.parse(refusal).message || ''; } catch { /* classify by HTTP status */ }
-  // Backlog and tenant quota deliberately share the same public refusal.
-  return message.startsWith('too many events') ? '429-event-capacity'
-    : message.startsWith('too many requests are waiting') ? '503-in-flight'
-    : message.startsWith('too many requests') ? '429-ip'
-    : message.startsWith('the events could not be stored') ? '503-storage'
-    : String(status);
-}
-// Respect Retry-After, with jitter so that refused senders do not return together.
-export const retryDelay = response =>
-  Math.max(1,Number(response?.headers.get('retry-after'))||1)*1000 + Math.random()*200;

@@ -139,8 +139,16 @@ while kill -0 "$writer" 2>/dev/null; do
     fi
   fi
 done
-wait "$writer"
-if (( measured )); then finish_measurement; fi
+if (( measured )); then
+  # A failed check of the loader still leaves records to score. A crash does not.
+  failed=0
+  wait "$writer" || failed=1
+  loader -e 'require("fs").accessSync("/tmp/run.json")'
+  finish_measurement
+  (( failed == 0 )) || { echo "A check of the loader failed, see above" >&2; exit 1; }
+else
+  wait "$writer"
+fi
 wait "$reader"
 if (( measured )); then require_all_finished; fi
 read -r accepted replayed < <(loader -e 'const result = require("/tmp/intake.json"); console.log(result.accepted,result.replayed)')

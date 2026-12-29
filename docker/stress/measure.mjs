@@ -6,7 +6,8 @@ import {availableParallelism} from 'node:os';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {now} from './clock.mjs';
 import {countFor, tenants, token} from './fixture.mjs';
-import {event, post, refusalKind, retryDelay, saveReceipts} from './intake.mjs';
+import {event, post, saveReceipts} from './intake.mjs';
+import {isRefusal, refusalKind, retryDelay} from './refusal.mjs';
 import {plan, settings} from './schedule.mjs';
 
 const s = settings(process.env);
@@ -21,6 +22,7 @@ const receipts = {accepted: 0, replayed: 0};
 const batches = [];
 const latest = new Map();
 const violations = [];
+const failureKind = error => error.name === 'TimeoutError' ? 'timeout' : 'connection';
 let sending = tenants.length;
 
 async function send(tenant, record, planned) {
@@ -39,7 +41,7 @@ async function send(tenant, record, planned) {
       text = await response.text();
       if (response.status === 200) receipt = JSON.parse(text);
     } catch (error) {
-      kind = error.name === 'TimeoutError' ? 'timeout' : 'connection';
+      kind = failureKind(error);
     }
     const answered = at();
     if (text !== undefined) {
@@ -52,7 +54,10 @@ async function send(tenant, record, planned) {
         }
         violations.push(tenant + ' did not accept the whole batch');
         kind = 'partly-rejected';
-      } else kind = refusalKind(response.status, text);
+      } else {
+        if (!isRefusal(response.status)) violations.push('unexpected intake status ' + response.status);
+        kind = refusalKind(response.status, text);
+      }
     }
     record.refusals[kind] = (record.refusals[kind] ?? 0) + 1;
     planned = answered + retryDelay(response);
@@ -63,7 +68,7 @@ async function run(tenant, customer) {
   // Record everything that is due first. What is never sent is listed too.
   const own = [...p.sends(customer)].map(({kind, first, count, due}) => ({customer: tenant, kind, first, count, due,
     phase: p.phase(due), attempted: null, accepted: null, attempts: 0, refusals: {}, ownDelay: 0}));
-  batches.push(...own);
+  for (const record of own) batches.push(record);
   let free = 0;
   for (const record of own) {
     await until(record.due);
@@ -90,20 +95,28 @@ async function lookUp() {
     while (sending && !latest.has(tenant) && at() < patience) await sleep(20);
     const batch = latest.get(tenant);
     if (!batch) continue;
-    const found = {customer: tenant, first: batch.first, lastMissing: null, found: null};
+    const found = {customer: tenant, first: batch.first, started: at(), lastMissing: null, found: null, ended: null, errors: {}};
     lookups.push(found);
     const giveUp = at() + 20000;
     for (let asks = 0; at() < Math.min(giveUp, deadline); asks++) {
       const asked = at();
-      const response = await fetch('http://api-gateway-service:8080/api/v1/audit-logs/evt-' + (batch.first + batch.count - 1),
-        {headers: headers.get(tenant), signal: AbortSignal.timeout(10000)}).catch(() => null);
-      const text = await response?.text().catch(() => null);
-      if (response?.status === 200 && text) {
-        found.found = at();
+      let kind, text;
+      try {
+        const response = await fetch('http://api-gateway-service:8080/api/v1/audit-logs/evt-' + (batch.first + batch.count - 1),
+          {headers: headers.get(tenant), signal: AbortSignal.timeout(10000)});
+        text = await response.text();
+        kind = response.status;
+      } catch (error) {
+        kind = failureKind(error);
+      }
+      found.ended = at();
+      if (kind === 200) {
+        found.found = found.ended;
         if (text.match(/load-\d+/g)?.some(id => id !== tenant)) violations.push('foreign marker in a look-up');
         break;
       }
-      if (response?.status === 404) found.lastMissing = asked;
+      if (kind === 404) found.lastMissing = asked;
+      else found.errors[kind] = (found.errors[kind] ?? 0) + 1;
       await sleep(asks < 10 ? 100 : 500);
     }
   }
@@ -138,6 +151,6 @@ snapshot();
 writeFileSync('/tmp/run.json', JSON.stringify({startedAtMs, endMs: p.endMs, batches, lookups, machine}), {mode: 0o600});
 console.log(`Accepted ${receipts.accepted} events and ${receipts.replayed} repeats in ${(at() / 1000).toFixed(1)} s.`);
 if (violations.length) {
-  console.error('Isolation check failed:', [...new Set(violations)].join(', '));
+  console.error('Intake or isolation check failed:', [...new Set(violations)].join(', '));
   process.exit(1);
 }

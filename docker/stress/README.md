@@ -143,19 +143,21 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `RATE` | 1000 | Events per second for all customers together |
 | `TENANTS` | 16 | Customers, 16 to 100 |
 | `LARGEST_PERCENT` | four times each other customer | Share of `load-01`. The others split the rest equally. |
-| `WARMUP_SECONDS` | 30 | Load before the scored time, reported separately |
+| `WARMUP_SECONDS` | 60 | Load before the scored time, reported separately. The default keeps the first minute on an empty database out of the score. |
 | `MEASURE_SECONDS` | 60 | Scored steady load |
 | `BURST_RATE`, `BURST_SECONDS` | none | A burst after the steady load, reported separately |
 | `BATCH` | 100 | Events per request. Must divide 500. |
 | `DRAIN_SECONDS` | 300 | Time after the last scheduled event before the run gives up |
 | `ACCEPT_LIMIT_MS`, `SEARCH_LIMIT_MS` | 2000, 10000 | Limits for 95% of each customer's events from the first attempt |
+| `SCHEDULE_LIMIT_MS` | 2000 | Limit for the time from the schedule to the first attempt, for 95% of each customer's events |
 | `EMPTY_LIMIT_SECONDS` | 300 | Limit for empty queues after the last scheduled event |
 | `CLOCK_LIMIT_MS`, `OWN_DELAY_LIMIT_MS`, `OTHER_CPU_LIMIT_PERCENT` | 250, 250, 10 | When a run is unfit to score |
 | `PAUSE_STAGE`, `PAUSE_AT`, `PAUSE_SECONDS` | none | Stop `storage` or `publication` on purpose, this long after the load began. Zero seconds, the default, lasts until the result is taken. |
 | `RESULTS` | `target/stress/<project>` | Folder for the full result. Git ignores the default, and `mvn clean` removes it. |
 
 The warm-up must be long enough for the smallest customer to send its first
-500 events and repeat them. The runner refuses a shorter one. A larger `RATE`
+500 events and repeat them. The runner refuses a shorter one. With less than
+60 seconds the summary says that part of the first minute was scored. A larger `RATE`
 needs a larger `BATCH`, because all senders share the request limit of one address.
 
 ### Read the result
@@ -176,10 +178,15 @@ the kinds of refusal. The other files are the samples behind the result.
   ends when the event is committed. PostgreSQL records commit times in this
   stack only. The default time in a row is the start of its transaction and
   would hide the storage time. Look-ups through the gateway follow a few
-  batches from missing to found and must agree with the commit times within 250 ms.
+  batches from missing to found. They must not find an event more than 250 ms
+  before its commit or miss it more than 250 ms after, or the run is unfit.
+  If the gateway answers with errors or so slowly that a committed event is not
+  found within 2 seconds, the limits count as missed.
 - Times start at the first attempt, so they include refusals and pauses
   between attempts. The limits use these. Times from the schedule also include
-  the wait behind an earlier batch of the same customer.
+  the wait behind an earlier batch of the same customer. A customer that
+  cannot keep up would otherwise pass, because its waiting batches have no
+  first attempt yet. `SCHEDULE_LIMIT_MS` therefore limits that wait.
 - Percentiles count events. An event that never finished is slower than all
   others. `never`, or `null` in the file, means that the percentile falls on one.
 - Events of a batch share its times. In a short run a small customer has few
@@ -197,7 +204,9 @@ the kinds of refusal. The other files are the samples behind the result.
 - A run is unfit if the clocks of loader and database moved apart, if the
   loader sent more than 1% of the scored events late for its own reasons, if
   other containers used too much of the machine, if the host withheld more than
-  5% of the CPU time, or if measurements are missing. Programs outside Docker
+  5% of the CPU time, or if measurements are missing. That includes a gap of
+  more than 10 seconds between samples of waiting events, or 30 seconds between
+  samples of hardware use. Programs outside Docker
   are visible only through the last two effects on the loader. Close them.
 - The hardware lines cover the scored time and any burst. 100% is one processor.
   Several copies of a service are added together.
@@ -205,7 +214,9 @@ the kinds of refusal. The other files are the samples behind the result.
 The same isolation, evidence and reconciliation checks as in the default run
 follow. They stay exact. If a request fails after Kafka took its events, the
 loader sends them again and the count of raw records no longer matches. Such
-a run writes its result and then exits with 1.
+a run writes its result and then exits with 1. So does a run in which intake
+answered a valid batch with anything other than success, 429 or 503, even if
+a later attempt succeeded.
 
 To see that a delay cannot pass, stop a stage on purpose. Stored events stay
 readable meanwhile.
@@ -216,8 +227,8 @@ RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --m
 ```
 
 The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
-[score.test.mjs](score.test.mjs) and [clock.test.mjs](clock.test.mjs). Every
-run of `run.sh` starts with them.
+[score.test.mjs](score.test.mjs), [refusal.test.mjs](refusal.test.mjs) and
+[clock.test.mjs](clock.test.mjs). Every run of `run.sh` starts with them.
 
 ## Interpreting the measurements
 

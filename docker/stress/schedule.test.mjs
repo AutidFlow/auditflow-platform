@@ -38,11 +38,11 @@ test('arrivals follow the rate, stay in order and do not coincide', () => {
 
 test('a burst follows the steady time at its own rate', () => {
   const p = plan(settings({RATE: '1000', BURST_RATE: '4000', BURST_SECONDS: '10', LARGEST_PERCENT: '40'}));
-  assert.equal(p.endMs, 100000);
+  assert.equal(p.endMs, 130000);
   const all = Array.from({length: 16}, (_, i) => ordinary(p, i)).flat();
   const inBurst = events(all.filter(b => p.phase(b.due) === 'burst'));
   assert.ok(Math.abs(inBurst - 40000) <= 1600, String(inBurst));
-  assert.ok(Math.abs(events(all) - 130000) <= 1600);
+  assert.ok(Math.abs(events(all) - 160000) <= 1600);
 });
 
 test('the deliberate repeats follow their originals and stay in the warm-up', () => {
@@ -61,5 +61,9 @@ test('settings that cannot be kept are refused', () => {
   assert.throws(() => settings({BURST_SECONDS: '5'}), /BURST_RATE/);
   assert.throws(() => settings({PAUSE_STAGE: 'everything'}), /PAUSE_STAGE/);
   assert.throws(() => settings({RATE: '1e9'}), /RATE must be/);
-  assert.deepEqual(settings({PAUSE_STAGE: 'storage'}).pause, {stage: 'storage', atSeconds: 60, seconds: 0});
+  assert.deepEqual(settings({PAUSE_STAGE: 'storage'}).pause, {stage: 'storage', atSeconds: 90, seconds: 0});
+});
+
+test('by default the first minute on an empty database is not scored', () => {
+  assert.equal(plan(settings({})).phase(59999), 'warmup');
 });

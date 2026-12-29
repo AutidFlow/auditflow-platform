@@ -40,7 +40,7 @@ function fixture(change = () => {}, env = {}) {
     clocks: {before: {offsetMs: 40, uncertaintyMs: 5}, after: {offsetMs: 40, uncertaintyMs: 5}},
     stats: `${(START + 5000) / 1000}\tp-postgres-1\t50.0%\t100MiB / 384MiB\n`,
     machine: {cpus: 8, samples: [{at: 5000, busy: 50, stolen: 0}]},
-    lookups: [{customer: 'load-01', first: 0, lastMissing: 1900, found: 2100}]
+    lookups: [{customer: 'load-01', first: 0, started: 1110, lastMissing: 1900, found: 2100, ended: 2100, errors: {}}]
   };
   change(input);
   return score(input);
@@ -69,6 +69,46 @@ test('one slow customer fails the run although all events together would pass', 
   assert.equal(r.customers['load-02'].steady.accepted.fromFirstAttempt.p95, 2500);
   assert.equal(r.verdict, 'missed');
   assert.match(r.missed.join(), /^load-02: 95% accepted within 2500 ms/);
+});
+
+test('a customer that cannot keep up with the schedule fails the run', () => {
+  const r = fixture(({run, stored}) => {
+    // One sender, 1.4 s for each batch and one batch due every second.
+    let free = 0;
+    for (const b of run.batches.filter(b => b.customer === 'load-02')) {
+      b.attempted = Math.max(b.due, free);
+      free = b.accepted = b.attempted + 1400;
+      const row = stored.find(s => s[0] === b.customer && s[1] === b.first);
+      [row[2], row[3]] = [START + b.accepted + 140, START + b.accepted + 640];
+    }
+  });
+  assert.equal(r.customers['load-02'].steady.accepted.fromFirstAttempt.p95, 1400);
+  assert.deepEqual(r.unfit, []);
+  assert.deepEqual(r.missed, ['load-02: 95% first sent within 3600 ms of the schedule, limit 2000 ms']);
+  assert.equal(r.verdict, 'missed');
+});
+
+test('an event that the gateway finds long after its commit fails the run', () => {
+  // The first batch of load-01 commits at 2000 ms.
+  const slow = lookup => {
+    const r = fixture(({lookups}) => lookups.push({customer: 'load-01', first: 0, started: 1110, ...lookup}));
+    assert.equal(r.verdict, 'missed');
+    assert.match(r.missed.join(), /^1 gateway look-ups did not find a committed event within 2000 ms/);
+    return r.lookups;
+  };
+  const found = slow({lastMissing: 1950, found: 21000, ended: 21000, errors: {500: 30, timeout: 1}});
+  assert.equal(found.maxMsAfterCommit, 19000);
+  assert.deepEqual(found.errors, {500: 30, timeout: 1});
+  slow({lastMissing: null, found: 21000, ended: 21000, errors: {429: 30}});
+  slow({lastMissing: null, found: null, ended: 21110, errors: {500: 45}});
+});
+
+test('a look-up that began after the commit or ended soon after it is not slow', () => {
+  const r = fixture(({lookups}) => lookups.push(
+    {customer: 'load-01', first: 0, started: 6000, lastMissing: null, found: 6050, ended: 6050, errors: {}},
+    {customer: 'load-01', first: 100, started: 2110, lastMissing: 2900, found: null, ended: 2950, errors: {}}));
+  assert.equal(r.verdict, 'pass');
+  assert.deepEqual([r.lookups.late, r.lookups.unseen, r.lookups.tooSlow], [1, 1, 0]);
 });
 
 test('unfinished events are listed by customer and stage and count as misses', () => {
@@ -128,6 +168,25 @@ test('a run that cannot be trusted is rejected even if it met the limits', () =>
   assert.match(unfit(i => { i.lookups[0].lastMissing = null; }), /No gateway look-up/);
   assert.match(unfit(i => { i.lookups[0].found = 1500; i.lookups[0].lastMissing = 1400; }), /contradict/);
   assert.match(unfit(i => { i.samples = []; }), /not sampled/);
+  // One sample of each kind at 5 s is not enough for a run of 60 s.
+  const reasons = unfit(i => { i.run.endMs = 60000; });
+  assert.match(reasons, /Waiting events were not sampled for 55 s/);
+  assert.match(reasons, /Hardware use was not recorded for 55 s/);
+});
+
+test('the result says whether the first minute was scored', () => {
+  assert.equal(fixture().firstMinuteScored, true);
+  assert.equal(fixture(({settings}) => { settings.warmupSeconds = 60; }).firstMinuteScored, false);
+});
+
+test('a long run with many batches can be scored', () => {
+  const r = fixture(({run, stored}) => {
+    for (let i = 10; i < 200000; i++) {
+      run.batches.push({...run.batches[9], first: i * 100});
+      stored.push(['load-01', i * 100, ...stored[9].slice(2)]);
+    }
+  });
+  assert.equal(r.emptyAfterMs, 500);
 });
 
 test('time that the platform made the loader wait does not make a run unfit', () => {
