@@ -7,7 +7,7 @@ import {customerName, settings} from './schedule.mjs';
 const UNRELIABLE = ['slow', 'refuse', 'fail', 'hang'];
 export const reliable = kind => !UNRELIABLE.includes(kind);
 
-// Everything is configured, also what is not approved. The approvals are in deliveries.sql.
+// Everything is configured, also what is not approved. The approvals are in approvals.sql.
 export function destinations({customers, delivery: {receivers}}) {
   const names = Array.from({length: customers}, (_, i) => customerName(i + 1));
   const having = test => names.filter(customer => test(receivers[customer]));

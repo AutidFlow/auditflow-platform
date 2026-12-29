@@ -116,8 +116,11 @@ test('a late alert misses the limit, and the limit is a setting', () => {
   assert.equal(fixture(late, {DELIVERY_LIMIT_MS: '60000'}).verdict, 'pass');
 });
 
-test('suppressed alerts are counted and not required', () => {
-  const r = fixture(({lose}) => { for (let i = 0; i < 5; i++) lose('load-01', i, 'SUPPRESSED', 0); });
+// Alerts of one customer are recorded a second apart.
+const suppress = (customer, first, last) => ({lose}) => { for (let i = first; i <= last; i++) lose(customer, i, 'SUPPRESSED', 0); };
+
+test('alerts suppressed by the cooldown are counted and not required', () => {
+  const r = fixture(suppress('load-01', 1, 5), {COOLDOWN_SECONDS: '6'});
   assert.equal(r.verdict, 'pass');
   const own = r.delivery.customers['load-01'];
   assert.deepEqual([own.alerts, own.suppressed, own.steady.required], [25, 5, 20]);
@@ -125,9 +128,43 @@ test('suppressed alerts are counted and not required', () => {
 });
 
 test('too few required alerts for a 95% figure make the run unfit', () => {
-  const r = fixture(({lose}) => { for (let i = 0; i < 6; i++) lose('load-01', i, 'SUPPRESSED', 0); });
+  const r = fixture(suppress('load-01', 1, 6), {COOLDOWN_SECONDS: '7'});
   assert.equal(r.verdict, 'unfit');
   assert.match(r.unfit.join(), /load-01 had 19 required alerts in the scored time, 20 are needed/);
+});
+
+test('without a cooldown every suppressed alert is a miss', () => {
+  const r = fixture(suppress('load-01', 3, 4));
+  assert.equal(r.verdict, 'missed');
+  assert.match(r.missed.join(), /2 required alerts were not delivered to a healthy receiver/);
+  assert.match(r.missed.join(), /2 alerts were suppressed without a cooldown that explains it/);
+  const own = r.delivery.customers['load-01'];
+  assert.deepEqual([own.suppressed, own.wronglySuppressed, own.steady.required], [0, 2, 25]);
+  assert.equal(own.steady.delivered.fromFirstAttempt.p95, null);
+});
+
+test('a suppressed alert needs an earlier alert of its customer within the cooldown', () => {
+  const wrong = (change, seconds = '5') => fixture(change, {COOLDOWN_SECONDS: seconds}).delivery.customers['load-01'].wronglySuppressed;
+  assert.equal(wrong(suppress('load-01', 1, 4)), 0);
+  // The cooldown is over after exactly five seconds. A suppressed alert does not extend it.
+  assert.equal(wrong(suppress('load-01', 1, 6)), 2);
+  // Nothing was raised before the first one.
+  assert.equal(wrong(suppress('load-01', 0, 0)), 1);
+  // Alerts of one batch are recorded at the same time, in any order.
+  const together = ({alerts, alert, lose}) => {
+    lose('load-01', 8, 'SUPPRESSED', 0);
+    alert('load-01', 8)[6] = alert('load-01', 9)[6];
+    alerts.reverse();
+  };
+  assert.equal(wrong(together, '1'), 0);
+  assert.equal(wrong(together, '0'), 1);
+});
+
+test('a wrongly suppressed alert is a miss for every kind of customer', () => {
+  for (const customer of ['load-02', 'load-04']) {
+    const r = fixture(suppress(customer, 3, 3), {RECEIVERS: 'hang=4'});
+    assert.deepEqual(r.missed, ['1 alerts were suppressed without a cooldown that explains it'], customer);
+  }
 });
 
 test('misses of a deliberately faulty receiver are reported and not judged', () => {

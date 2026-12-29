@@ -70,11 +70,12 @@ export function createReceiver({customers, receivers, slowMs, retryAfterSeconds,
 
   const webhook = guarded(async (req, res) => {
     const arrived = now();
-    const body = await text(req);
     const customer = req.url.slice(1);
+    // Before the body, because a request that is cut off has reached the wrong place too.
     must(req.method === 'POST' && roster.has(customer), 'unknown destination');
     const kind = receivers[customer] ?? 'healthy';
     must(kind !== 'unapproved', 'unapproved destination');
+    const body = await text(req);
     const {id, lines} = parse(body);
     const wire = [...req.rawHeaders, body].join('\n');
     must(lines.includes('Customer: ' + customer)
@@ -95,10 +96,7 @@ export function createReceiver({customers, receivers, slowMs, retryAfterSeconds,
   return {
     webhook,
     // No e-mail address is ever approved.
-    email: guarded(async req => {
-      await text(req);
-      must(false, 'unapproved destination');
-    }),
+    email: guarded(async () => must(false, 'unapproved destination')),
     violated: () => Object.keys(state.violations).length > 0 || state.forgotten > 0,
     // One line for the receiver itself, then one for each alert.
     receipts: () => [state, ...[...alerts].map(([id, a]) =>

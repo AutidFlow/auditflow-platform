@@ -6,7 +6,8 @@ import {EVENTS_PER_ALERT, MIN_ALERTS} from './schedule.mjs';
 
 // The sender records a confirmation in a statement that may take this long.
 const SETTLE_LIMIT_MS = 2000;
-const STATES = {SENT: 'delivered', SUPPRESSED: 'suppressed', FAILED: 'failed', PARTIAL: 'partial', PENDING: 'pending'};
+const STATES = {SENT: 'delivered', SUPPRESSED: 'suppressed', UNEXPLAINED: 'wronglySuppressed',
+  FAILED: 'failed', PARTIAL: 'partial', PENDING: 'pending'};
 const OUTCOMES = [...Object.values(STATES), 'notRecorded'];
 
 function* exportsOf(batch) {
@@ -18,11 +19,24 @@ function* exportsOf(batch) {
   for (let n = first; n < batch.first + batch.count; n += EVENTS_PER_ALERT) yield 'evt-' + n;
 }
 
+// Only a cooldown can suppress an alert. It starts with an alert that is not
+// suppressed. One batch records all its alerts at the same time.
+function checkSuppressed(rows, cooldownMs) {
+  const suppressed = row => row.state === 'SUPPRESSED';
+  for (const own of Map.groupBy(rows, row => row.customer).values()) {
+    let quietUntil = -Infinity;
+    for (const row of own.sort((a, b) => a.at - b.at || suppressed(a) - suppressed(b))) {
+      if (!suppressed(row)) quietUntil = row.at + cooldownMs;
+      else if (row.at >= quietUntil) row.state = 'UNEXPLAINED';
+    }
+  }
+}
+
 const count = (list, outcome) => list.filter(a => a.outcome === outcome).length;
 const outcomes = list => Object.fromEntries(OUTCOMES.map(o => [o, count(list, o)]));
 
 export function scoreDelivery({settings, joined, alerts, receipts, receiverClocks, toLoader}) {
-  const {limitMs, receivers} = settings.delivery;
+  const {limitMs, cooldownSeconds, receivers} = settings.delivery;
   const kindOf = customer => receivers[customer] ?? 'healthy';
   const offset = (receiverClocks.before.offsetMs + receiverClocks.after.offsetMs) / 2;
   const error = clockError(receiverClocks);
@@ -36,10 +50,11 @@ export function scoreDelivery({settings, joined, alerts, receipts, receiverClock
   const rows = new Map(), byId = new Map();
   for (const [kind, customer, eventId, id, state, attempts, recorded, settled] of alerts) {
     if (kind !== 'alert') continue;
-    const row = {customer, state, attempts, recorded: toLoader(recorded), settled: settled === null ? null : toLoader(settled)};
+    const row = {customer, state, attempts, at: recorded, recorded: toLoader(recorded), settled: settled === null ? null : toLoader(settled)};
     rows.set(customer + ' ' + eventId, row);
     byId.set(id, row);
   }
+  checkSuppressed([...rows.values()], cooldownSeconds * 1000);
   for (const [customer, id, first, last, requests, confirmed, confirmations] of arrived) {
     const row = byId.get(id);
     if (kindOf(customer) === 'unapproved') breaches.push('An alert reached the unapproved customer ' + customer);
@@ -118,6 +133,8 @@ export function scoreDelivery({settings, joined, alerts, receipts, receiverClock
   const healthy = group(kind => kind === 'healthy');
   const undelivered = healthy.required - healthy.delivered;
   if (undelivered) missed.push(`${undelivered} required alerts were not delivered to a healthy receiver`);
+  const unexplained = count(expected, 'wronglySuppressed');
+  if (unexplained) missed.push(`${unexplained} alerts were suppressed without a cooldown that explains it`);
   if (check.contradicted) unfit.push(`${check.contradicted} deliveries were recorded before the receiver confirmed them`);
   if (!(error <= settings.limits.clockMs)) unfit.push(`The clocks of receivers and database can differ by ${round(error)} ms more at the end than at the start`);
 

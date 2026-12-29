@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import net from 'node:net';
 import {once} from 'node:events';
 import test from 'node:test';
 import {createReceiver} from './receiver.mjs';
@@ -24,7 +25,18 @@ async function receiving(t, receivers, options = {}) {
   const send = (path, body, init = {}) => fetch(url(0) + path, {method: 'POST', body: JSON.stringify(body),
     headers: {'User-Agent': 'Java-http-client/17.0.21'}, ...init});
   const read = () => receiver.receipts().trim().split('\n').map(line => JSON.parse(line));
-  return {send, email: () => fetch(url(1) + '/', {method: 'POST', body: 'Action=SendEmail'}), read};
+  // Sends the start of a body, then hangs up.
+  const abort = (i, path) => new Promise(resolve => {
+    const {port} = servers[i].address();
+    servers[i].once('request', req => {
+      req.socket.once('close', () => setImmediate(resolve));
+      setTimeout(() => socket.destroy(), 20);
+    });
+    const socket = net.connect(port, '127.0.0.1', () =>
+      socket.write(`POST ${path} HTTP/1.1\r\nHost: receivers\r\nContent-Length: 500\r\n\r\n{"text":`));
+    socket.on('error', () => {});
+  });
+  return {send, abort, email: () => fetch(url(1) + '/', {method: 'POST', body: 'Action=SendEmail'}), read};
 }
 
 test('a healthy receiver confirms and remembers when', async t => {
@@ -81,6 +93,18 @@ test('anything that reaches the wrong place is remembered without its content', 
   await send('/load-01', message('load-01', 9));
   await violation(send('/load-03', message('load-03', 9)), 'alert of another customer');
   assert.ok(!JSON.stringify(read()[0]).includes('load-'));
+});
+
+test('a request to the wrong place counts even if it is cut off', async t => {
+  const {abort, read} = await receiving(t);
+  await abort(0, '/load-01');
+  assert.deepEqual(read(), [{violations: {}, forgotten: 0}]);
+  await abort(0, '/load-02');
+  assert.deepEqual(read()[0].violations, {'unapproved destination': 1});
+  await abort(1, '/');
+  assert.deepEqual(read()[0].violations, {'unapproved destination': 2});
+  await abort(0, '/load-17');
+  assert.equal(read()[0].violations['unknown destination'], 1);
 });
 
 test('memory is bounded and a forgotten alert is counted', async t => {

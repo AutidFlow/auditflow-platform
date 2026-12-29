@@ -280,9 +280,15 @@ Workers, attempts and waits between attempts are those of the product.
   Their attempts go on during the last checks.
 - Suppressed alerts are counted and not required. A cooldown can hide a delay,
   because alerts that arrive together after it are suppressed. The default is therefore none.
+- A suppressed alert must have been recorded within the cooldown of an alert of
+  the same customer that was not suppressed. Any other one is listed as
+  `wronglySuppressed` and is a miss, whatever receiver its customer has.
+  The final checks repeat this in the database. Without a cooldown it applies
+  to every suppressed alert.
 - An alert at another customer's address, any request for `load-02`, any e-mail,
   a delivery without a confirmation or a confirmation without a recorded attempt
-  is a failed check. The run then exits with 1, whatever it measured.
+  is a failed check. The run then exits with 1, whatever it measured. A request
+  for `load-02` or an e-mail counts even if it is cut off.
 - The time of each confirmation is compared with `delivered_at`. A run is unfit
   if a delivery was recorded before its confirmation, beyond the measured
   difference between the clocks. `settledLate` counts deliveries recorded
