@@ -10,14 +10,16 @@ const lines = name => read(name).split('\n').filter(Boolean);
 const s = settings(process.env);
 const final = JSON.parse(read('final.json'));
 const load = JSON.parse(read('load.json'));
+const journal = JSON.parse(read('journal.json'));
+const complete = JSON.parse(read('complete.json'));
 const result = {
   revision: process.env.REVISION, takenAt: new Date(load.startedAt).toISOString(), settings: s,
   ...score({settings: s, project: process.env.PROJECT, load, issued: Number(process.argv[2]),
     rows: lines('rows.txt').map(line => line.split('\t')).map(([time, marker, who]) => [Number(time), marker === '-' ? '' : marker, who]),
-    requests: JSON.parse(read('journal.json')), samples: lines('samples.jsonl').map(JSON.parse),
+    requests: journal.requests, sentUnexpected: journal.violations, samples: lines('samples.jsonl').map(JSON.parse),
     stored: lines('stages.txt').map(JSON.parse), reports: lines('reports.jsonl').map(JSON.parse),
     stop: s.stopSeconds ? JSON.parse(read('stop.json')) : null, quarantined: final.quarantined, finalPosition: final.position,
-    finalReport: JSON.parse(read('complete.json'))?.status ?? null, refusedReport: JSON.parse(read('refused.json')),
+    drained: process.argv[3] === '1', finalReport: complete?.status ?? null, refusedReport: JSON.parse(read('refused.json')),
     stats: read('stats.txt'), cpus: availableParallelism()})
 };
 writeFileSync('/tmp/result.json', JSON.stringify(result, null, 1));
@@ -25,11 +27,11 @@ writeFileSync('/tmp/result.json', JSON.stringify(result, null, 1));
 const seconds = ms => ms === null ? 'never' : (ms / 1000).toFixed(1);
 const three = w => [w.p50, w.p95, w.p99].map(seconds).join(' / ').padEnd(23);
 console.log(`\nOne collector, ${s.rate} rows per second offered, a pause of ${s.pollMs / 1000} s and ${s.pageRows} rows per page.`);
-console.log('Seconds from the source row at p50 / p95 / p99 of rows.');
-console.log('phase      rows  logged/s  accepted/s  accepted                searchable');
+console.log('Seconds at p50 / p95 / p99 of rows, from the source row and in the last column from acceptance.');
+console.log('phase      rows  logged/s  accepted/s  accepted                searchable              stored after acceptance');
 for (const [name, x] of Object.entries(result.phases)) {
   console.log(name.padEnd(8), String(x.rows).padStart(6), String(x.generatedPerSecond).padStart(9),
-    String(x.acceptedPerSecond).padStart(11), '', three(x.accepted), three(x.searchable));
+    String(x.acceptedPerSecond).padStart(11), '', three(x.accepted), three(x.searchable), three(x.storedAfterAccepted));
 }
 console.log(`\nCycles of the collector. The log had ${result.logRows} rows in the end, ` +
   `${result.otherRows.collector} of them from the collector and ${result.otherRows.others} from other sessions.`);
@@ -61,6 +63,6 @@ for (const [name, u] of Object.entries(services)) {
 for (const reason of result.violations) console.log('Check failed.', reason);
 for (const reason of result.unfit) console.log('Unfit to score.', reason);
 for (const reason of result.missed) console.log('Missed.', reason);
-console.log({pass: 'The collector kept up, and every row is accounted for.', failed: 'A check failed.',
-  missed: 'The collector fell behind. Every row is accounted for.', unfit: 'This run cannot be scored.'}[result.verdict]);
+console.log({pass: 'The collector kept up, its rows were searchable in time, and every row is accounted for.', failed: 'A check failed.',
+  missed: 'A limit was missed. Every row is accounted for.', unfit: 'This run cannot be scored.'}[result.verdict]);
 process.exitCode = exitCode(result.verdict);

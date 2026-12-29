@@ -61,7 +61,7 @@ function fixture(change = () => {}, env = {}, {speed = 200, until = Infinity} = 
     reports: [{asked, answered: asked + 100, status: 'UNVERIFIED',
       confirmedThrough: requests.filter(q => q.kind === 'claim' && q.answered < asked).at(-1).through,
       newest: stored.filter(e => e[3] < asked).at(-1)?.[0]}],
-    finalReport: 'COMPLETE', refusedReport: null, cpus: 8,
+    drained: true, sentUnexpected: 0, finalReport: 'COMPLETE', refusedReport: null, cpus: 8,
     stats: Array.from({length: 20}, (_, i) => `${START / 1000 + i * 5}\tp-collector-agent-1\t50.0%\t100MiB / 256MiB\n`).join('')
   };
   change(input);
@@ -152,6 +152,33 @@ test('an accepted row that was not stored is a miss, and one that is stored twic
   assert.equal(fixture(({stored}) => { stored.pop(); }).verdict, 'missed');
   assert.match(fixture(({stored}) => { stored.push([...stored[0]]); }).violations.join(), /twice/);
   assert.match(fixture(({stored}) => { stored[3][2] += 1; }).violations.join(), /another time/);
+});
+
+test('one unexpected request or answer fails a run in which everything else is right', () => {
+  const r = fixture(input => { input.sentUnexpected = 1; });
+  assert.match(r.violations.join(), /unexpected/);
+  assert.equal(exitCode(r.verdict), 1);
+});
+
+test('rows that wait too long between acceptance and storage are a miss although the collector kept up', () => {
+  const later = ms => ({stored}) => { for (const e of stored) { e[3] += ms; e[4] += ms; } };
+  const noReports = change => input => { change(input); input.reports[0].confirmedThrough = START - 1; input.reports[0].newest = null; };
+  const slow = fixture(noReports(later(100000)));
+  assert.ok(slow.keptUp);
+  assert.ok(slow.phases.steady.storedAfterAccepted.p95 >= 100000);
+  assert.match(slow.missed.join(), /searchable/);
+  assert.deepEqual(slow.violations, []);
+  assert.doesNotMatch(fixture(noReports(later(9000))).missed.join(), /searchable/);
+  assert.match(fixture(noReports(later(9000)), {SEARCH_LIMIT_MS: '5000'}).missed.join(), /limit 5000 ms/);
+});
+
+test('rows that arrive only after the drain deadline are a miss and not a missing report', () => {
+  const r = fixture(input => { input.drained = false; input.finalReport = null; });
+  assert.equal(r.unfinished, 0);
+  assert.deepEqual(r.violations, []);
+  assert.match(r.missed.join(), /drain deadline/);
+  assert.equal(r.verdict, 'missed');
+  assert.equal(fixture(input => { input.finalReport = null; }).verdict, 'failed');
 });
 
 test('no claim may pass a row that still waits', () => {

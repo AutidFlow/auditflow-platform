@@ -118,13 +118,18 @@ until_time "$load_end"
 finished=$(moment)
 echo "The load has ended. Waiting up to $drain s for the rows that are left."
 
+# Fails for good once the endpoint has seen something unexpected. The caller has
+# to end the run itself, because Bash ignores a failure inside a condition.
+endpoint_state() { compose exec -T collector-tls node collector-proxy.mjs state; }
+
 # Every generated row has a receipt or is in quarantine, and every accepted one is stored
 drained=0 issued=0
 wait_accounted() {
-  local wanted=$1 deadline=$((SECONDS+$2)) accounted open stored
+  local wanted=$1 deadline=$((SECONDS+$2)) state accounted open stored
   while :; do
-    read -r accounted open < <(compose exec -T collector-tls node collector-proxy.mjs state)
-    stored=$(scalar "count(*) FROM audit_events WHERE customer_id='load-01' AND query ~ '^UPDATE orders AS r_'")
+    state=$(endpoint_state) || exit 1
+    read -r accounted open <<<"$state"
+    stored=$(scalar "count(*) FROM audit_events WHERE customer_id='load-01' AND query ~ '^UPDATE orders AS r_'") || exit 1
     if (( accounted == wanted && stored == generated )); then return 0; fi
     if (( SECONDS >= deadline )); then return 1; fi
     echo "Accounted for $accounted of $wanted rows, $stored stored"
@@ -152,7 +157,8 @@ stop_jobs
 # At rest before anything is compared
 compose stop collector-agent 2>/dev/null
 for i in {1..20}; do
-  read -r accounted open < <(compose exec -T collector-tls node collector-proxy.mjs state)
+  state=$(endpoint_state) || exit 1
+  read -r accounted open <<<"$state"
   if (( open == 0 )); then break; fi
   if (( i == 20 )); then echo 'A request of the collector did not end' >&2; exit 1; fi
   sleep 1
@@ -166,7 +172,7 @@ mysql_owner demo-mysql < docker/stress/collector-rows.sql | tail -n +$((history+
 db -qtA < docker/stress/collector-stages.sql > "$results/stages.txt"
 for file in journal.json samples.jsonl final.json rows.txt stages.txt stats.txt; do into_loader "$file" < "$results/$file"; done
 verdict=0
-loader collector-report.mjs "$issued" || verdict=$?
+loader collector-report.mjs "$issued" "$drained" || verdict=$?
 [[ "$verdict" =~ ^[0134]$ ]] || { echo 'The run could not be scored' >&2; exit 1; }
 loader -e 'process.stdout.write(require("fs").readFileSync("/tmp/result.json"))' > "$results/result.json"
 echo "Full result in $results/result.json"

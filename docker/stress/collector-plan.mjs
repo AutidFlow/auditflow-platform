@@ -24,6 +24,7 @@ export function settings(env) {
     pollMs: number(env, 'COLLECTOR_POLL_MS', 15000, 1000, 600000),
     pageRows: number(env, 'COLLECTOR_BATCH_SIZE', 500, 1, 10000),
     limits: {
+      searchMs: number(env, 'SEARCH_LIMIT_MS', 10000, 1, 3600000),
       clockMs: number(env, 'CLOCK_LIMIT_MS', 250, 1, 10000),
       lateMs: number(env, 'LATE_LIMIT_MS', 1000, 1, 10000),
       otherCpuPercent: number(env, 'OTHER_CPU_LIMIT_PERCENT', 10, 1, 100)

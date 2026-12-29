@@ -257,17 +257,22 @@ on, starts it again and lets it catch up. Then it waits for the rows that are le
 | `REFUSED_ROWS` | 5 | Rows at the very end that a session dates 13 hours back, so that intake refuses them |
 | `HISTORY_ROWS` | 0 | Rows that are in the log before the collector is enrolled, up to 1,000,000 |
 | `COLLECTOR_POLL_MS`, `COLLECTOR_BATCH_SIZE` | 15000, 500 | The settings `agent.poll-ms` and `agent.batch-size`. The defaults are what the agent ships with. |
+| `SEARCH_LIMIT_MS` | 10000 | Limit for the time from acceptance to search, for 95% of the scored rows |
 | `CLOCK_LIMIT_MS`, `LATE_LIMIT_MS`, `OTHER_CPU_LIMIT_PERCENT` | 250, 1000, 10 | When a run is unfit to score |
 | `RESULTS` | `target/stress/<project>` | Folder for the full result and the records behind it |
 
 The exit codes are those of a measured run. 3 means that the collector fell
-behind in the scored time, did not catch up or left rows behind. A failed check
-is 1 and comes first.
+behind in the scored time or did not catch up after its restart, that rows were
+left at the drain deadline, or that the scored rows took longer than
+`SEARCH_LIMIT_MS` from acceptance to search. A failed check is 1 and comes first.
 
 - **Times** start at the time of the source row. **Accepted** ends when intake
   has answered with success, as the TLS endpoint in front of it sees it.
   **Searchable** ends when the event is committed, as in a measured run. Look-ups
   through the gateway must agree with the commit times.
+- The limit for search counts from acceptance and not from the source row, because
+  the pause of the collector alone can take longer. The times of the rows after
+  the scored time are reported and have no limit except the drain deadline.
 - A **cycle** is what the collector does between two pauses. It reads up to 20
   pages. If rows are left then, it has fallen behind. The report lists the
   cycles with their length, pages and rows. The rate that was measured comes from
@@ -285,6 +290,10 @@ is 1 and comes first.
   before which a row was not stored. The runner asks for that report about every
   two seconds. After the drain it has to be complete for the whole load, and to
   name a gap once rows were refused.
+- **Nothing unexpected may pass the TLS endpoint.** One request with an unredacted
+  value, a token in its body, another customer or an unknown route fails the run,
+  even if a later attempt succeeds. So does a token or an unredacted value in an
+  answer of intake. A request that breaks off when the collector is stopped does not.
 - Rows from other sessions, including those of the collector, count for the
   length of the log and not for any other number. Nothing asks the source
   for a figure during the load, because the question would be another row.

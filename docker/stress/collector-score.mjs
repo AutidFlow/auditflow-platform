@@ -18,8 +18,8 @@ const mean = values => values.length ? values.reduce((a, b) => a + b, 0) / value
 const highest = values => values.reduce((a, b) => Math.max(a, b), -Infinity);
 
 // Null stands for a row that did not get there. It is slower than any other.
-function waits(rows, field) {
-  const values = rows.map(r => [r[field] === null ? null : r[field] - r.time, 1]);
+function waits(rows, field, from = 'time') {
+  const values = rows.map(r => [r[field] === null ? null : r[field] - r[from], 1]);
   const at = p => round(percentile(values, p));
   return {p50: at(0.50), p95: at(0.95), p99: at(0.99), unfinished: values.filter(([v]) => v === null).length};
 }
@@ -51,6 +51,9 @@ export function score(input) {
   const {settings: s, load, rows: log, stored, samples, stop, reports} = input;
   const p = plan(s);
   const violations = [], unfit = [], missed = [];
+  if (input.sentUnexpected) {
+    violations.push(`${input.sentUnexpected} times the collector sent something unexpected, or intake answered so`);
+  }
   const requests = [...input.requests].sort((a, b) => a.arrived - b.arrived);
 
   // One record for each generated row, in the order of the log. The history in front of it is not in the records.
@@ -157,7 +160,14 @@ export function score(input) {
     const within = field => rows.filter(r => r[field] !== null && r[field] >= load.startedAt + from && r[field] < load.startedAt + to).length;
     phases[name] = {rows: part.length, generatedPerSecond: tenth(within('time') * 1000 / (to - from)),
       acceptedPerSecond: tenth(within('accepted') * 1000 / (to - from)),
-      accepted: waits(part, 'accepted'), searchable: waits(part, 'stored')};
+      accepted: waits(part, 'accepted'), searchable: waits(part, 'stored'),
+      storedAfterAccepted: waits(part.filter(r => r.accepted !== null), 'stored', 'accepted')};
+  }
+
+  // The pause of the collector decides how old a row is when it is accepted. The limit for search begins there.
+  const slowest = phases.steady?.storedAfterAccepted.p95;
+  if (own('steady').some(r => r.accepted !== null) && (slowest === null || slowest > s.limits.searchMs)) {
+    missed.push(`95% searchable ${slowest === null ? 'never' : `within ${slowest} ms`} of their acceptance, limit ${s.limits.searchMs} ms`);
   }
 
   const all = cycles(requests, s.pollMs).map(c => ({...c, fromMs: round(c.start - load.startedAt), busyMs: round(c.end - c.start),
@@ -179,7 +189,8 @@ export function score(input) {
   if (all.some(c => c.pages > PAGES_PER_POLL + 1)) violations.push('A cycle had more pages than the limit in the plan');
 
   const unfinished = everything.filter(r => r.refused === null && r.stored === null).length;
-  if (unfinished) missed.push(`${unfinished} rows were not stored before the drain deadline`);
+  if (!input.drained) missed.push('Not every row was accounted for and stored by the drain deadline');
+  if (unfinished) missed.push(`${unfinished} rows were not stored when the run ended`);
 
   let catchUp = null;
   if (stop) {
@@ -193,8 +204,8 @@ export function score(input) {
         rows: count, busyMs: busy, rowsPerBusySecond: tenth(count * 1000 / Math.max(1, busy))};
     } else missed.push('The collector did not catch up after its restart');
   }
-  const caughtUpAtEnd = !unfinished && !reconciled.end.waiting;
-  if (caughtUpAtEnd && input.finalReport !== 'COMPLETE') {
+  // Without a full drain the runner does not ask for this report.
+  if (input.drained && input.finalReport !== 'COMPLETE') {
     violations.push(`The report on the whole load is ${input.finalReport ?? 'missing'} and not complete after everything was stored`);
   }
   if (input.issued && !(input.refusedReport?.status === 'INCOMPLETE' && input.refusedReport.reasons.includes('EVENTS_REFUSED'))) {
