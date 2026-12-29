@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { getRateLimitRemaining, onRateLimit } from '../api/client';
 import { useAuth } from '../auth/AuthContext';
-import { formatDateTime } from '../util/format';
+import { customerAccess } from '../auth/access';
+import { formatDateTime, humanize } from '../util/format';
 
 const REPO = 'https://github.com/iGyalchester/auditflow-platform';
 
@@ -21,6 +22,7 @@ function countdown(expiresAt: number | null, now: number): string {
  */
 export default function SettingsPage() {
   const { me, config, oidcSession, signOut } = useAuth();
+  const { role, canPreview, canManage, canExport } = customerAccess(me);
   const [remaining, setRemaining] = useState<number | null>(getRateLimitRemaining());
   const [now, setNow] = useState(() => Date.now());
 
@@ -56,8 +58,12 @@ export default function SettingsPage() {
                 </>
               )}
             </dd>
-            <dt>Roles</dt>
-            <dd>{me?.roles.map((r) => (r === 'OPERATOR' ? 'Operator' : 'User')).join(', ')}</dd>
+            <dt>Customer role</dt>
+            <dd>{role ? humanize(role) : 'None'}</dd>
+            {me?.roles.includes('OPERATOR') && <>
+              <dt>Platform role</dt>
+              <dd>Operator</dd>
+            </>}
             {me?.actingAs && (
               <>
                 <dt>Acting as</dt>
@@ -66,6 +72,10 @@ export default function SettingsPage() {
                 </dd>
               </>
             )}
+            <dt>Rule access</dt>
+            <dd>{canManage ? 'Manage and preview rules' : canPreview ? 'Preview without saving' : role || me?.actingAs ? 'Read-only' : 'None'}</dd>
+            <dt>Reports</dt>
+            <dd>{canExport ? 'View summaries and export evidence' : role || me?.actingAs ? 'Summaries only' : 'None'}</dd>
             <dt>Signed in with</dt>
             <dd>{config?.authEnabled ? 'Cognito' : 'local development headers (no auth)'}</dd>
             {config?.authEnabled && (
@@ -93,13 +103,15 @@ export default function SettingsPage() {
         </section>
 
         <section className="card">
-          <h2>The API</h2>
+          <h2>API and session limits</h2>
           <dl className="details">
             <dt>Rate budget</dt>
             <dd>
               {remaining === null ? <span className="muted">no request yet</span> : `${remaining} requests left in the current burst`}
-              <p className="muted small">20 per second sustained, bursts of 40, per client address. A 429 is waited out and retried once.</p>
+              <p className="muted small">The gateway sets this limit. A rate-limited read may retry once.</p>
             </dd>
+            <dt>Idle sign-out</dt>
+            <dd>{config?.idleSignOutMinutes ? config.idleSignOutMinutes + ' minutes' : 'Off'}</dd>
             <dt>Time zone</dt>
             <dd>Every timestamp in the console is UTC, the clock the sources stamp events with.</dd>
             <dt>Docs</dt>
@@ -113,6 +125,7 @@ export default function SettingsPage() {
       <section className="card">
         <h2>Keyboard</h2>
         <dl className="details shortcuts">
+          <dt><kbd>Ctrl / ⌘ K</kbd></dt><dd>Go to a page</dd>
           <dt>
             <kbd>/</kbd>
           </dt>

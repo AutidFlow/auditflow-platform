@@ -10,22 +10,16 @@ spring:
       group-id: enrichment-service
   datasource:
     url: ${AURORA_JDBC_URL:jdbc:postgresql://localhost:5432/auditflow}
-    username: ${AURORA_USERNAME:auditflow}
-    password: ${AURORA_PASSWORD:auditflow}
-  # Flyway, not spring.sql.init. Three services run the same migrations
-  # against the same database and used to race on CREATE TABLE IF NOT
-  # EXISTS during a compose start or a rolling deploy; Flyway takes a
-  # Postgres advisory lock, so whichever gets there first applies and the
-  # others wait. It also means a version is applied exactly once, so
-  # migrations no longer have to be written to survive being re-run.
+    username: ${AURORA_USERNAME:}
+    password: ${AURORA_PASSWORD:}
+    hikari:
+      data-source-properties:
+        # When a row is refused, Postgres quotes all of it in the error, and
+        # errors go to the log. This keeps what customers sent us out of it.
+        logServerErrorDetail: false
+  # Migrations run only in the dedicated schema job, before this service starts.
   flyway:
-    enabled: true
-    locations: classpath:db/migration
-    # An existing dev database created by the old startup script already has
-    # the V1 tables. Baselining stamps it as "V1 applied" instead of failing
-    # on a non-empty schema; a fresh database runs V1 normally.
-    baseline-on-migrate: true
-    baseline-version: 1
+    enabled: false
 
 # Health only, never with details (an unauthenticated probe should learn
 # "UP", not our bootstrap servers or datasource URL). Two groups, two
@@ -54,6 +48,10 @@ management:
           include: readinessState,kafkaCluster,db
 
 audit:
+  metrics:
+    # Meters stay in-process. The aws profile exports them to CloudWatch.
+    cloudwatch:
+      enabled: false
   health:
     # One describeCluster round trip per readiness probe, bounded so a
     # hung broker turns into DOWN, not a hung probe.
@@ -61,6 +59,13 @@ audit:
   ingestion:
     topic: audit-events
   enrichment:
+    # Consumers in this task. The topic has 6 partitions, so more than 6
+    # over all tasks together have nothing to do. Each needs a database
+    # connection and room for a batch of up to 500 events.
+    concurrency: 2
+    # On the fresh-broker throughput profile, combine up to two HTTP batches
+    # into one poll. This never increases the HTTP body or batch limit.
+    max-poll-records: 500
     # Enriched events are republished here for alerting-service. Declared
     # on startup with this retention (per-topic is how MSK Serverless
     # retention works); a week of replay headroom, not storage.
@@ -87,11 +92,18 @@ audit:
       bucket: ${AUDIT_S3_BUCKET:auditflow-events}
       endpoint: ${AUDIT_S3_ENDPOINT:http://localhost:4566}
       region: ${AWS_REGION:us-east-1}
+      # A batch is one object per customer and day. Up to this many are
+      # written at once.
+      parallel-writes: 16
+      # For all the objects of a batch together. A batch is tried at most
+      # twice between two polls, and max.poll.interval.ms is 5 minutes.
+      write-timeout: 30s
   retention:
     # Queryable metadata in Aurora. S3 evidence is Object-Locked for the
     # infra's object_lock_retention_days (365 default) and never expired
     # automatically; Aurora keeps a little longer so reports can always
-    # resolve evidence that is still locked. Purge runs daily, in batches.
+    # resolve evidence that is still locked. Purge runs daily, in batches,
+    # on whichever task gets there first.
     enabled: ${AUDIT_RETENTION_ENABLED:true}
     days: ${AUDIT_RETENTION_DAYS:400}
     batch-size: 5000

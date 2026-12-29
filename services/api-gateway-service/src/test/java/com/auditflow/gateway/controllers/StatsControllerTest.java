@@ -1,90 +1,55 @@
 package com.auditflow.gateway.controllers;
 
-import com.auditflow.gateway.api.Stats;
-import com.auditflow.gateway.data.StatsRepository;
-import com.auditflow.gateway.security.CurrentCustomer;
-import com.auditflow.gateway.security.SecurityConfig;
+import com.auditflow.gateway.DatabaseTest;
 import org.junit.jupiter.api.Test;
-import org.mockito.ArgumentCaptor;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
-import org.springframework.context.annotation.Import;
-import org.springframework.test.web.servlet.MockMvc;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.LocalDate;
-import java.util.List;
-import java.util.Map;
 
-import static org.assertj.core.api.Assertions.assertThat;
 import static org.hamcrest.Matchers.containsString;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-@WebMvcTest(StatsController.class)
-@Import({SecurityConfig.class, CurrentCustomer.class, RequestScope.class})
-class StatsControllerTest {
-
-    @Autowired
-    private MockMvc mockMvc;
-
-    @MockBean
-    private StatsRepository repository;
+/** The dashboard's request; what the numbers mean is in RepositoriesIntegrationTest and EventCountsTest. */
+class StatsControllerTest extends DatabaseTest {
 
     @Test
-    void returnsTheDashboardForTheWindowAsked() throws Exception {
-        Instant from = Instant.parse("2026-09-01T00:00:00Z");
-        Instant to = Instant.parse("2026-09-03T00:00:00Z");
-        when(repository.stats("acme", new TimeWindow(from, to))).thenReturn(new Stats(new Stats.Window(from, to),
-                new Stats.Totals(12, 2, 1, 3, 4), new Stats.Totals(6, 0, 0, 0, 2),
-                List.of(new Stats.DayBucket(LocalDate.of(2026, 9, 1), 12, 2, Map.of("LOW", 12L))),
-                Map.of("AUTH_EVENT", 12L), Map.of("LOW", 12L), Map.of("SOC2:AC-2", 12L),
-                List.of(new Stats.NameCount("boris", 12)), List.of()));
+    void theDashboardForTheWindowAsked() throws Exception {
+        event("e-1", "acme", Instant.parse("2026-09-02T10:00:00Z"), "user_id", "boris", "risk_level", "CRITICAL", "controls", "SOC2:CC6.1");
+        event("e-2", "acme", Instant.parse("2026-08-31T10:00:00Z"), "user_id", "boris");
+        event("e-other", "other-co", Instant.parse("2026-09-02T10:00:00Z"), "user_id", "x");
+        insert("alert_history", "alert_id", "al-1", "customer_id", "acme", "event_id", "e-1",
+                "triggered_at", Instant.parse("2026-09-02T10:00:01Z"), "delivery", "FAILED");
 
-        mockMvc.perform(get("/api/v1/stats").header("X-Customer-Id", "acme")
-                        .param("from", from.toString()).param("to", to.toString()))
+        mockMvc.perform(as("acme", get("/api/v1/stats")).param("from", "2026-09-01T00:00:00Z").param("to", "2026-09-03T00:00:00Z"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.totals.events").value(12))
-                .andExpect(jsonPath("$.previous.events").value(6))
-                .andExpect(jsonPath("$.perDay[0].day").value("2026-09-01"))
-                .andExpect(jsonPath("$.perDay[0].byRisk.LOW").value(12))
-                .andExpect(jsonPath("$.topUsers[0].name").value("boris"));
+                .andExpect(jsonPath("$.totals.events").value(1))
+                .andExpect(jsonPath("$.totals.critical").value(1))
+                .andExpect(jsonPath("$.totals.undelivered").value(1))
+                .andExpect(jsonPath("$.previous.events").value(1))
+                .andExpect(jsonPath("$.perDay[1].day").value("2026-09-02"))
+                .andExpect(jsonPath("$.perDay[1].byRisk.CRITICAL").value(1))
+                .andExpect(jsonPath("$.byControl['SOC2:CC6.1']").value(1))
+                .andExpect(jsonPath("$.topUsers[0].name").value("boris"))
+                .andExpect(jsonPath("$.byHourOfWeek[2][10]").value(1));
     }
 
     @Test
-    void defaultsToTheLastSevenDays() throws Exception {
-        mockMvc.perform(get("/api/v1/stats").header("X-Customer-Id", "acme")).andExpect(status().isOk());
+    void withoutAWindowItIsTheLastSevenDays() throws Exception {
+        event("in", "acme", Instant.now().minus(Duration.ofDays(6)));
+        event("out", "acme", Instant.now().minus(Duration.ofDays(8)));
 
-        ArgumentCaptor<TimeWindow> window = ArgumentCaptor.forClass(TimeWindow.class);
-        verify(repository).stats(eq("acme"), window.capture());
-        assertThat(window.getValue().length()).isEqualTo(Duration.ofDays(7));
-        assertThat(window.getValue().to()).isBetween(Instant.now().minusSeconds(5), Instant.now());
+        mockMvc.perform(as("acme", get("/api/v1/stats"))).andExpect(status().isOk())
+                .andExpect(jsonPath("$.totals.events").value(1)).andExpect(jsonPath("$.previous.events").value(1));
     }
 
     @Test
     void invertedAndOverlongWindowsAre400() throws Exception {
-        mockMvc.perform(get("/api/v1/stats").header("X-Customer-Id", "acme")
-                        .param("from", "2026-09-03T00:00:00Z").param("to", "2026-09-01T00:00:00Z"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.error").value("bad_request"));
-        mockMvc.perform(get("/api/v1/stats").header("X-Customer-Id", "acme")
-                        .param("from", "2024-01-01T00:00:00Z").param("to", "2026-09-01T00:00:00Z"))
-                .andExpect(status().isBadRequest())
-                .andExpect(jsonPath("$.message").value(containsString("366 days")));
-        verify(repository, org.mockito.Mockito.never()).stats(any(), any());
-    }
-
-    @Test
-    void noCustomerIs400() throws Exception {
+        mockMvc.perform(as("acme", get("/api/v1/stats")).param("from", "2026-09-03T00:00:00Z").param("to", "2026-09-01T00:00:00Z"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").value("bad_request"));
+        mockMvc.perform(as("acme", get("/api/v1/stats")).param("from", "2024-01-01T00:00:00Z").param("to", "2026-09-01T00:00:00Z"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.message").value(containsString("366 days")));
         mockMvc.perform(get("/api/v1/stats")).andExpect(status().isBadRequest());
-        verifyNoInteractions(repository);
     }
 }

@@ -57,6 +57,16 @@ public class TokenBucketLimiter {
     }
 
     public Decision tryAcquire(String key) {
+        return tryAcquire(key, 1);
+    }
+
+    /**
+     * For a request that is worth more than one: a batch of events, say.
+     * All of it is allowed or none is. One that asks for more than the
+     * bucket holds waits for a full bucket rather than forever.
+     */
+    public Decision tryAcquire(String key, long tokens) {
+        long needed = Math.min(tokens, capacity);
         long now = nanoClock.getAsLong();
         Bucket bucket = buckets.get(key);
         if (bucket == null) {
@@ -75,11 +85,11 @@ public class TokenBucketLimiter {
         }
         synchronized (bucket) {
             bucket.refill(now);
-            if (bucket.tokens >= 1) {
-                bucket.tokens -= 1;
+            if (bucket.tokens >= needed) {
+                bucket.tokens -= needed;
                 return new Decision(true, (long) bucket.tokens, 0);
             }
-            double deficit = 1 - bucket.tokens;
+            double deficit = needed - bucket.tokens;
             long retryAfter = (long) Math.ceil(deficit / refillPerSecond);
             return new Decision(false, 0, Math.max(1, retryAfter));
         }

@@ -1,5 +1,20 @@
-.git
-**/src
-**/*.md
-frontend/node_modules
-frontend/dist
+# Nothing reaches a build unless it is listed here, so a stray .env, key or
+# database dump in a checkout can never end up in an image layer.
+*
+!pom.xml
+!shared
+!services
+!agent
+!frontend
+
+# Built inside the image, or not needed to build it.
+**/target
+**/node_modules
+**/dist
+**/src/test
+**/.env*
+**/*.checkpoint
+**/*.quarantine.jsonl
+**/*.pem
+**/*.key
+**/*.p12

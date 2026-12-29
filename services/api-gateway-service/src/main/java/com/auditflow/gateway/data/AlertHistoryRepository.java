@@ -1,79 +1,89 @@
 package com.auditflow.gateway.data;
 
-import org.springframework.jdbc.core.JdbcTemplate;
+import com.auditflow.gateway.api.AlertRow;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
 import java.sql.Timestamp;
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
-/** Alerts that fired for a customer, newest first, with the rule's name. */
+/** One customer's alerts, with the event that raised each and what became of it. */
 @Repository
 public class AlertHistoryRepository {
 
+    /** Optional narrowing of the list. */
+    public record AlertFilter(String ruleId, String delivery, Instant from, Instant to) {
+
+        public static final AlertFilter NONE = new AlertFilter(null, null, null, null);
+    }
+
     /**
-     * @param notifiedChannels the channels that were actually reached, comma-separated
-     * @param ruleChannels     the channels the rule is configured with today (null when
-     *                         the rule is gone); the difference is "configured but not delivered"
+     * The rule's name and channels are the ones it had when it fired.
+     * Alerts from before those were recorded fall back to the rule as it is
+     * now, if it still exists.
      */
-    public record AlertRow(String alertId, String ruleId, String ruleName, String eventId,
-                           Instant triggeredAt, String notifiedChannels, String ruleChannels) {
-    }
-
-    /** Optional narrowing of the feed. */
-    public record AlertFilter(String ruleId, Instant from, Instant to) {
-
-        public static final AlertFilter NONE = new AlertFilter(null, null, null);
-    }
-
-    static final String SELECT = """
-            SELECT h.alert_id, h.rule_id, r.name AS rule_name, h.event_id, h.triggered_at, h.notified_channels,
-                   r.notification_channels AS rule_channels
+    private static final String SELECT = """
+            SELECT h.alert_id, h.rule_id, coalesce(h.rule_name, r.name) AS rule_name, h.event_id, h.triggered_at,
+                   coalesce(h.channels, r.notification_channels) AS rule_channels, h.notified_channels,
+                   h.delivery, h.delivered_at, h.evidence_key, h.evidence_sha256,
+                   e.user_id, e.session_id, e.occurred_at, e.event_type, e.resource, e.action,
+                   e.risk_level, e.anomalous, e.controls
             FROM alert_history h
-            LEFT JOIN alert_rules r ON r.rule_id = h.rule_id
+            LEFT JOIN alert_rules r ON r.customer_id = h.customer_id AND r.rule_id = h.rule_id
+            LEFT JOIN audit_events e ON e.customer_id = h.customer_id AND e.event_id = h.event_id
+                AND e.evidence_key = h.evidence_key AND e.evidence_sha256 = h.evidence_sha256
             WHERE h.customer_id = ?""";
 
-    static final RowMapper<AlertRow> MAPPER = (rs, i) -> new AlertRow(
-            rs.getString("alert_id"), rs.getString("rule_id"), rs.getString("rule_name"),
-            rs.getString("event_id"), rs.getTimestamp("triggered_at").toInstant(),
-            rs.getString("notified_channels"), rs.getString("rule_channels"));
+    private static final RowMapper<AlertRow> ALERT = (rs, i) -> {
+        Timestamp deliveredAt = rs.getTimestamp("delivered_at");
+        // retention may have purged the event; the alert outlives it
+        boolean eventIsThere = rs.getTimestamp("occurred_at") != null;
+        return new AlertRow(rs.getString("alert_id"), rs.getString("rule_id"), rs.getString("rule_name"),
+                rs.getString("event_id"), rs.getTimestamp("triggered_at").toInstant(),
+                rs.getString("rule_channels"), rs.getString("notified_channels"),
+                rs.getString("delivery"), deliveredAt == null ? null : deliveredAt.toInstant(),
+                rs.getString("evidence_key"), rs.getString("evidence_sha256"),
+                eventIsThere ? AuditLogRepository.ROW.mapRow(rs, i) : null);
+    };
 
-    private final JdbcTemplate jdbcTemplate;
+    private final TenantJdbc tenant;
 
-    public AlertHistoryRepository(JdbcTemplate jdbcTemplate) {
-        this.jdbcTemplate = jdbcTemplate;
+    public AlertHistoryRepository(TenantJdbc tenant) {
+        this.tenant = tenant;
     }
 
-    public List<AlertRow> find(String customerId, AlertFilter filter, int limit) {
-        StringBuilder sql = new StringBuilder(SELECT);
-        List<Object> args = new ArrayList<>();
-        args.add(customerId);
-        if (filter.ruleId() != null) {
-            sql.append(" AND h.rule_id = ?");
-            args.add(filter.ruleId());
-        }
-        if (filter.from() != null) {
-            sql.append(" AND h.triggered_at >= ?");
-            args.add(Timestamp.from(filter.from()));
-        }
-        if (filter.to() != null) {
-            sql.append(" AND h.triggered_at < ?");
-            args.add(Timestamp.from(filter.to()));
-        }
-        sql.append(" ORDER BY h.triggered_at DESC LIMIT ?");
-        args.add(limit);
-        return jdbcTemplate.query(sql.toString(), MAPPER, args.toArray());
+    /** Newest first; {@code olderThan} is the id of the last alert already seen, or null. */
+    public List<AlertRow> find(String customerId, AlertFilter filter, String olderThan, int limit) {
+        return tenant.read(customerId, jdbc -> {
+            Query query = new Query(SELECT, customerId)
+                    .and("h.rule_id = ?", filter.ruleId())
+                    .and("h.delivery = ?", filter.delivery())
+                    .and("h.triggered_at >= ?", filter.from())
+                    .and("h.triggered_at < ?", filter.to());
+            if (olderThan != null) {
+                List<Instant> at = jdbc.query("SELECT triggered_at FROM alert_history WHERE customer_id = ? AND alert_id = ?",
+                        (rs, i) -> rs.getTimestamp(1).toInstant(), customerId, olderThan);
+                if (at.isEmpty()) {
+                    return List.of();
+                }
+                query.olderThan("h.triggered_at", at.get(0), "h.alert_id", olderThan);
+            }
+            return query.add(" ORDER BY h.triggered_at DESC, h.alert_id DESC LIMIT ?", limit).list(jdbc, ALERT);
+        });
     }
 
     public Optional<AlertRow> findOne(String customerId, String alertId) {
-        return jdbcTemplate.query(SELECT + " AND h.alert_id = ?", MAPPER, customerId, alertId).stream().findFirst();
+        return tenant.read(customerId, jdbc -> new Query(SELECT, customerId)
+                .and("h.alert_id = ?", alertId).list(jdbc, ALERT)).stream().findFirst();
     }
 
     /** The alerts one event raised, newest first. */
     public List<AlertRow> findForEvent(String customerId, String eventId) {
-        return jdbcTemplate.query(SELECT + " AND h.event_id = ? ORDER BY h.triggered_at DESC", MAPPER, customerId, eventId);
+        return tenant.read(customerId, jdbc -> new Query(SELECT, customerId)
+                .and("h.event_id = ?", eventId)
+                .add(" AND e.event_id IS NOT NULL")
+                .add(" ORDER BY h.triggered_at DESC, h.alert_id DESC").list(jdbc, ALERT));
     }
 }

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useSearchParams } from 'react-router-dom';
 import { deleteRule, fetchAlerts, fetchRules, updateRule } from '../api/client';
 import type { AlertRow, AlertRule, EventType, RiskLevel } from '../api/types';
 import ConfirmDialog from '../components/ConfirmDialog';
@@ -11,6 +11,8 @@ import { useAsync } from '../hooks/useAsync';
 import { humanize, relativeTime } from '../util/format';
 import { rangeQuery } from '../util/timeRange';
 import { useAuth } from '../auth/AuthContext';
+import { customerAccess } from '../auth/access';
+import { isSharedDemo } from '../auth/demo';
 import RuleEditor, { EMPTY_DRAFT, draftOf, toRequest, type RuleDraftState } from './RuleEditor';
 
 const LAST_FIRED_SAMPLE = 500;
@@ -30,17 +32,27 @@ export default function RulesPage() {
   const link = rangeQuery(params);
   const { notify } = useToast();
   const { me } = useAuth();
-  const readOnly = !!me?.actingAs;
+  const demo = isSharedDemo();
+  const { canPreview, canManage } = customerAccess(me);
   const rules = useAsync<AlertRule[]>(fetchRules, []);
   const recent = useAsync<AlertRow[]>(() => fetchAlerts({ limit: LAST_FIRED_SAMPLE }), []);
+  const [saving, setSaving] = useState<Set<string>>(new Set());
   const [editing, setEditing] = useState<AlertRule | null>(null);
   const [creating, setCreating] = useState<RuleDraftState | null>(null);
   const [deleting, setDeleting] = useState<AlertRule | null>(null);
 
-  // the explorer's "Create rule from this event" arrives as ?new=1&eventType=…
+  // Consume the explorer draft once. Keep old bookmarked links working.
+  const { state } = useLocation();
   useEffect(() => {
-    if (params.get('new') !== '1' || readOnly) return;
-    setCreating({
+    if (state?.ruleDraft) {
+      if (canPreview && state.customerId === me?.customerId) {
+        setCreating({ ...EMPTY_DRAFT, ...state.ruleDraft });
+      }
+      setParams(params, { replace: true, state: null });
+      return;
+    }
+    if (params.get('new') !== '1') return;
+    if (canPreview) setCreating({
       ...EMPTY_DRAFT,
       name: params.get('name') ?? '',
       eventType: (params.get('eventType') as EventType | null) ?? '',
@@ -50,7 +62,7 @@ export default function RulesPage() {
     const next = new URLSearchParams(params);
     for (const key of ['new', 'name', 'eventType', 'riskThreshold', 'condition']) next.delete(key);
     setParams(next, { replace: true });
-  }, [params, setParams, readOnly]);
+  }, [params, setParams, canPreview, state, me?.customerId]);
 
   const lastFired = useMemo(() => {
     const map = new Map<string, string>();
@@ -61,6 +73,8 @@ export default function RulesPage() {
   }, [recent.data]);
 
   async function toggle(rule: AlertRule) {
+    if (!canManage || saving.has(rule.ruleId)) return;
+    setSaving(ids => new Set(ids).add(rule.ruleId));
     const flipped = { ...rule, enabled: !rule.enabled };
     rules.setData((list) => (list ? list.map((r) => (r.ruleId === rule.ruleId ? flipped : r)) : list));
     try {
@@ -70,6 +84,12 @@ export default function RulesPage() {
     } catch {
       rules.setData((list) => (list ? list.map((r) => (r.ruleId === rule.ruleId ? rule : r)) : list));
       notify(`Could not update ${rule.name}. Try again.`, 'error');
+    } finally {
+      setSaving(ids => {
+        const next = new Set(ids);
+        next.delete(rule.ruleId);
+        return next;
+      });
     }
   }
 
@@ -80,10 +100,11 @@ export default function RulesPage() {
     });
     setEditing(null);
     setCreating(null);
-    notify(created ? `${saved.name} created. Alerting picks it up within 30 seconds.` : `${saved.name} saved.`);
+    notify(created ? `${saved.name} created.` : `${saved.name} saved.`);
   }
 
   async function remove(rule: AlertRule) {
+    if (!canManage) return;
     await deleteRule(rule.ruleId);
     rules.setData((list) => (list ? list.filter((r) => r.ruleId !== rule.ruleId) : list));
     setDeleting(null);
@@ -96,12 +117,16 @@ export default function RulesPage() {
         <div>
           <h1>Rules</h1>
           <p className="muted">
-            {readOnly ? `Read-only while viewing as ${me?.actingAsName ?? me?.actingAs}.` : 'What raises an alert. Changes reach alerting within 30 seconds.'}
+            {me?.actingAs ? `Read-only while viewing as ${me.actingAsName ?? me.actingAs}.`
+              : canManage ? 'Choose which events trigger notifications.'
+              : demo && canPreview ? 'Test rules on synthetic events. Changes stay in the preview.'
+              : canPreview ? 'Test conditions against past events. Changes stay in the preview.'
+              : 'Read-only access. Review the conditions that trigger notifications.'}
           </p>
         </div>
-        {!readOnly && (
+        {canPreview && (
           <button type="button" className="btn btn-primary" onClick={() => setCreating({ ...EMPTY_DRAFT })}>
-            New rule
+            {canManage ? 'New rule' : 'Test a rule'}
           </button>
         )}
       </div>
@@ -114,21 +139,21 @@ export default function RulesPage() {
           <EmptyState
             title="No rules yet"
             action={
-              readOnly ? undefined : (
+              !canManage ? undefined : (
                 <button type="button" className="btn btn-primary" onClick={() => setCreating({ ...EMPTY_DRAFT })}>
                   Create the first one
                 </button>
               )
             }
           >
-            Nothing fires until a rule says what matters. Start with failed logins or exports.
+            {canManage ? 'Start with failed logins or exports.' : 'No alert rules are configured for this customer.'}
           </EmptyState>
         </section>
       )}
 
       {rules.data && rules.data.length > 0 && (
         <section className="card table-card">
-          <table>
+          <table className="rule-list">
             <caption className="sr-only">Alert rules</caption>
             <thead>
               <tr>
@@ -137,9 +162,9 @@ export default function RulesPage() {
                 <th scope="col">Matches</th>
                 <th scope="col">Notify</th>
                 <th scope="col">Last fired</th>
-                <th scope="col">
+                {canPreview && <th scope="col">
                   <span className="sr-only">Actions</span>
-                </th>
+                </th>}
               </tr>
             </thead>
             <tbody>
@@ -148,11 +173,11 @@ export default function RulesPage() {
                 return (
                   <tr key={r.ruleId} className={r.enabled ? '' : 'row-disabled'}>
                     <td>
-                      {readOnly ? (
+                      {!canManage ? (
                         <span className="badge">{r.enabled ? 'On' : 'Off'}</span>
                       ) : (
                         <label className="switch">
-                          <input type="checkbox" checked={r.enabled} onChange={() => toggle(r)} aria-label={`${r.name} enabled`} />
+                          <input type="checkbox" disabled={saving.has(r.ruleId)} checked={r.enabled} onChange={() => toggle(r)} aria-label={`${r.name} enabled`} />
                           <span aria-hidden="true" />
                         </label>
                       )}
@@ -184,21 +209,17 @@ export default function RulesPage() {
                           {relativeTime(fired)}
                         </Link>
                       ) : (
-                        <span className="muted">{recent.loading ? '…' : 'not recently'}</span>
+                        <span className="muted">{recent.error ? 'Unavailable' : recent.loading ? '…' : 'not recently'}</span>
                       )}
                     </td>
-                    <td className="row-actions">
-                      {!readOnly && (
-                        <>
-                          <button type="button" className="btn btn-ghost" onClick={() => setEditing(r)}>
-                            Edit
-                          </button>
-                          <button type="button" className="btn btn-ghost danger" onClick={() => setDeleting(r)}>
-                            Delete
-                          </button>
-                        </>
-                      )}
-                    </td>
+                    {canPreview && <td className="row-actions">
+                      <button type="button" className="btn btn-ghost" disabled={saving.has(r.ruleId)} onClick={() => setEditing(r)}>
+                        {canManage ? 'Edit' : 'Preview'}
+                      </button>
+                      {canManage && <button type="button" className="btn btn-ghost danger" disabled={saving.has(r.ruleId)} onClick={() => setDeleting(r)}>
+                        Delete
+                      </button>}
+                    </td>}
                   </tr>
                 );
               })}
@@ -207,16 +228,16 @@ export default function RulesPage() {
         </section>
       )}
 
-      {editing && <RuleEditor rule={editing} onClose={() => setEditing(null)} onSaved={onSaved} />}
-      {creating && <RuleEditor rule={null} initial={creating} onClose={() => setCreating(null)} onSaved={onSaved} />}
-      {deleting && (
+      {canPreview && editing && <RuleEditor rule={editing} onClose={() => setEditing(null)} onSaved={canManage ? onSaved : undefined} />}
+      {canPreview && creating && <RuleEditor rule={null} initial={creating} onClose={() => setCreating(null)} onSaved={canManage ? onSaved : undefined} />}
+      {canManage && deleting && (
         <ConfirmDialog title="Delete this rule?" confirmLabel="Delete rule" onConfirm={() => remove(deleting)} onClose={() => setDeleting(null)}>
           <p>
-            <strong>{deleting.name}</strong> will stop firing within 30 seconds.
+            <strong>{deleting.name}</strong> will stop firing after the next rule refresh.
           </p>
           <p className="muted small">
             {lastFired.has(deleting.ruleId) ? 'It has fired before. ' : ''}
-            Alerts it raised stay in the history as evidence, shown as "Deleted rule".
+            Alerts it raised stay in the history as evidence.
           </p>
         </ConfirmDialog>
       )}

@@ -1,14 +1,8 @@
 package com.auditflow.gateway.security;
 
+import com.auditflow.gateway.DatabaseTest;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
-import com.auditflow.gateway.data.AlertHistoryRepository;
-import com.auditflow.gateway.data.AlertRuleRepository;
-import com.auditflow.gateway.data.AuditLogRepository;
-import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.context.TestPropertySource;
 
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
@@ -25,29 +19,16 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * `audit.ingestion.rate-limit` here and nothing fails, the limiter just
  * silently runs on defaults.
  */
-@SpringBootTest(properties = {
-        "spring.flyway.enabled=false",
-        "audit.rate-limit.burst=1",
-        "audit.rate-limit.requests-per-second=0.001"})
-@AutoConfigureMockMvc
-class RateLimitConfigTest {
+@TestPropertySource(properties = {"audit.rate-limit.burst=1", "audit.rate-limit.requests-per-second=0.001"})
+class RateLimitConfigTest extends DatabaseTest {
 
-    @MockBean
-    private AuditLogRepository auditLogRepository;
-    @MockBean
-    private AlertHistoryRepository alertHistoryRepository;
-    @MockBean
-    private AlertRuleRepository alertRuleRepository;
-
-    @Autowired
-    private MockMvc mockMvc;
-
+    /** The list of frameworks, because it is the one answer that takes no database. */
     @Test
     void theGatewayPrefixBindsToTheSharedFilter() throws Exception {
-        mockMvc.perform(get("/api/v1/audit-logs").header("X-Customer-Id", "acme"))
+        mockMvc.perform(get("/api/v1/reports").header("X-Customer-Id", "acme"))
                 .andExpect(status().isOk());
 
-        mockMvc.perform(get("/api/v1/audit-logs").header("X-Customer-Id", "acme"))
+        mockMvc.perform(get("/api/v1/reports").header("X-Customer-Id", "acme"))
                 .andExpect(status().isTooManyRequests())
                 .andExpect(header().exists("Retry-After"));
     }

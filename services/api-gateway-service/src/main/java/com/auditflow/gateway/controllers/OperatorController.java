@@ -3,7 +3,9 @@ package com.auditflow.gateway.controllers;
 import com.auditflow.gateway.api.OperatorCustomer;
 import com.auditflow.gateway.api.PlatformStats;
 import com.auditflow.gateway.data.OperatorRepository;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.format.annotation.DateTimeFormat;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -34,14 +36,23 @@ public class OperatorController {
     }
 
     @GetMapping("/customers")
-    public List<OperatorCustomer> customers() {
+    public List<OperatorCustomer> customers(HttpServletRequest request) {
+        requirePlatformView(request);
         return repository.customers(Instant.now());
     }
 
     @GetMapping("/stats")
-    public PlatformStats stats(@RequestParam(name = "from", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant from,
+    public PlatformStats stats(HttpServletRequest request,
+                               @RequestParam(name = "from", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant from,
                                @RequestParam(name = "to", required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant to) {
+        requirePlatformView(request);
         TimeWindow window = TimeWindow.resolve(from, to, StatsController.DEFAULT_WINDOW, TimeWindow.MAX_LENGTH);
         return repository.stats(window.from(), window.to());
+    }
+
+    private static void requirePlatformView(HttpServletRequest request) {
+        if (request.getHeader(RequestScope.ACTING_HEADER) != null || request.getHeader(RequestScope.REASON_HEADER) != null) {
+            throw new AccessDeniedException("platform data is unavailable in a support view");
+        }
     }
 }

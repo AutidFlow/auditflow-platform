@@ -35,20 +35,33 @@ public class AgentRunner {
     public void poll() {
         for (EventCollector collector : collectors) {
             try {
-                List<AuditEvent> events = collector.collect();
-                // an empty batch (all rows filtered as noise) still moves the
-                // checkpoint - there is nothing to lose by committing it
-                boolean delivered = events.isEmpty() || publisher.publish(events);
-                if (delivered && collector instanceof CommittableCollector committable) {
+                // Drain a backlog promptly without starving the next collector.
+                for (int page = 0; page < 20 && publisher.ready(); page++) {
+                    if (!publisher.verifyEnrollment()) {
+                        break;
+                    }
+                    List<AuditEvent> events = collector.collect();
+                    // an empty batch (all rows filtered as noise) still moves the
+                    // checkpoint - there is nothing to lose by committing it
+                    if (!events.isEmpty() && !publisher.publish(events)) {
+                        break;
+                    }
+                    if (!(collector instanceof CommittableCollector committable)) {
+                        break;
+                    }
+                    // Even a page containing only filtered rows must not advance
+                    // while a binding has been withdrawn or cannot be revalidated.
+                    if (!publisher.verifyEnrollment()) {
+                        break;
+                    }
                     committable.commit();
-                }
-                if (!events.isEmpty()) {
-                    log.info("{}: collected {} event(s), delivered={}",
-                            collector.sourceName(), events.size(), delivered);
+                    if (!committable.isBehind()) {
+                        break;
+                    }
                 }
             } catch (Exception e) {
-                log.warn("{}: collection failed - will retry next poll: {}",
-                        collector.sourceName(), e.getMessage());
+                log.warn("{}: collection failed - will retry next poll ({})",
+                        collector.sourceName(), e.getClass().getSimpleName());
             }
         }
     }

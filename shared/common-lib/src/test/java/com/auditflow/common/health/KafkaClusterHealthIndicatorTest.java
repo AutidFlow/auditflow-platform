@@ -1,9 +1,14 @@
 package com.auditflow.common.health;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
+import com.auditflow.common.kafka.KafkaConnection;
 import org.apache.kafka.common.Node;
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.actuate.health.Health;
-import org.springframework.boot.actuate.health.Status;
+import org.slf4j.LoggerFactory;
+import org.springframework.boot.health.contributor.Health;
+import org.springframework.boot.health.contributor.Status;
 
 import java.time.Duration;
 import java.util.Collection;
@@ -51,6 +56,32 @@ class KafkaClusterHealthIndicatorTest {
         // the message could carry a bootstrap address; only the class is reported
         assertThat(health.getDetails()).containsEntry("error", "TimeoutException");
         assertThat(health.getDetails().toString()).doesNotContain("msk.internal");
+    }
+
+    /**
+     * Against a real client and a port nobody listens on, because the fault
+     * was in the client: left at Kafka 4's defaults it wrote about 1,400
+     * lines a second for as long as the broker was away.
+     */
+    @Test
+    void anOutageIsReportedWithoutFloodingTheLog() throws Exception {
+        Logger kafkaLog = (Logger) LoggerFactory.getLogger("org.apache.kafka");
+        ListAppender<ILoggingEvent> lines = new ListAppender<>();
+        lines.start();
+        kafkaLog.addAppender(lines);
+        try (KafkaClusterHealthIndicator indicator = new KafkaClusterHealthIndicator(
+                new KafkaConnection("127.0.0.1:1", false).adminProperties(), Duration.ofSeconds(1))) {
+
+            assertThat(indicator.health().getStatus()).isEqualTo(Status.DOWN);
+            assertThat(indicator.health().getStatus()).isEqualTo(Status.DOWN);
+        } finally {
+            kafkaLog.detachAppender(lines);
+        }
+
+        long noise = List.copyOf(lines.list).stream()
+                .filter(line -> !line.getLoggerName().endsWith("AdminClientConfig"))
+                .count();
+        assertThat(noise).as("log lines written by two failed probes").isLessThan(100);
     }
 
     @Test

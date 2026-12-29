@@ -1,13 +1,22 @@
 package com.auditflow.gateway.api;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Map;
 
 /**
- * What a framework report would contain, as numbers, before anyone
- * downloads it: the events classified for the framework in the window,
- * split by its controls, by risk, and by event type.
+ * What a framework's report contains, as numbers: the events in the window
+ * that are evidence for the framework, by its controls, by risk and by
+ * type.
+ *
+ * @param events   an event that is evidence for two controls counts once here
+ * @param controls every control of the framework, also those with no evidence, which
+ *                 are the ones an auditor will ask about
  */
-public record ReportSummary(String framework, Instant from, Instant to, int events,
-                            Map<String, Long> byControl, Map<String, Long> byRisk, Map<String, Long> byType) {
+public record ReportSummary(String framework, String title, Instant from, Instant to, long events,
+                            List<ControlCount> controls, Map<String, Long> byRisk, Map<String, Long> byType) {
+
+    /** @param title null for a control that only older events refer to */
+    public record ControlCount(String id, String title, long events) {
+    }
 }

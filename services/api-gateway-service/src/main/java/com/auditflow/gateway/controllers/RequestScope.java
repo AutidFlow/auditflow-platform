@@ -1,97 +1,146 @@
 package com.auditflow.gateway.controllers;
 
+import com.auditflow.common.model.Identifiers;
+import com.auditflow.common.web.RequestPaths;
+import com.auditflow.gateway.data.AccessLog;
 import com.auditflow.gateway.security.CurrentCustomer;
-import com.auditflow.gateway.security.SpaRoutes;
+import com.auditflow.gateway.security.Roles.Permission;
 import jakarta.servlet.http.HttpServletRequest;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataAccessException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.util.UriUtils;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
 import java.util.Optional;
 import java.util.Set;
-import java.util.regex.Pattern;
 
 /**
- * Controller helpers: the tenant every query is scoped by, and the page
- * size.
+ * Whose data a request is about: the caller's own customer, from the token
+ * (or, in local development, from the {@code X-Customer-Id} header).
  *
- * <p>The tenant is the caller's own customer - the token's claim, or the
- * {@code X-Customer-Id} header in dev - unless an <em>operator</em> asks to
- * act as another customer with {@value #ACTING_HEADER}. That header is the
- * console's "View as": the operator keeps their own identity ({@code /me}
- * reports both) while every query runs against the chosen tenant. It is
- * <em>read-only</em>: only GET and HEAD honour it, so an operator looking
- * at a tenant cannot change that tenant's rules by accident or otherwise;
- * a write with the header is a 403. Every request that uses it is logged
- * with the operator's identity, because the access log at the edge only
- * ever sees the operator's own tenant. An ordinary user sending it is
- * refused with a 403 rather than ignored, so a client bug cannot silently
- * show the wrong tenant's data.
+ * <p>The exception is an operator who asks to see another customer's, with
+ * {@value #ACTING_HEADER}. That is read-only, needs a reason in
+ * {@value #REASON_HEADER}, and is in the customer's {@link AccessLog}
+ * before {@link #customerId} returns: a controller cannot get hold of the
+ * customer id without the entry having been written. Anyone else who sends
+ * the header is refused rather than ignored, so a mistake in a client
+ * cannot quietly show the wrong customer's data.
  */
 @Component
 public class RequestScope {
 
-    /** Operators only: run this request as the named customer. */
+    /** Operators only: run this request on the named customer's data. */
     public static final String ACTING_HEADER = "X-Acting-Customer-Id";
 
-    private static final Logger log = LoggerFactory.getLogger(RequestScope.class);
-    private static final Set<String> READ_METHODS = Set.of("GET", "HEAD");
-    /** The shape of customers.customer_id (VARCHAR(64)); anything else is not a tenant. */
-    static final Pattern CUSTOMER_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:@+-]{0,63}");
+    /** What for. Percent-encoded UTF-8, because headers are ASCII. */
+    public static final String REASON_HEADER = "X-Acting-Reason";
 
-    static final int DEFAULT_LIMIT = 100;
-    static final int MAX_LIMIT = 1000;
+    static final int MAX_REASON = 200;
+
+    private static final Set<String> READS = Set.of("GET", "HEAD");
 
     private final CurrentCustomer currentCustomer;
+    private final AccessLog accessLog;
 
-    public RequestScope(CurrentCustomer currentCustomer) {
+    public RequestScope(CurrentCustomer currentCustomer, AccessLog accessLog) {
         this.currentCustomer = currentCustomer;
+        this.accessLog = accessLog;
     }
 
-    /** The tenant this request's queries are scoped by. */
+    /** Ordinary reads only. A new mutation must explicitly request a permission. */
     public String customerId(HttpServletRequest request) {
         String own = ownCustomerId();
-        return actingAs(request).orElse(own);
+        if (!READS.contains(request.getMethod())) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "this customer scope is read-only");
+        }
+        Optional<String> acting = actingAs(request);
+        if (acting.isEmpty() && !currentCustomer.hasHomeAccess()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "an active customer role is required");
+        }
+        return acting.orElse(own);
     }
 
-    /** The caller's own tenant, whoever they are acting as. */
+    /** Authorize first, then release only the caller's own ID, including for GET/HEAD downloads. */
+    public String requireOwn(HttpServletRequest request, Permission permission) {
+        String own = ownCustomerId();
+        if (requestedView(request).isPresent()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN,
+                    "viewing another customer is read-only and excludes report downloads");
+        }
+        if (!currentCustomer.permissions().contains(permission)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "your customer role does not allow this action");
+        }
+        return own;
+    }
+
+    /** The caller's own customer, whoever they are looking at. */
     public String ownCustomerId() {
-        return currentCustomer.customerId().orElseThrow(() -> new ResponseStatusException(
-                HttpStatus.BAD_REQUEST, "no customer for this request (auth disabled? send X-Customer-Id)"));
+        return currentCustomer.customerId().orElseThrow(() -> Params.badRequest(
+                "no customer for this request (auth disabled? send X-Customer-Id)"));
     }
 
-    /** The customer an operator is acting as, if the request asks for one. */
+    /** The other customer an operator is looking at, if any. */
     public Optional<String> actingAs(HttpServletRequest request) {
-        String header = request.getHeader(ACTING_HEADER);
+        Optional<String> view = requestedView(request);
+        try {
+            view.ifPresent(customerId -> accessLog.viewed(customerId,
+                    RequestPaths.decoded(request).replaceFirst("^/api/v1/", ""), reason(request)));
+        } catch (DataAccessException unavailable) {
+            throw new GatewayErrors.SupportUnavailable(unavailable);
+        }
+        return view;
+    }
+
+    private Optional<String> requestedView(HttpServletRequest request) {
+        String header = singleHeader(request, ACTING_HEADER);
         if (header == null || header.isBlank()) {
             return Optional.empty();
         }
         if (!currentCustomer.isOperator()) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "only operators may act as another customer");
         }
-        if (!READ_METHODS.contains(request.getMethod())) {
+        if (!READS.contains(request.getMethod())) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN,
-                    "viewing as another customer is read-only; drop " + ACTING_HEADER + " to change your own rules");
+                    "viewing another customer is read-only");
         }
-        String acting = header.trim();
-        if (!CUSTOMER_ID.matcher(acting).matches()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, ACTING_HEADER + " is not a customer id");
+        String customerId = header.trim();
+        if (!Identifiers.isValid(customerId)) {
+            throw Params.badRequest(ACTING_HEADER + " is not a customer id");
         }
-        log.info("acting-as operator={} own={} as={} {} {}",
-                currentCustomer.subject().orElse("dev"), currentCustomer.customerId().orElse("?"), acting,
-                request.getMethod(), SpaRoutes.decodedPath(request));
-        return Optional.of(acting);
+        if (customerId.equals(ownCustomerId())) {
+            return Optional.empty();
+        }
+        return Optional.of(customerId);
     }
 
-    public int limit(Integer requested) {
-        if (requested == null) {
-            return DEFAULT_LIMIT;
+    private static String singleHeader(HttpServletRequest request, String name) {
+        Enumeration<String> values = request.getHeaders(name);
+        if (!values.hasMoreElements()) {
+            return null;
         }
-        if (requested < 1 || requested > MAX_LIMIT) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "limit must be between 1 and " + MAX_LIMIT);
+        String first = values.nextElement();
+        if (values.hasMoreElements()) {
+            throw Params.badRequest("send " + name + " only once");
         }
-        return requested;
+        return first;
+    }
+
+    private static String reason(HttpServletRequest request) {
+        String header = singleHeader(request, REASON_HEADER);
+        String reason;
+        try {
+            reason = header == null ? "" : UriUtils.decode(header, StandardCharsets.UTF_8)
+                    .replaceAll("[\\p{Cc}\\p{Cf}\\p{Z}]", " ").trim();
+        } catch (IllegalArgumentException e) {
+            throw Params.badRequest(REASON_HEADER + " is not percent-encoded text");
+        }
+        if (reason.isEmpty() || reason.length() > MAX_REASON || reason.indexOf('\uFFFD') >= 0) {
+            throw Params.badRequest("say what you need this customer's data for in " + REASON_HEADER
+                    + " (up to " + MAX_REASON + " characters); the customer will see it");
+        }
+        return reason;
     }
 }

@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { ApiError, createRule, dryRunRule, updateRule, validateRule } from '../api/client';
+import { isSharedDemo } from '../auth/demo';
 import { EVENT_TYPES, RISK_LEVELS, type AlertRule, type AlertRuleRequest, type DryRun, type EventType, type RiskLevel } from '../api/types';
 import Dialog from '../components/Dialog';
 import RiskBadge from '../components/RiskBadge';
 import { useTimeRange } from '../hooks/useTimeRange';
-import { formatCount, humanize, relativeTime } from '../util/format';
+import { formatCount, formatDateTime, humanize, relativeTime } from '../util/format';
 
 export const CHANNELS = ['slack', 'email'] as const;
 
@@ -61,6 +62,7 @@ const FIELDS: { name: string; type: string; note: string }[] = [
   { name: 'resource', type: 'string', note: "resource.startsWith('customers')" },
   { name: 'userId', type: 'string', note: "userId != null && userId.endsWith('@example.com')" },
   { name: 'sessionId', type: 'string', note: 'sessionId == null' },
+  { name: 'sourceId', type: 'string', note: "sourceId == 'mysql-eu'" },
   { name: 'ipAddress', type: 'string', note: "ipAddress != null && !ipAddress.startsWith('10.')" },
   { name: 'userAgent', type: 'string', note: "userAgent.contains('curl')" },
   { name: 'location', type: 'string', note: "location != 'office'" },
@@ -90,9 +92,11 @@ export default function RuleEditor({
   rule: AlertRule | null;
   initial?: RuleDraftState;
   onClose: () => void;
-  onSaved: (saved: AlertRule, created: boolean) => void;
+  /** Omitting the callback makes this a preview without any write controls. */
+  onSaved?: (saved: AlertRule, created: boolean) => void;
 }) {
   const { fromIso, toIso, range } = useTimeRange();
+  const preview = !onSaved;
   const [draft, setDraft] = useState<RuleDraftState>(initial ?? (rule ? draftOf(rule) : EMPTY_DRAFT));
   const [check, setCheck] = useState<{ valid: boolean; error: string | null } | 'checking' | null>(null);
   const [dryRun, setDryRun] = useState<DryRun | null>(null);
@@ -102,17 +106,18 @@ export default function RuleEditor({
   const [problem, setProblem] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const ids = { name: useId(), description: useId(), type: useId(), risk: useId(), condition: useId(), enabled: useId() };
+  const dryRequest = useRef(0);
   const latest = useRef(0);
 
   // live validation of the condition, debounced; a blank condition is valid
   useEffect(() => {
+    const token = ++latest.current;
     const expression = draft.conditionExpression.trim();
     if (!expression) {
       setCheck(null);
       return;
     }
     setCheck('checking');
-    const token = ++latest.current;
     const timer = setTimeout(async () => {
       try {
         const result = await validateRule({ conditionExpression: expression });
@@ -126,8 +131,11 @@ export default function RuleEditor({
 
   // a change to the criteria invalidates the last dry run
   useEffect(() => {
+    dryRequest.current++;
+    setDryRunning(false);
+    setDryRunError(null);
     setDryRun(null);
-  }, [draft.eventType, draft.riskThreshold, draft.conditionExpression]);
+  }, [draft.eventType, draft.riskThreshold, draft.conditionExpression, fromIso, toIso]);
 
   function update<K extends keyof RuleDraftState>(key: K, value: RuleDraftState[K]) {
     setDraft((d) => ({ ...d, [key]: value }));
@@ -141,26 +149,30 @@ export default function RuleEditor({
   }
 
   async function runDry() {
+    if (dryRunning || check === 'checking' || check?.valid === false) return;
+    const token = ++dryRequest.current;
     setDryRunning(true);
     setDryRunError(null);
     try {
-      setDryRun(await dryRunRule({ eventType: draft.eventType || null, riskThreshold: draft.riskThreshold || null, conditionExpression: draft.conditionExpression.trim() || null }, fromIso, toIso));
+      const result = await dryRunRule({ eventType: draft.eventType || null, riskThreshold: draft.riskThreshold || null, conditionExpression: draft.conditionExpression.trim() || null }, fromIso, toIso);
+      if (token === dryRequest.current) setDryRun(result);
     } catch (e) {
-      setDryRunError(e instanceof ApiError && e.status === 413 ? `${e.message} (pick a shorter time range at the top of the page)` : e instanceof Error ? e.message : 'Dry run failed.');
+      if (token === dryRequest.current) setDryRunError(e instanceof ApiError && e.status === 413 ? `${e.message} (pick a shorter time range at the top of the page)` : e instanceof Error ? e.message : 'Dry run failed.');
     } finally {
-      setDryRunning(false);
+      if (token === dryRequest.current) setDryRunning(false);
     }
   }
 
   async function save(e: FormEvent) {
     e.preventDefault();
+    if (!onSaved || saving || check === 'checking') return;
     setProblem(null);
     setFieldErrors({});
     if (!draft.name.trim()) {
       setFieldErrors({ name: 'Give the rule a name.' });
       return;
     }
-    if (check !== null && check !== 'checking' && !check.valid) {
+    if (check && !check.valid) {
       setProblem('Fix the condition first.');
       return;
     }
@@ -184,22 +196,24 @@ export default function RuleEditor({
   const conditionState = check === null ? null : check === 'checking' ? 'checking' : check.valid ? 'ok' : 'bad';
 
   return (
-    <Dialog title={rule ? 'Edit rule' : 'New rule'} onClose={onClose} wide>
+    <Dialog title={preview ? 'Test a rule' : rule ? 'Edit rule' : 'New rule'} onClose={onClose} wide>
       <form onSubmit={save} noValidate className="rule-form">
         <div className="rule-main">
-          <div className={fieldErrors.name ? 'field field-invalid' : 'field'}>
-            <label htmlFor={ids.name}>Name</label>
-            <input id={ids.name} value={draft.name} onChange={(e) => update('name', e.target.value)} maxLength={255} autoFocus />
-            {fieldErrors.name && (
-              <p className="error small" role="alert">
-                {fieldErrors.name}
-              </p>
-            )}
-          </div>
-          <div className="field">
-            <label htmlFor={ids.description}>Description</label>
-            <input id={ids.description} value={draft.description} onChange={(e) => update('description', e.target.value)} placeholder="What this catches and who cares" />
-          </div>
+          {preview ? <p className="preview-title"><strong>{rule?.name ?? (draft.name || 'Draft rule')}</strong> · Preview only</p> : <>
+            <div className={fieldErrors.name ? 'field field-invalid' : 'field'}>
+              <label htmlFor={ids.name}>Name</label>
+              <input id={ids.name} value={draft.name} onChange={(e) => update('name', e.target.value)} maxLength={255} autoFocus />
+              {fieldErrors.name && (
+                <p className="error small" role="alert">
+                  {fieldErrors.name}
+                </p>
+              )}
+            </div>
+            <div className="field">
+              <label htmlFor={ids.description}>Description</label>
+              <input id={ids.description} maxLength={1000} value={draft.description} onChange={(e) => update('description', e.target.value)} placeholder="What this catches and who cares" />
+            </div>
+          </>}
           <div className="grid-2 tight">
             <div className="field">
               <label htmlFor={ids.type}>Event type</label>
@@ -237,32 +251,35 @@ export default function RuleEditor({
               aria-describedby={`${ids.condition}-state`}
             />
             <p id={`${ids.condition}-state`} className={`small condition-state condition-${conditionState ?? 'idle'}`} aria-live="polite">
-              {conditionState === null && 'No condition: the type and risk above decide on their own.'}
+              {conditionState === null && 'With no condition, only event type and risk determine a match.'}
               {conditionState === 'checking' && 'Checking…'}
               {conditionState === 'ok' && 'Condition is valid.'}
               {conditionState === 'bad' && check !== null && check !== 'checking' && check.error}
             </p>
           </div>
-          <fieldset className="field">
-            <legend>Notify</legend>
-            {CHANNELS.map((c) => (
-              <label key={c} className="check inline" htmlFor={`${ids.enabled}-${c}`}>
-                <input id={`${ids.enabled}-${c}`} type="checkbox" checked={draft.notificationChannels.includes(c)} onChange={() => toggleChannel(c)} />
-                {c}
-              </label>
-            ))}
-            {fieldErrors.notificationChannels && <p className="error small">{fieldErrors.notificationChannels}</p>}
-          </fieldset>
-          <label className="check" htmlFor={ids.enabled}>
-            <input id={ids.enabled} type="checkbox" checked={draft.enabled} onChange={(e) => update('enabled', e.target.checked)} />
-            Enabled
-          </label>
+          {!preview && <>
+            <fieldset className="field">
+              <legend>Notify</legend>
+              {CHANNELS.map((c) => (
+                <label key={c} className="check inline" htmlFor={`${ids.enabled}-${c}`}>
+                  <input id={`${ids.enabled}-${c}`} type="checkbox" checked={draft.notificationChannels.includes(c)} onChange={() => toggleChannel(c)} />
+                  {c}
+                </label>
+              ))}
+              {fieldErrors.notificationChannels && <p className="error small">{fieldErrors.notificationChannels}</p>}
+            </fieldset>
+            <label className="check" htmlFor={ids.enabled}>
+              <input id={ids.enabled} type="checkbox" checked={draft.enabled} onChange={(e) => update('enabled', e.target.checked)} />
+              Enabled
+            </label>
+          </>}
 
           <section className="dry-run">
             <div className="card-title">
               <div>
                 <h3>Dry run</h3>
-                <p className="muted small">Evaluate this draft over your events in {range.label.toLowerCase()} before saving it.</p>
+                <p className="muted small">{preview ? `Test against ${isSharedDemo() ? 'synthetic' : 'past'} events. No changes or notifications will be sent.` :
+                  `Evaluate this draft over your events in ${range.label.toLowerCase()} before saving it.`}</p>
               </div>
               <button type="button" className="btn" onClick={runDry} disabled={dryRunning || conditionState === 'bad' || conditionState === 'checking'}>
                 {dryRunning ? 'Running…' : 'Dry run'}
@@ -276,9 +293,10 @@ export default function RuleEditor({
             {dryRun && (
               <div role="status">
                 <p className="dry-run-result">
+                  {dryRun.complete === false && <span className="badge badge-warn">Partial scan since {formatDateTime(dryRun.from)}</span>}
                   Would have matched <strong>{formatCount(dryRun.matched)}</strong> of {formatCount(dryRun.scanned)} events.
-                  {dryRun.matched === 0 && dryRun.scanned > 0 && <span className="muted"> Nothing: loosen a criterion, or that is the answer.</span>}
-                  {dryRun.matched > 0 && dryRun.matched === dryRun.scanned && <span className="muted"> Everything: this rule would page on every event.</span>}
+                  {dryRun.matched === 0 && dryRun.scanned > 0 && <span className="muted"> No scanned events matched.</span>}
+                  {dryRun.matched > 0 && dryRun.matched === dryRun.scanned && <span className="muted"> Every scanned event matched.</span>}
                 </p>
                 {dryRun.sample.length > 0 && (
                   <table className="sample">
@@ -318,11 +336,11 @@ export default function RuleEditor({
           )}
           <div className="actions">
             <button type="button" className="btn" onClick={onClose} disabled={saving}>
-              Cancel
+              {preview ? 'Done' : 'Cancel'}
             </button>
-            <button type="submit" className="btn btn-primary" disabled={saving || conditionState === 'checking'}>
+            {!preview && <button type="submit" className="btn btn-primary" disabled={saving || conditionState === 'checking'}>
               {saving ? 'Saving…' : rule ? 'Save changes' : 'Create rule'}
-            </button>
+            </button>}
           </div>
         </div>
 
@@ -342,7 +360,7 @@ export default function RuleEditor({
             ))}
           </dl>
           <h3>Methods allowed</h3>
-          <p className="muted small">{METHODS}. Anything else is refused when you save, and here as you type.</p>
+          <p className="muted small">{METHODS}. {preview ? 'Other methods are refused.' : 'Anything else is refused when you save, and here as you type.'}</p>
         </aside>
       </form>
     </Dialog>

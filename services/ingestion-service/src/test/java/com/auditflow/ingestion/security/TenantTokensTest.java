@@ -1,69 +1,84 @@
 package com.auditflow.ingestion.security;
 
+import com.auditflow.ingestion.intake.Source;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 
+@ExtendWith(OutputCaptureExtension.class)
 class TenantTokensTest {
 
+    private static final String LONG = "0123456789abcdef0123456789abcdef";
+
     @Test
-    void blankSpecIsOpen() {
-        assertThat(TenantTokens.parse(null).isOpen()).isTrue();
-        assertThat(TenantTokens.parse("").isOpen()).isTrue();
-        assertThat(TenantTokens.parse("   ").isOpen()).isTrue();
+    void eachTokenBelongsToItsOwnTenant() {
+        TenantTokens tokens = TenantTokens.parse("resistance=tok-a, acme = tok-b ,", false);
+
+        assertThat(tokens.resolve("tok-a")).contains(new Source("resistance"));
+        assertThat(tokens.resolve("tok-b")).contains(new Source("acme"));
     }
 
     @Test
-    void eachTokenResolvesToItsOwnTenant() {
-        TenantTokens tokens = TenantTokens.parse("resistance=tok-a, acme = tok-b ");
+    void whileATokenIsReplacedTheOldAndTheNewOneBothWork() {
+        TenantTokens tokens = TenantTokens.parse("acme=old,acme=new", false);
 
-        assertThat(tokens.isOpen()).isFalse();
-        assertThat(tokens.tenants()).containsExactly("resistance", "acme");
-        assertThat(tokens.resolve("tok-a")).contains("resistance");
-        assertThat(tokens.resolve("tok-b")).contains("acme");
+        assertThat(tokens.resolve("old")).contains(new Source("acme"));
+        assertThat(tokens.resolve("new")).contains(new Source("acme"));
     }
 
     @Test
-    void anUnknownOrMissingTokenResolvesToNobody() {
-        TenantTokens tokens = TenantTokens.parse("resistance=tok-a");
+    void aTokenThatIsNotOursIsNobodys() {
+        TenantTokens tokens = TenantTokens.parse("resistance=tok-a", false);
 
-        assertThat(tokens.resolve("tok-b")).isEmpty();
-        assertThat(tokens.resolve("")).isEmpty();
         assertThat(tokens.resolve(null)).isEmpty();
-        // a prefix of a real token is not a real token
-        assertThat(tokens.resolve("tok-")).isEmpty();
+        for (String guess : new String[]{"", "tok-b", "tok-", "tok-a ", "TOK-A", "resistance", "resistance=tok-a"}) {
+            assertThat(tokens.resolve(guess)).as(guess).isEmpty();
+        }
     }
 
     @Test
-    void onlyTheFirstEqualsSplitsSoBase64TokensSurvive() {
-        TenantTokens tokens = TenantTokens.parse("acme=YWJjZGVmZw==");
-
-        assertThat(tokens.resolve("YWJjZGVmZw==")).contains("acme");
+    void onlyTheFirstEqualsSignSeparatesSoBase64TokensSurvive() {
+        assertThat(TenantTokens.parse("acme=YWJjZGVmZw==", false).resolve("YWJjZGVmZw==")).contains(new Source("acme"));
     }
 
     @Test
-    void malformedConfigurationFailsAtStartupNotAtRequestTime() {
-        assertThatThrownBy(() -> TenantTokens.parse("no-separator"))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("not tenant=token");
-        assertThatThrownBy(() -> TenantTokens.parse("=tok"))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("blank tenant or token");
-        assertThatThrownBy(() -> TenantTokens.parse("acme="))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("blank tenant or token");
-        assertThatThrownBy(() -> TenantTokens.parse("acme=a,acme=b"))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("twice");
+    void twoTenantsWithOneTokenDoNotStart() {
+        assertThatIllegalStateException().isThrownBy(() -> TenantTokens.parse("acme=s3cret,globex=s3cret", false))
+                .withMessageStartingWith("acme and globex have the same token")
+                .withMessageNotContaining("s3cret");
+    }
+
+    /** The last one has its halves swapped: what stands in the tenant's place is the token. */
+    @ParameterizedTest
+    @ValueSource(strings = {"s3cret", "=s3cret", " =s3cret", "s3cret=", "../s3cret=x", "s3cret/+/s3cret=acme"})
+    void aMalformedEntryDoesNotStartAndIsNotRepeated(String entry) {
+        assertThatIllegalStateException().isThrownBy(() -> TenantTokens.parse("acme=tok-a," + entry, true))
+                .withMessageStartingWith("entry 2 of audit.ingestion.tokens")
+                .withMessageNotContaining("s3cret");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "  ", ",", " , "})
+    void noTokensStartsOnlyWhenThatWasAskedFor(String spec) {
+        assertThat(TenantTokens.parse(spec, true).resolve(null)).contains(Source.ANYONE);
+        assertThatIllegalStateException().isThrownBy(() -> TenantTokens.parse(spec, false))
+                .withMessageContaining("AUDIT_INGESTION_TOKENS")
+                .withMessageContaining("tenant=token");
     }
 
     @Test
-    void aMalformedEntryNeverPutsTheSecretInTheMessage() {
-        assertThatThrownBy(() -> TenantTokens.parse("acme="))
-                .hasMessageContaining("acme=")
-                .hasMessageNotContaining("s3cret");
-        assertThatThrownBy(() -> TenantTokens.parse("=s3cret"))
-                .hasMessageNotContaining("s3cret");
+    void aTokenShortEnoughToGuessIsWarnedAboutButNotShown(CapturedOutput output) {
+        TenantTokens.parse("acme=" + LONG + ",globex=s3cret", false);
+
+        assertThat(output.toString()).contains("The ingestion token of globex has fewer than 32 characters")
+                .doesNotContain("token of acme")
+                .doesNotContain("s3cret")
+                .doesNotContain(LONG);
     }
 }

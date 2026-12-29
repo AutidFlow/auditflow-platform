@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { ALERTS, EMPTY_STATS, OPERATOR, STATS, callsTo, headersOf, jsonResponse, renderApp } from './helpers';
 
 describe('dashboard', () => {
-  it('shows the tiles with deltas, every chart, the tables and recent alerts', async () => {
+  it('connects changes, evidence and recent alerts to the selected time range', async () => {
     renderApp('/dashboard?range=7d', {
       'GET /api/v1/stats': () => jsonResponse(STATS),
       'GET /api/v1/alerts': () => jsonResponse(ALERTS),
@@ -20,17 +20,17 @@ describe('dashboard', () => {
     const critical = screen.getByText('Critical', { selector: '.stat-label' });
     expect(critical.parentElement).toHaveTextContent('new');
 
-    expect(screen.getByRole('img', { name: /events per day over 7 days: 910 events, 3 critical/i })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: /events by type: Auth event 900, Database query 300, Data export 84/i })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: /alerts per day over 7 days: 11 alerts/i })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: /controls coverage: SOC2:AC-2 900/i })).toBeInTheDocument();
-
+    expect(screen.getByRole('group', { name: /Activity by day/ })).toBeInTheDocument();
+    expect(screen.getByRole('table', { name: /Events by weekday/ })).toBeInTheDocument();
+    expect(screen.getByText('Auth event')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '3 critical' })).toHaveAttribute('href', '/audit-log?range=7d&riskLevel=CRITICAL');
     expect(screen.getByText('boris@example.com')).toBeInTheDocument();
     expect(screen.getByText('login')).toBeInTheDocument();
 
     expect(screen.getByRole('link', { name: 'Failed login attempt' })).toHaveAttribute('href', '/alerts/al-1?range=7d');
+    expect(screen.getByText('Partly confirmed')).toBeInTheDocument();
+    expect(screen.getByText(/1 alert lacks confirmation/)).toBeInTheDocument();
     expect(screen.getByText('Deleted rule')).toBeInTheDocument();
-    expect(screen.getByText(/not delivered/)).toBeInTheDocument();
     expect(screen.queryByText('null')).not.toBeInTheDocument();
     expect(screen.queryByText('undefined')).not.toBeInTheDocument();
   });
@@ -68,13 +68,13 @@ describe('dashboard', () => {
       'GET /api/v1/alerts': () => jsonResponse([]),
     });
 
-    await screen.findByRole('img', { name: /events per day/i });
+    await screen.findByRole('group', { name: /Activity by day/ });
     await user.click(screen.getAllByRole('button', { name: 'View as table' })[0]);
 
     const table = screen.getByRole('table', { name: 'Events per day by risk level' });
     expect(within(table).getByText('Critical')).toBeInTheDocument();
     expect(within(table).getAllByRole('row')).toHaveLength(8);
-    expect(screen.queryByRole('img', { name: /events per day/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: /Activity by day/ })).not.toBeInTheDocument();
   });
 
   it('a quiet window shows the empty states, never a broken chart', async () => {
@@ -84,9 +84,8 @@ describe('dashboard', () => {
     });
 
     expect(await screen.findByText('Nothing arrived in this window')).toBeInTheDocument();
-    expect(screen.getByText('No events in this window')).toBeInTheDocument();
-    // once for the chart, once for the recent-alerts card
-    expect(screen.getAllByText('No alerts in this window', { selector: '.empty-title' })).toHaveLength(2);
+    expect(screen.getAllByText('No events in this window')[0]).toBeInTheDocument();
+    expect(screen.getAllByText('No alerts in this window', { selector: '.empty-title' })).toHaveLength(1);
     expect(screen.queryByRole('img')).not.toBeInTheDocument();
   });
 
@@ -101,6 +100,25 @@ describe('dashboard', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('window is longer than 366 days');
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(await screen.findByText('1,284')).toBeInTheDocument();
+  });
+
+  it('drops customer filters when the operator returns to their dashboard', async () => {
+    const user = userEvent.setup();
+    const requests: (string | undefined)[] = [];
+    renderApp('/audit-log?userId=customer-filter&range=30d', {
+      'GET /api/v1/me': (_url, init) => jsonResponse({ ...OPERATOR, actingAs: headersOf(init)['x-acting-customer-id'] ?? null }),
+      'GET /api/v1/audit-logs': (_url, init) => {
+        requests.push(headersOf(init)['x-acting-customer-id']);
+        return jsonResponse([]);
+      },
+      'GET /api/v1/stats': () => jsonResponse(STATS),
+      'GET /api/v1/alerts': () => jsonResponse([]),
+    }, { me: OPERATOR, actingAs: 'resistance' });
+
+    await screen.findByText('No events match these filters');
+    await user.click(screen.getByRole('button', { name: 'Back to my view' }));
+    await screen.findByRole('heading', { name: 'Dashboard' });
+    expect(requests).toEqual(['resistance']);
   });
 
   it('an operator acting as a customer sees the banner and every request carries the header', async () => {

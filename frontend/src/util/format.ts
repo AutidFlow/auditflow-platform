@@ -59,6 +59,7 @@ export function deltaText(current: number, previous: number): string | null {
 /** AUTH_EVENT -> "Auth event"; LOGIN_FAILURE -> "Login failure". */
 export function humanize(value: string | null | undefined): string {
   if (!value) return '—';
+  if (value === 'API_CALL') return 'API call';
   const lower = value.toLowerCase().replace(/_/g, ' ');
   return lower.charAt(0).toUpperCase() + lower.slice(1);
 }

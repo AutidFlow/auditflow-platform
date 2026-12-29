@@ -1,10 +1,10 @@
 package com.auditflow.ingestion;
 
 import com.auditflow.common.health.KafkaClusterHealthIndicator;
+import com.auditflow.common.kafka.KafkaConnection;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
-import org.springframework.kafka.core.KafkaAdmin;
 
 import java.time.Duration;
 
@@ -13,7 +13,7 @@ import java.time.Duration;
  * {@code kafkaClusterHealthIndicator} is {@code kafkaCluster} in
  * {@code management.endpoint.health.group.readiness.include}.
  *
- * <p>Built from {@code auditKafkaAdmin}'s properties so the probe reaches
+ * <p>Built from {@link KafkaConnection}'s properties so the probe reaches
  * the broker exactly as the producer does - same bootstrap servers, same
  * MSK IAM settings under the {@code aws} profile. No listeners here
  * (ingestion only produces), so no listener indicator.
@@ -23,8 +23,8 @@ public class HealthConfig {
 
     @Bean(destroyMethod = "close")
     public KafkaClusterHealthIndicator kafkaClusterHealthIndicator(
-            KafkaAdmin auditKafkaAdmin,
+            KafkaConnection kafka,
             @Value("${audit.health.kafka-timeout:3s}") Duration timeout) {
-        return new KafkaClusterHealthIndicator(auditKafkaAdmin.getConfigurationProperties(), timeout);
+        return new KafkaClusterHealthIndicator(kafka.adminProperties(), timeout);
     }
 }

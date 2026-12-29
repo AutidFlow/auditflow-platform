@@ -1,0 +1,68 @@
+# Use only on top of docker-compose.yml and docker/stress/compose.yml.
+# The stress overlay removes service ports, enables registry auth and trusts
+# this project's ephemeral JWKS. Neither internal network has an internet route.
+x-fixture: &fixture
+  image: ${COMPOSE_PROJECT_NAME}-runner
+  user: node
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  mem_limit: 96m
+
+services:
+  loader:
+    image: ${COMPOSE_PROJECT_NAME}-runner
+    build: !override
+      context: docker
+      dockerfile: security/Dockerfile
+    init: true
+    shm_size: 96m
+    working_dir: /gate
+    command: ["node", "fixture.mjs"]
+    environment:
+      HOME: /tmp
+    mem_limit: 480m
+
+  tls-setup:
+    image: eclipse-temurin:17.0.21.1_2-jre-noble@sha256:f6a19c1962bad247c71c7a265ea3bd4798a09791fd09b5b43ef91cca6c70902e
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    mem_limit: 128m
+    volumes: [tls:/tls, keys:/keys]
+    entrypoint: ["/bin/sh", "-s"]
+
+  receivers:
+    <<: *fixture
+    command: ["node", "receivers.mjs"]
+    volumes: [keys:/keys:ro]
+    healthcheck:
+      test: ["CMD", "node", "receivers.mjs", "ready"]
+      interval: 10s
+      start_period: 10s
+      start_interval: 1s
+
+  alerting-service:
+    volumes: [tls:/tls:ro]
+    environment:
+      JAVA_TOOL_OPTIONS: "-Djavax.net.ssl.trustStore=/tls/trust.p12 -Djavax.net.ssl.trustStorePassword=disposable"
+      AUDIT_CONSOLE_URL: https://console.example.invalid
+      ALERT_SLACK_WEBHOOKS: "load-01=https://receivers:8443/load-01,load-02=https://receivers:8443/load-02,load-03=https://receivers:8443/load-03"
+      ALERT_EMAILS: "load-01=load-01@example.invalid,load-02=load-02@example.invalid,load-03=load-03@example.invalid"
+      ALERT_EMAIL_FROM: sender@example.invalid
+      AWS_ENDPOINT_URL: http://receivers:8085
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_EC2_METADATA_DISABLED: "true"
+      AUDIT_ALERTING_COOLDOWN: 0s
+      AUDIT_ALERTING_DELIVERY_POLLINTERVAL: 1s
+      AUDIT_ALERTING_DELIVERY_RETRYWINDOW: 10m
+      AUDIT_ALERTING_DELIVERY_MAXATTEMPTS: "2"
+
+volumes:
+  keys:
+  tls:

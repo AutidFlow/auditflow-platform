@@ -1,4 +1,6 @@
+import { demoBase, isSharedDemo } from '../auth/demo';
 import type {
+  AccessLogEntry,
   AlertDetail,
   AlertFilter,
   AlertRow,
@@ -11,7 +13,9 @@ import type {
   DryRun,
   Me,
   OperatorCustomer,
+  PageFilter,
   PlatformStats,
+  ReportFramework,
   ReportSummary,
   RuleDraft,
   RuleValidation,
@@ -48,14 +52,21 @@ export class UnauthorizedError extends ApiError {
   }
 }
 
-type HeaderProvider = () => Promise<Record<string, string>>;
+type HeaderProvider = (signal: AbortSignal) => Promise<Record<string, string>>;
 
-let authHeaders: HeaderProvider = async () => ({});
+const signedOut: HeaderProvider = async () => { throw new UnauthorizedError(); };
+let authHeaders = signedOut;
+let scope = new AbortController();
 let onUnauthorized: () => void = () => {};
 
 /** The AuthContext installs the provider; tests install their own. */
-export function setAuthHeaders(provider: HeaderProvider): void {
+export function setAuthHeaders(provider: HeaderProvider = signedOut): void {
+  // A retry, a slow token refresh or a report download must never outlive
+  // the customer whose request it was.
+  scope.abort();
+  scope = new AbortController();
   authHeaders = provider;
+  if (provider === signedOut) rateLimitRemaining = null;
 }
 
 /**
@@ -96,7 +107,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 /** Turns a failed response into the matching error; never returns. */
-async function fail(response: Response): Promise<never> {
+async function fail(response: Response, signal: AbortSignal, enforced: boolean): Promise<never> {
   if (response.status === 401) {
     onUnauthorized();
     throw new UnauthorizedError();
@@ -112,38 +123,72 @@ async function fail(response: Response): Promise<never> {
   } catch {
     // non-JSON error body (a proxy, say) - keep the generic message
   }
+  signal.throwIfAborted();
+  // A denied grant can arrive without token renewal, e.g. after revocation.
+  // A failed request to switch synthetic views leaves the local fixture intact.
+  if (enforced && (response.status === 403 || code === 'authority_unavailable')) onUnauthorized();
   throw new ApiError(response.status, code, message, fields);
 }
 
-async function send(path: string, init: RequestInit, accept: string): Promise<Response> {
-  const headers: Record<string, string> = { Accept: accept, ...(await authHeaders()) };
-  if (init.body) headers['Content-Type'] = 'application/json';
-  let response = await fetch(path, { ...init, headers });
-  noteRateLimit(response);
-  if (response.status === 429) {
-    const retryAfter = Number(response.headers.get('Retry-After') ?? '1');
+const privacy: RequestInit = {
+  cache: 'no-store',
+  // Only the isolated demo uses browser-managed HTTP authentication.
+  get credentials(): RequestCredentials { return isSharedDemo() ? 'same-origin' : 'omit'; },
+  redirect: 'error',
+  mode: 'same-origin',
+  referrerPolicy: 'no-referrer',
+};
+
+async function send(path: string, init: RequestInit, accept: string, provide = authHeaders) {
+  const { signal } = scope;
+  const url = demoBase() + path;
+  async function authorize() {
+    signal.throwIfAborted();
+    try {
+      return await provide(signal);
+    } catch (error) {
+      if (!signal.aborted && error instanceof UnauthorizedError) onUnauthorized();
+      throw error;
+    }
+  }
+  async function attempt() {
+    // A silent renewal can change identity during Retry-After without
+    // replacing the provider. Authorize each attempt in the original scope.
+    const credentials = await authorize();
+    signal.throwIfAborted();
+    const headers: Record<string, string> = { Accept: accept, ...credentials };
+    if (init.body) headers['Content-Type'] = 'application/json';
+    const response = await fetch(url, { ...privacy, ...init, headers, signal });
+    signal.throwIfAborted();
+    noteRateLimit(response);
+    return { response, enforced: !!credentials.Authorization };
+  }
+  let result = await attempt();
+  if (result.response.status === 429) {
+    const retryAfter = Number(result.response.headers.get('Retry-After') ?? '1');
     const wait = Math.min(Number.isFinite(retryAfter) ? retryAfter * 1000 : 1000, MAX_RETRY_WAIT_MS);
     await sleep(wait);
-    response = await fetch(path, { ...init, headers });
-    noteRateLimit(response);
+    result = await attempt();
   }
-  return response;
+  signal.throwIfAborted();
+  const { response, enforced } = result;
+  if (!response.ok) await fail(response, signal, enforced);
+  // A body can finish after silent renewal, before the next poll. Ask the
+  // installed provider to verify any replacement token in the original view.
+  // A candidate /me has its own token checks in AuthContext.verifyView.
+  async function confirmScope() {
+    signal.throwIfAborted();
+    if (enforced && provide === authHeaders) await authorize();
+    signal.throwIfAborted();
+  }
+  return { response, confirmScope };
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await send(path, init, 'application/json');
-  if (!response.ok) await fail(response);
-  if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
-}
-
-/** A text/plain download: the body and the filename the server suggested. */
-export async function requestText(path: string): Promise<{ text: string; filename: string | null }> {
-  const response = await send(path, {}, 'text/plain, application/json');
-  if (!response.ok) await fail(response);
-  const disposition = response.headers.get('Content-Disposition') ?? '';
-  const match = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i);
-  return { text: await response.text(), filename: match ? decodeURIComponent(match[1]) : null };
+async function request<T>(path: string, init: RequestInit = {}, provide?: HeaderProvider): Promise<T> {
+  const { response, confirmScope } = await send(path, init, 'application/json', provide);
+  const body = response.status === 204 ? undefined : await response.json();
+  await confirmScope();
+  return body as T;
 }
 
 function json(method: 'POST' | 'PUT', body: unknown): RequestInit {
@@ -165,13 +210,17 @@ export function query(params: Record<string, string | number | boolean | undefin
 
 /** Public; read before anyone is signed in, so no auth headers. */
 export async function fetchConfig(): Promise<ConsoleConfig> {
-  const response = await fetch('/config.json', { headers: { Accept: 'application/json' } });
-  if (!response.ok) throw new ApiError(response.status, 'config', 'The console configuration could not be loaded.');
-  return response.json() as Promise<ConsoleConfig>;
+  const response = await fetch('/config.json', { ...privacy, headers: { Accept: 'application/json' } });
+  const config = response.ok ? await response.json() : null;
+  if (typeof config?.authEnabled !== 'boolean') {
+    throw new ApiError(response.status, 'config', 'The console configuration could not be loaded.');
+  }
+  return config;
 }
 
-export function fetchMe(): Promise<Me> {
-  return request('/api/v1/me');
+/** Check a proposed sign-in or scope before installing it for all calls. */
+export function fetchMe(provide?: HeaderProvider): Promise<Me> {
+  return request('/api/v1/me', {}, provide);
 }
 
 // --- dashboard ----------------------------------------------------------
@@ -188,6 +237,10 @@ export function fetchAuditLogs(filter: AuditLogFilter = {}): Promise<AuditLogRow
 
 export function fetchAuditLog(eventId: string): Promise<AuditLogDetail> {
   return request(`/api/v1/audit-logs/${encodeURIComponent(eventId)}`);
+}
+
+export function fetchAccessLog(filter: PageFilter = {}): Promise<AccessLogEntry[]> {
+  return request(`/api/v1/access-log${query({ ...filter })}`);
 }
 
 // --- alerts -------------------------------------------------------------
@@ -232,7 +285,7 @@ export function dryRunRule(draft: RuleDraft, from: string, to: string): Promise<
 
 // --- reports ------------------------------------------------------------
 
-export function fetchFrameworks(): Promise<string[]> {
+export function fetchFrameworks(): Promise<ReportFramework[]> {
   return request('/api/v1/reports');
 }
 
@@ -240,12 +293,28 @@ export function fetchReportSummary(framework: string, from: string, to: string):
   return request(`/api/v1/reports/${encodeURIComponent(framework)}/summary${query({ from, to })}`);
 }
 
-export function reportUrl(framework: string, from: string, to: string): string {
-  return `/api/v1/reports/${encodeURIComponent(framework)}${query({ from, to })}`;
-}
-
-export function fetchReport(framework: string, from: string, to: string): Promise<{ text: string; filename: string | null }> {
-  return requestText(reportUrl(framework, from, to));
+/** Use a browser-managed Blob instead of duplicating every event as a JS string. */
+export async function downloadReport(framework: string, from: string, to: string, format: 'csv' | 'text' = 'text'): Promise<void> {
+  const path = `/api/v1/reports/${encodeURIComponent(framework)}${query({ from, to, format })}`;
+  const type = format === 'csv' ? 'text/csv' : 'text/plain';
+  const { response, confirmScope } = await send(path, {}, `${type}, application/json`);
+  if (response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== type) {
+    throw new ApiError(response.status, 'report', 'The gateway returned an unexpected report format.');
+  }
+  const blob = await response.blob();
+  await confirmScope();
+  const disposition = response.headers.get('Content-Disposition') ?? '';
+  const filename = disposition.match(/filename="?([\w.-]+\.(?:txt|csv))"?(?:;|$)/i)?.[1];
+  const ext = format === 'csv' ? '.csv' : '.txt';
+  const link = document.createElement('a');
+  const revoke = URL.revokeObjectURL.bind(URL);
+  link.download = filename?.endsWith(ext) ? filename : `auditflow-report${ext}`;
+  link.href = URL.createObjectURL(blob);
+  try {
+    link.click();
+  } finally {
+    setTimeout(() => revoke(link.href), 1000);
+  }
 }
 
 // --- operator -----------------------------------------------------------

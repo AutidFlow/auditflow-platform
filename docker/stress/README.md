@@ -1,0 +1,442 @@
+# Local multi-customer stress test
+
+Run from the repository root with Bash, a local Docker engine and modern
+Docker Compose supporting `!reset` and `--wait`. Git Bash works on Windows.
+The default run writes several GB including Kafka logs, database indexes,
+evidence and temporary verification tables. Leave additional free space for
+the build. On a 4 GB Docker engine, run the workload separately from
+builds and the full development demo to avoid timeouts.
+
+| Run from Bash | Customers | Unique events | Extra replays |
+| --- | ---: | ---: | ---: |
+| `bash docker/stress/run.sh --10m-100` | 100 | 10,000,000 | 50,000 |
+| `bash docker/stress/run.sh --10m` | 32 | 10,000,000 | 16,000 |
+| `bash docker/stress/run.sh` | 16 | 2,375,016 | 8,000 |
+| `PER_TENANT=53000 bash docker/stress/run.sh` | 16 | 1,007,016 | 8,000 |
+| `TENANTS=16 PER_TENANT=52630 EXTRA_EVENTS=14 bash docker/stress/run.sh` | 16 | 1,000,000 | 8,000 |
+| `TENANTS=16 PER_TENANT=50000 EXTRA_EVENTS=0 bash docker/stress/run.sh` | 16 | 950,016 | 8,000 |
+| `PER_TENANT=500 bash docker/stress/run.sh` | 16 | 9,516 | 8,000 |
+
+The last command skips the expensive 50,000-candidate preview bursts.
+The live read lasts a minute even on the smallest run. For custom sizes,
+set `TENANTS` to 16–100, `PER_TENANT` to 500–500,000 and `EXTRA_EVENTS`
+to 0–42. The `--10m` preset uses 32, 285713 and 13 respectively.
+The `--10m-100` preset uses 100, 97086 and 42. Customer IDs run from
+`load-01` through `load-100`. In particular, `load-10` and `load-100`
+have distinct credentials, alert rules and evidence folders.
+
+[run.sh](run.sh) creates a fresh Compose project, runs the checks and
+removes its test volumes on exit. Build dependencies may require downloads.
+At runtime both Docker networks are internal. There are no published ports.
+No application connects to AWS, a hosted identity provider, SMTP or Slack.
+The test profile accepts the loader's local key endpoint. The loader's
+private key and database-issued synthetic source credentials stay on its
+private tmpfs. No production credentials are used. The default ingestion
+profile checks the primary registry. Never attach this overlay to a shared
+environment.
+
+## Canonical publication and alert evidence
+
+The 950,016-event run is the smallest 16-customer run that exercises both
+preview bursts. Expect 958,016 raw Kafka records, 950,016 acknowledged
+event references, 950,016 enriched records, 9,516 alerts and 950,016 SOC 2
+rows. The extra 8,000 raw records are deliberate retries. This run injects
+no worker failures. Any extra publication claim, duplicate enriched record,
+conflict, retired identity or successful delivery fails verification.
+
+Use the [migration sequence](../../docs/DATABASE.md#canonical-event-upgrade)
+and [publication guide](../../docs/PUBLICATION.md) for recovery procedures.
+This disposable workload always starts with empty storage. It checks the
+normal path with no approved destinations. Separate interruption and
+receiver tests cover physical retransmission and successful notifications.
+
+## What the test checks
+
+1. [Configure](compose.yml) enforced gateway authentication. Run the
+   dedicated migration and login jobs. Seed current grants, enrollment
+   records and one export rule per customer in an empty database. Start the alert
+   consumer before the service that declares its topic. Require assignment of
+   all 24 intake partitions and six enriched partitions before writing.
+   [Check withdrawal](security.mjs) with the same token before and after
+   the primary commit. Require the withdrawn user and source to lose access
+   while an independent user keeps access. Reject raw logs and source mismatches.
+2. [Send](write.mjs) one concurrent HTTP stream per customer in batches of
+   up to 500. The first customer sends four times the ordinary volume plus
+   `EXTRA_EVENTS`. Everyone reuses IDs like `evt-0` and gets one private ID.
+   The total is `(TENANTS + 3) * PER_TENANT + EXTRA_EVENTS + TENANTS`.
+   Replay the first 500 per customer. Require 403 with a generic message
+   on a mixed batch for every ordered pair. A valid first event in such a
+   batch must stay out of Kafka, the database and evidence. Respect
+   Retry-After with jitter and a two-minute limit per batch. Count
+   consecutive retries separately for each customer.
+3. [Read](read.mjs) through the signed gateway during ingestion. After the
+   pipeline drains, check every ordered pair using private events, alerts,
+   rules and foreign paging cursors. Verify ownership first so a missing
+   fixture cannot pass as an access denial. Sign read and pair checks as
+   Auditors, preview and export as Analysts, and try changing and deleting
+   another customer's rule as an Admin. Verify that dev headers cannot
+   elevate a signed Auditor. Check operator reasons and customer-visible
+   access records. Deny exports and edits when an Admin with operator access
+   acts as another customer. Verify source IDs in event and alert details
+   and run a preview filtered by source. Compare every alert's verified
+   key and digest with its [committed event](references.sql). Compare the
+   private alert detail with the list, event and context. Stream every SOC 2
+   CSV and require every ID once with the expected source. Hash each ordered
+   group of event IDs, keys and line digests sharing a timestamp and require
+   the corresponding PostgreSQL digest. Only the loader's private tmpfs
+   holds these expectations.
+   Above 40 customers, ten separate Docker clients split the caller roster.
+   Each client checks every other customer for each caller it owns. Each
+   stays under the gateway's 20 requests/s per IP and receives only its
+   own synthetic caller tokens via stdin. For runs of at least ten million
+   events with more than 40 customers, start an additional sweep once a
+   quarter of the events and every private alert are visible. Check the
+   targets as their owners first. Fail if the live sweep never starts.
+4. [Overload previews](pressure.mjs) with every customer and then eight
+   requests from one customer. Verify the reason for 429, stable sample order,
+   the 50,000-event cutoff and recovery after each burst. Use groups of
+   at most 40 customers to stay within the IP burst allowance. Admission
+   counts depend on overlap.
+5. [Read each evidence object](evidence.mjs) from a read-only volume. Check
+   tenant markers, redacted queries, UTC dates, content hashes and replays.
+   [Reconcile](verify.sql) every database pointer and line digest, all dashboard
+   buckets, publication receipts in source order, alert links and rule owners.
+   Attempt a mismatched reference inside a rolled-back transaction. A replay
+   may reuse the exact object or repeat a line in it. A different object
+   must have an `event_replays` entry pointing to its canonical reference.
+   Every pointer must resolve, and unaccounted evidence fails the run.
+   The database must contain exactly one event per customer and ID.
+6. Fail if sampled intake lag exceeds 48,000 or the sampler yields no
+   positive measurement on a run of 950,016 events or more. Wait for all
+   publication acknowledgements and terminal alert outcomes before checking
+   final consumer lag and dead-letter records. Both must be zero. Check for restarts
+   and out-of-memory kills. The runner exits nonzero on failed checks.
+   Keep the terminal output for timing and latency percentiles. The runner
+   removes its containers and volumes by default. For diagnosis only,
+   `KEEP_ON_FAILURE=1` retains a failed test's isolated project. Remove
+   only that project's resources after investigation.
+
+## Interpreting the measurements
+
+- The loader measures time until Kafka acknowledges successful batches.
+  Percentiles include server-side waits. Rejected attempts and client sleeps
+  affect the total duration. The two-second wait protects the broker at the
+  cost of higher latency when many customers share one partition.
+- The progress lines compare unique receipts with committed dashboard
+  totals. The loader snapshots receipts every second and Postgres is queried
+  slightly later. The reported gap is an estimate clamped at zero.
+  Each sample also reports committed events waiting for publication.
+  Their raw consumer offsets can already have advanced.
+- The ingestion service samples broker offsets independently. Its
+  `peakTotal` includes replays and observes only the raw topic. Final
+  verification requires zero lag on both topics across all 30 assigned
+  partitions. Only canonical events reach the enriched topic. An unused
+  partition can have no commit only when its end offset is zero.
+- The storage span measures the interval between the first and last
+  `recorded_at` timestamps in Postgres. It excludes startup and subsequent
+  evidence, signed read and export checks.
+- Kafka routes by customer. As lightly loaded partitions drain, fewer workers
+  can contribute. A large customer's final batches still face the configured
+  per-customer quota. Expect overall throughput to drop toward the end.
+
+## Historical runs before canonical publication
+
+The measurements below predate V16 and V17. The earlier pipeline published
+replays to the enriched topic and recorded no durable publication receipts
+or alert evidence snapshots. Those counts describe earlier builds only.
+
+### Customer role checks, 26 December 2026 UTC
+
+The one-million-event run above exercised the signed customer roles. The
+first attempt timed out during concurrent development and test activity.
+The rerun used a fresh project with the private demo services paused
+except for Postgres. It kept the same timeouts and assertions.
+
+- All 1,008,000 Kafka records reached enrichment. Both consumer groups
+  drained, with no dead-letter records. The measured enrichment backlog
+  peaked at 26,000. Storage contained 1,000,000 events and 10,027 alerts.
+- During intake, 930 read checks included 154 expected denials. After
+  intake, 1,560 requests included 994 expected denials. Neither phase
+  retried. All 240 directed customer pairs passed. The Analyst CSV files
+  reconciled exactly 1,000,000 rows. No foreign customer markers were
+  detected in the checked responses, exports or stored evidence.
+- Four of 16 simultaneous Analyst previews completed across customers.
+  One of eight completed in the single-customer burst. Others received
+  the expected 429 responses. Both recovery checks passed.
+
+### Ten million events for 100 customers, 25 December 2026
+
+The same throughput settings used for the 16-customer repeat handled
+100 simultaneous synthetic senders. They reused event IDs and timestamps.
+The largest sender produced 388,387 unique events. Each of the others
+produced 97,087. Docker exposed no ports on this test stack. The local
+demo kept receiving its own events in a separate project.
+
+| Measurement | 100 customers |
+| --- | ---: |
+| Accepted events / replays | 10,000,000 / 50,000 |
+| Successful batches / HTTP 429 / HTTP 503 | 20,282 / 33,823 / 113 |
+| Time to acknowledge / unique events per second | 904.704 s / 11,053 |
+| Batch p50 / p95 / p99 in ms | 582 / 1,857 / 2,003 |
+| Time from first to last row in Postgres | **903.386 s** |
+| Largest sampled intake lag / final lag in both groups | 48,000 / 0 |
+| Largest observed gap between receipts and rows | 46,000 |
+| Raw / enriched records | 10,050,000 / 10,050,000 |
+| Dead-letter records | 0 |
+| Alerts recorded / suppressed | 100,113 / 99,846 |
+| Evidence files / lines checked | 19,318 / 10,033,500 |
+| SOC 2 rows / uncompressed bytes | 10,000,000 / 2,766,046,171 |
+| Mixed-customer batches refused | 9,900 of 9,900 |
+
+**Retry cost.** The intake response counts above cover valid batches
+including replays. The server also returned ten temporary 503 responses
+during mixed-write checks. All 123 reported that the request capacity
+was full. No retry reported a failed Kafka write. Every mixed batch
+ultimately returned 403. The longest consecutive refusal streak on one
+batch was 66. The median customer saw a worst streak of 20. The queue
+gives admitted waiters a turn, but a request refused before joining it
+must compete again. The first customer finished at 146.1 seconds and the
+last at 904.7 seconds. The busiest partition took 780,696 records and
+the lightest took 97,587. Watch client retry age as well as broker lag.
+
+**Isolation during writes.** The first minute included 912 signed and
+anonymous checks, with 137 expected denials. A separate live sweep
+verified each owner's private event, alert and rule, then checked all
+9,900 ordered pairs while events were still arriving. The ten readers
+made 39,600 requests without a retry. All 29,700 foreign object reads
+returned 404 and all 9,900 foreign cursors returned empty pages.
+The runner now launches that extra sweep automatically.
+
+**After intake.** The same 39,600 checks passed a second time without
+retries. Each customer's signed report included every expected event
+exactly once. The 100 owner checks covered 100,113 alerts, rule edits,
+operator access and dashboard totals. The owner and report phases each
+retried one request. The evidence files contained 10,000,000 unique
+events and 33,500 replayed lines. The remaining 16,500 replays reused
+existing evidence. Both Kafka topics counted all 50,000 replays.
+The database checks reported zero violations across all 107 counts,
+including the customer-by-customer digest and file comparisons. All
+eight services stayed up with no restarts or out-of-memory kills.
+
+**Preview overload.** Three successive bursts of 34, 33 and 33 callers
+from distinct customers admitted four requests apiece and returned 429
+to the remaining 88. A burst of eight for one customer admitted one
+request. Each accepted request scanned 50,000 candidates, returned the
+expected five samples and reported truncation. A fresh request succeeded
+after each burst.
+
+### Getting below 252 seconds on 25 December 2026
+
+The matched workload kept the same 16 customers, 2,375,016 unique events,
+8,000 retries of already accepted events, 500-event HTTP batches, 23,766
+expected alerts and the original ID collisions. Each run started with an
+empty database and broker. The [interactive timeline](../../docs/auditflow.html#load)
+uses [aggregate counts](../../docs/stress-samples.json) from verified runs.
+
+| Measurement | Prior run | Partition trial | Throughput profile |
+| --- | ---: | ---: | ---: |
+| Intake partitions / workers | 6 / 6 | 24 / 8 | 24 / 8 |
+| Backlog target per partition | 8,000 | 2,000 | 2,000 |
+| Delay between offset checks | 250 ms | 100 ms | 100 ms |
+| Maximum events per consumer poll | 500 | 500 | 1,000 |
+| Sustained limit per customer per second | 2,000 | 2,000 | 6,000 |
+| First to last row in Postgres | 319.775 s | 324.631 s | **233.660 s** |
+| Time to acknowledge | 319.7 s | 325.7 s | 235.3 s |
+| Largest sampled intake lag | 47,953 | 26,000 | 26,000 |
+| Largest sampled gap between receipts and storage | 37,190 | 21,546 | 19,165 |
+| Batch p50 / p95 / p99 in ms | 259 / 802 / 1,546 | 217 / 1,330 / 1,865 | 205 / 1,406 / 1,925 |
+| HTTP 429 / HTTP 5xx at intake | 183 / 0 | 291 / 0 | 242 / 0 |
+
+Redistributing work alone missed the target. With 24 partitions the
+largest customer shared its partition with one other customer, down from
+five. The 2,000/s quota still limited progress while other workers were
+idle. The final trial raised the sustained limit for every customer in the
+[throughput overlay](../throughput.yml) and let enrichment write larger
+batches. The burst allowance stayed at 20,000. Keep the base configuration
+where the original rate is a contractual limit. Both settings were changed
+together, so this comparison cannot assign a speedup to either alone.
+
+The last customer finished 51.2 seconds after the other 15. Time to store
+the full workload fell by 86.115 seconds. The p95 acknowledgement took
+604 ms longer than before. Both new trials passed the 240 directed pairs,
+every signed export, the evidence checks and the final zero-lag checks.
+The 233.660-second trial checked 3,780 evidence files, all 2,383,016 lines
+and 657,664,993 uncompressed CSV bytes. The local demo ran alongside these
+tests. The first trial's verification overlapped the next run's startup.
+Timings are observations from this machine, not a production guarantee.
+
+### Ten million events on 24 December 2026
+
+[Explore the timeline](../../docs/auditflow.html#load) or inspect the
+[aggregate samples](../../docs/stress-samples.json). The chart uses paired
+readings of receipts and stored rows. At 65 seconds the loader had
+1,144,532 unique receipts and Postgres had 1,113,032 rows. The largest
+observed difference was 47,500 at 149 and 162 seconds. The broker's
+independent peak reading was 48,343 records across six intake partitions.
+Both consumer groups caught up. There were no failed records in either
+dead-letter topic.
+
+| Measurement | 32 customers |
+| --- | ---: |
+| Unique events / replays | 10,000,000 / 16,000 |
+| Largest customer / each other customer | 1,142,866 / 285,714 |
+| Accepted batches / HTTP 429 / HTTP 5xx | 20,082 / 2,046 / 0 |
+| Longest sequence of throttled attempts on one batch | 3 |
+| Time to acknowledge / unique events per second | 1,220.9 s / 8,191 |
+| Successful batch latency p50 / p95 / p99 | 762 / 1,537 / 2,004 ms |
+| Time between first and last event stored | 1,220.2 s |
+| Kafka input / enriched messages | 10,016,000 / 10,016,000 |
+| Alerts recorded / notifications suppressed | 100,059 / 99,975 |
+| Evidence objects / lines checked | 31,147 / 10,015,994 |
+| SOC 2 rows / uncompressed bytes | 10,000,000 / 2,813,080,555 |
+| Final gateway requests / expected denials / retries | 5,316 / 3,362 / 0 |
+
+**Customer boundaries.** Four live read passes made 3,400 requests, with
+552 expected denials. The loader first tried 32 mixed batches. A separate
+`node write.mjs pairs` pass in the loader exercised all 992 ordered pairs
+while intake was still active. Each returned 403 with a generic error.
+The full pair check now runs automatically. No rejected event reached
+storage. The evidence scan found every unique event, plus 15,994 extra
+copies. Six replayed lines reused content-addressed evidence. The Kafka
+offsets counted all 16,000 replays. The 84 alerts marked sent used local
+logging. No webhook or mail server was configured.
+
+All 992 directed read checks passed for events, alerts, rules and foreign
+paging cursors. Every database reference and digest matched the evidence
+for its own customer. No unexpected cross-customer data appeared in the
+signed responses or exports. All eight containers stayed up without a
+restart or memory kill. Four of 32 simultaneous previews completed across
+customers and one of eight completed for a single customer. The others
+returned the expected 429. Both follow-up requests succeeded.
+
+**Where the time went.** The busiest partition received 3,433,078
+messages, six times the load on either of the quietest two. The first
+31 customers finished in 807.5 seconds. The largest then ran alone at its
+2,000-event/s limit for almost seven minutes. Bounded waiting moves some
+of the delay to the sender. A client must retain unacknowledged batches
+and retry with stable IDs. These numbers describe one local broker and
+one instance per service on Docker Desktop with eight CPUs and 8 GiB of
+memory. The demo and parts of the Maven suite also ran on this machine.
+
+**What changed.** An initial attempt stopped after a customer on the
+busiest partition received 30 consecutive refusals. It is excluded from
+the results. Ingestion now gives waiting customers a turn in arrival order
+on each partition. The loader uses a two-minute retry deadline per batch.
+Compose runs one enrichment worker per partition, the evidence writers
+share serialization within a batch, and V8 groups counter updates by hour
+before expanding controls. The customer routing key, quotas and write
+order are unchanged. See [queue controls](../../docs/SECURITY.md#manage-a-growing-queue).
+
+### Repeat with the original 16 customers
+
+The 10-million run used the partition queue, six enrichment workers,
+shared evidence and V8. While it ran, testing exposed an overlap between
+offset sampling and a publish still awaiting acknowledgement. The final
+build holds that reservation until a sample starts after the send finishes.
+It also accounts for expired Kafka offsets and bounds the request memory
+used by waiting batches. This repeat used that build, the original
+2,375,016 unique events and 8,000 replays. It also included all 240 mixed
+write checks. Background activity and request timing differed.
+
+| Measurement | Original | Final build |
+| --- | ---: | ---: |
+| Unique receipts around the first minute | 2,010,516 | 1,200,516 |
+| Stored at about 65 s | 630,014 | 1,193,016 |
+| Estimated gap at that point | 1,380,502 | 7,500 |
+| Largest paired gap observed during the run | Unmeasured | 37,190 |
+| Largest sampled Kafka lag across intake partitions | Unmeasured | 47,953 |
+| Intake duration | 241.9 s | 319.7 s |
+| Time between first and last event stored | 252.3 s | 319.8 s |
+| Successful batch latency p50 / p95 / p99 | 16 / 168 / 285 ms | 259 / 802 / 1,546 ms |
+| Unique receipts per second | 9,818 | 7,429 |
+| HTTP 429 / HTTP 5xx during intake | 835 / 0 | 183 / 0 |
+| Alerts recorded | 23,766 | 23,766 |
+
+The original 1.38 million was a rough estimate from readings several
+seconds apart. The repeat paired readings more closely. Neither gap is a
+broker offset. At about 65 seconds, Postgres had committed 563,002 more
+events. Completing the workload took longer. The busiest partition still
+carried 47.3% of the messages, and the largest customer shared the queue
+with five others before spending the last 176 seconds sending alone.
+
+All 240 ordered pairs passed the mixed write and foreign read checks.
+The final signed pass made 1,537 requests with 914 expected denials and
+no retries. All 2,375,016 CSV rows and 8,447 evidence files reconciled.
+Both Kafka groups reached zero lag with 2,383,016 messages on each
+topic, including replays. There were no dead letters, restarts or
+unexpected customer markers.
+
+### Earlier baseline on 24 December 2026
+
+Two complete runs verified 3,382,032 synthetic events and 33,852 alerts.
+All 240 customer pairs passed. We found zero unauthorized cross-customer
+responses, missing events, duplicate alert rows or mismatched evidence
+references. Both pipelines drained with no dead-letter records.
+
+Local Docker Desktop had eight CPUs and 8 GiB of memory. One instance of
+each service ran with the repository's default capacity limits. The local
+demo also ran during testing. Maven integration tests overlapped the repeat
+run. The two workloads and background activity differed, so the timings
+describe each run individually.
+
+| Metric | Large run | Cold start with fixes |
+| --- | ---: | ---: |
+| Unique events / intentional replays | 2,375,016 / 8,000 | 1,007,016 / 8,000 |
+| Events for the largest customer | 500,001 | 212,001 |
+| Successful batches / HTTP 429 / HTTP 5xx | 4,782 / 835 / 0 | 2,046 / 162 / 0 |
+| Time to acknowledge / unique events per second | 241.9 s / 9,818 | 98.3 s / 10,240 |
+| Successful batch latency p50 / p95 / p99 | 16 / 168 / 285 ms | 70 / 267 / 515 ms |
+| Time between first and last event stored | 252.3 s | 126.8 s |
+| Alerts recorded | 23,766 | 10,086 |
+| SOC 2 rows / uncompressed bytes | 2,375,016 / 657,664,993 | 1,007,016 / 278,534,674 |
+| Evidence files / lines checked | 7,677 / 2,383,016 | 3,849 / 1,014,930 |
+| Dead-letter records | 0 | 0 |
+
+The cold-start repeat acknowledged all 8,000 replays. The evidence volume
+had 7,914 additional copies of event lines. Content-addressed objects can
+be reused when the entire batch is identical. Every unique ID was present.
+The final signed read made 1,480 requests with 914 expected denials. Coverage
+expanded on the repeat to include all 240 foreign alert lookups and 96
+attempts to edit or delete a different customer's rule.
+
+**The backlog was the first limit.** Ingestion acknowledged 2,010,516
+unique events in roughly a minute. Around 65 seconds, Postgres held 630,014.
+One of six partitions carried 47.3% of the messages. The larger customer
+took 242 seconds to submit its events, while the other 15 finished in about
+54 seconds. The per-customer limit is 2,000 events/s after a burst of
+20,000. Acknowledgement means Kafka accepted a batch. Watch consumer lag,
+assignment and time to visibility before raising intake quotas.
+
+**The gateway limited expensive queries.** Four of 16 simultaneous previews
+completed across customers, then one of eight for a single customer. The
+rest returned 429 and a fresh preview succeeded after each burst. A preview
+with 50,001 events sharing timestamps at the cutoff initially claimed one
+more event than it evaluated. Stable ordering and a corrected count fixed it.
+
+**The large run also exercised a V6 to V7 upgrade.** The old database accepted
+an alert linked to a different customer's rule in a rolled-back test. No
+unauthorized API read succeeded. V7 rejected the same insert
+on the populated database. The post-upgrade signed read made 1,217 requests
+with 594 expected denials. See [upgrade checks](../../docs/SECURITY.md#check-ownership-before-upgrading-to-v7).
+
+**A separate cold start exposed a delay.** Kafka created the enriched topic
+with a single partition before enrichment declared six. Only 4,776 of 10,086
+alerts were visible even though the assigned partition showed zero lag.
+The other five partitions joined at the five-minute metadata refresh and all
+10,086 alerts arrived. Editing the runner during that diagnostic run
+interrupted its final checks. Its events are excluded from the fully checked
+totals. Consumer auto-creation and local broker auto-creation are now off.
+Starting the subscriber first on the corrected stack gave it all six
+partitions before intake. All 16 customers had alerts within the first
+minute. The first and last alerts were 126.7 seconds apart.
+
+## Boundaries
+
+This workload exercises the authenticated HTTP ingestion path, Kafka, the
+Postgres application schema, the S3-compatible volume and signed gateway
+routes. It does not certify isolation for every input or deployment. Cloud
+permissions, real notification destinations, provider configuration,
+multi-replica behavior, external collectors and browser history need separate
+checks. Use a dedicated MySQL instance for each collector customer because
+the general log spans the server. The [interactive guide](../../docs/auditflow.html)
+includes a tour of these checks and their source files.

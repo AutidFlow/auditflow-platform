@@ -16,13 +16,19 @@
     <java.version>17</java.version>
     <maven.compiler.source>17</maven.compiler.source>
     <maven.compiler.target>17</maven.compiler.target>
+    <maven.compiler.parameters>true</maven.compiler.parameters>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-    <spring-boot.version>3.3.2</spring-boot.version>
-    <testcontainers.version>2.0.5</testcontainers.version>
+    <!-- Everything Spring, Kafka, Jackson, Tomcat, Flyway, Testcontainers and
+         JUnit takes its version from this one BOM. Keep it on a line Spring
+         still patches (https://endoflife.date/spring-boot): this service
+         terminates requests carrying other companies' audit data. -->
+    <spring-boot.version>4.1.4</spring-boot.version>
+    <awssdk.version>2.61.7</awssdk.version>
+    <aws-msk-iam-auth.version>2.4.1</aws-msk-iam-auth.version>
     <!-- The console (frontend/) is bundled into the gateway jar by the
          "frontend" profile in services/api-gateway-service/pom.xml. -->
     <frontend-maven-plugin.version>1.15.1</frontend-maven-plugin.version>
-    <node.version>v22.12.0</node.version>
+    <node.version>v22.24.0</node.version>
   </properties>
 
   <modules>
@@ -44,11 +50,16 @@
         <scope>import</scope>
       </dependency>
       <dependency>
-        <groupId>org.testcontainers</groupId>
-        <artifactId>testcontainers-bom</artifactId>
-        <version>${testcontainers.version}</version>
+        <groupId>software.amazon.awssdk</groupId>
+        <artifactId>bom</artifactId>
+        <version>${awssdk.version}</version>
         <type>pom</type>
         <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>software.amazon.msk</groupId>
+        <artifactId>aws-msk-iam-auth</artifactId>
+        <version>${aws-msk-iam-auth.version}</version>
       </dependency>
       <dependency>
         <groupId>com.auditflow</groupId>
@@ -82,14 +93,12 @@
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-surefire-plugin</artifactId>
           <configuration>
-            <systemPropertyVariables>
               <!-- Docker Engine 29+ rejects the older API version docker-java
                    negotiates by default (HTTP 400 on the named pipe), which
                    silently skips the Testcontainers integration tests. Pinning
                    the client API version keeps them running; 1.44 is Engine
                    29's minimum and is supported by Engine 25+. -->
-              <api.version>1.44</api.version>
-            </systemPropertyVariables>
+            <argLine>-Dapi.version=1.44</argLine>
           </configuration>
         </plugin>
       </plugins>

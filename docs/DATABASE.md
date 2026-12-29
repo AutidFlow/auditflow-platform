@@ -1,0 +1,180 @@
+# Database rollout and recovery
+
+## Release order
+
+1. Use PostgreSQL 16 on a dedicated application database. Pause writers and
+   drain the old deployment before cutting over. Preserve a restorable
+   database backup and the collectors' checkpoints. Test the upgrade against
+   a populated copy using synthetic data. Reconcile the checks below before
+   admitting traffic.
+2. Give the schema job a dedicated migration account. It must own the
+   application tables and have permission to create and grant the capability
+   roles. Keep its credentials out of workers, gateway and console. Inspect
+   existing cluster roles and memberships before the first upgrade. Use
+   dedicated logins per database and environment. The group names are
+   cluster-wide.
+3. Run the gateway image once with the entry point
+   `java -cp /app/app.jar com.auditflow.common.schema.Migrate`. Supply
+   `MIGRATION_JDBC_URL`, `MIGRATION_USERNAME` and `MIGRATION_PASSWORD`
+   only to that job. It applies and validates versioned migrations. It
+   neither cleans nor baselines existing databases. Stop on a checksum
+   mismatch, an unversioned schema or any failed migration. Never edit an
+   applied version.
+4. Verify the complete migration history through V18 or later. Check counts
+   by customer, historical alert ownership and snapshots, stored evidence
+   references, prior access receipts and rule history. A pre-enrollment
+   event has no asserted source. Preserve that fact. V13 invalidates prior
+   sessions and requires [post-commit activation](IDENTITY.md) of each
+   verified enabled grant. Confirm that `synthetic_gateway` has no rows
+   in a customer database. Stop if it contains any marker.
+5. Have the trusted database administrator provision a distinct ordinary
+   login that inherits each workload's one group below. No login may own
+   application objects, administer roles, bypass row security, create schema
+   objects or inherit other privileges. Reserve the provisioning operations in
+   [Identity](IDENTITY.md), [Sources](SOURCES.md) and [Delivery](DELIVERY.md)
+   for trusted processes. Complete those steps before admitting requests.
+6. Configure the gateway and workers with their own `AURORA_JDBC_URL`,
+   `AURORA_USERNAME` and `AURORA_PASSWORD`. Configure secure ingestion with
+   the matching `SPRING_DATASOURCE_URL`, `SPRING_DATASOURCE_USERNAME` and
+   `SPRING_DATASOURCE_PASSWORD`. Use the primary for authorization and
+   delivery approvals. Keep TLS verification enabled outside disposable
+   local tests. Use the public schema and a separate trusted database
+   for each environment. The services check their fixed runtime capability,
+   active schema and successful migration history through V18 on each new
+   physical connection and force a first connection before readiness.
+   This includes ingestion's private enrollment pool. Only the owner can
+   read the migration history. The runtime check returns no migration data.
+   Leave Hikari auto-commit enabled. Do not override the connection initialization
+   SQL or validation query. Keep health details and components hidden globally
+   and in every group. The services reject incompatible settings.
+7. Confirm readiness and perform an authorized and a denied operation on
+   every replica. Check a downgrade, source revocation, unavailable
+   authorization store and destination withdrawal. Do not route traffic to
+   mixed generations that disagree about permissions.
+
+| Capability | Runtime authority |
+| --- | --- |
+| `auditflow_gateway` | Membership check, scoped tenant transactions, platform summaries and support receipts |
+| `auditflow_ingestion` | Resolve a presented source credential |
+| `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications and run retention batches |
+| `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references and publication receipts |
+| `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, read limited event fields |
+| `auditflow_guest` | Isolated synthetic snapshot only, pinned customer, no platform functions or rule changes |
+
+The gateway enters `auditflow_tenant` for the lifetime of a customer
+transaction. Do not grant this role directly to application logins.
+Only the schema job owns the security-definer functions. Keep creation
+rights on their search path limited to trusted administrators. Restrict
+application roles to the intended databases at the network and database
+connection layers.
+
+## Canonical event upgrade
+
+Stop all old producers and drain their backlogs before upgrading. V16 keeps
+historical keys and line digests as they are. It creates no new publication
+or source fingerprint for existing records. Only an identical evidence
+digest proves a legacy replay. Quarantine other collisions for review,
+including submissions under an ID with no historical evidence digest.
+
+The event key is the pair `(customer_id, event_id)`. The first committed
+line wins. Within a batch, the earliest occurrence wins. Equality for new
+events includes the pair, authenticated source, user, session, source time
+at full precision, type, resource, action, address, user agent, location,
+redacted query and sorted source tags. It excludes raw input, controls,
+risk, anomaly and the derived `risk.reason` tag. Intake alone stamps
+`arrivalTimestamp` if the source omits `occurredAt`. Two omitted times
+compare equal. The first arrival stays in evidence. Supplying an explicit
+time on a retry changes its meaning. The marker is reserved for evidence
+and comparison.
+
+Live rules and the writer round the event time to the nearest microsecond,
+with exact ties going forward. Previews use this time from `occurred_at`.
+For example, `.123456500Z` becomes `.123457Z` and `.999999999Z` carries into
+the next second. Evidence lines and their UTC day partitions use the full
+timestamp. Existing rows keep their stored times. Older writers let
+PostgreSQL round ties, so replaying a historical line through a live rule
+can differ from its preview by one microsecond at a tie.
+
+The storage transaction appends one ordered publication batch per customer
+with only new lines. Acknowledgement clears the temporary JSONL payload
+and retains ordered IDs, keys, digests and outcomes. New object references
+for equivalent submissions go into `event_replays`. Divergent references
+go into `event_conflicts`. Exact repetitions of a known reference add
+nothing. Neither path changes totals or queues more work.
+
+Provision `auditflow_reconciliation` only for a trusted verifier with a
+dedicated login. Verify its customer authorization before using
+`set_config('auditflow.customer_id', ?, true)` inside a transaction.
+Bind that customer explicitly in queries too. The login can set its own
+session variables, so never hand it to a customer. It can read references
+and outcomes for the selected customer. It cannot read pending payloads.
+
+Retention waits for pending publications. Each purge batch serializes
+briefly with event inserts and moves only the identity, evidence key and
+digests into `retired_events`. These references prevent ID recycling.
+Protect them and the publication, conflict and replay receipts under the
+evidence retention policy. There is no automatic receipt expiry. Review
+unsettled publications before shortening the retention window.
+
+## Alert evidence upgrade
+
+Before V17, stop alert producers and senders. Reconcile pending work and
+record successful channel receipts, attempts and timestamps for comparison.
+V17 adds nullable `evidence_key` and `evidence_sha256` to `alert_history`.
+Existing alerts keep both fields null. The migration never infers an
+evidence link from a later event that happens to have the same ID.
+
+Under the migration's table lock, legacy pending alerts become `FAILED`
+if no channel reported success, `SENT` if all configured channels reported
+success, or `PARTIAL` otherwise. Only their status and retry schedule
+change. Confirm that prior receipts are unchanged, no unverified attempts
+remain pending, and the delivery trigger is enabled before restarting.
+Reconcile uncertain sends with receiver records. A lost receipt does not
+prove that the destination missed the message.
+
+The sender queries `alert_evidence_key` with a customer, event ID and
+line digest. It receives only the matching key. The insert policy repeats
+the check and the runtime cannot update the snapshot. A retained snapshot
+can still identify the original line after event details expire. The
+gateway includes event details only for an exact match of all four fields.
+
+## Upload receipts
+
+Before enabling V18 workloads, require an immutable bucket with exclusive
+conditional creation, checksum verification and no overwrite, delete or
+key reuse during the lifetime of the receipts. Pin the bucket and endpoint
+to that environment. Verify versioning, Object Lock and retention separately.
+Never grant enrichment object reads. Stop on any lapse in these controls.
+
+V18 limits direct event reads by enrichment to customer and event IDs,
+source digest, evidence key and line digest. The writer cannot change a
+publication's ready time. A successful conditional write records its bucket,
+key and whole-object SHA-256 in `evidence_uploads` before event commit.
+Only the reconciliation role can list these receipts by customer. No
+historical reference is backfilled. Compare previous receipts, references
+and counts before restarting. Include the new receipts in backups and
+retention planning. Follow [upload recovery](PUBLICATION.md#interruptions)
+for any occupied key without proof.
+
+## Local Docker
+
+Both local Compose stacks wait for the one-shot `migrate` and
+`local-logins` services. The latter creates disposable synthetic logins
+in its own database. Only this fixture loader adds the corresponding
+`local` or `guest` marker to `synthetic_gateway`. The signed stress and
+security stacks set `AUDITFLOW_SIGNED_FIXTURE` to leave the table empty.
+Never run the synthetic SQL or seed jobs elsewhere. Use a fresh, isolated
+project for each release check. Leave existing volumes intact.
+
+## Stop and recover
+
+If role checks, authorization or reconciliation fail, withhold traffic.
+If the runtime schema check fails, verify the database and search path,
+then run the schema job to completion. Investigate gaps or altered history
+against the backup before restarting. Never insert migration receipts by hand.
+Keep the migration log and sanitized totals. Stop affected collectors and
+preserve their checkpoints. Revoke affected credentials and remove any
+unapproved route. Correct grants or use a reviewed forward migration.
+Retest in isolation. A rollback must use a compatible build that enforces
+these boundaries. Never give workers the migration account or enable a
+synthetic profile to get through a failed rollout.

@@ -1,0 +1,30 @@
+# Overlay only for demo.yml. Only this password gate publishes a port.
+services:
+  gate:
+    build: .
+    user: nginx
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    mem_limit: 96m
+    cpus: 0.5
+    pids_limit: 32
+    ports: ["127.0.0.1:46178:8787"]
+    networks: [web, gateway]
+    environment:
+      GUEST_VERIFIER: ${GUEST_VERIFIER:?Generate a new password verifier}
+    depends_on:
+      api-gateway-service: {condition: service_healthy}
+      demo-seed: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -S -O /dev/null http://127.0.0.1:8787/ 2>&1 | grep -q '401 Unauthorized'"]
+      interval: 30s
+      start_interval: 2s
+      start_period: 15s
+      timeout: 4s
+      retries: 3
+networks:
+  web:
+    driver: bridge

@@ -1,0 +1,128 @@
+# Evidence replay and alert delivery
+
+## Before enabling traffic
+
+Run the schema job through V18 or later before starting the new sender.
+Drain old workers first. Reconcile existing receipts and pending attempts
+after migration. Start enrichment and alerting with separate runtime
+logins. Only the trusted provisioning process may change destination approvals.
+Keep the primary database authoritative. A replica that lags behind revocation
+is unsuitable for this check.
+
+1. Provision rules through the authorized gateway or the separate local demo
+   seed. The sender no longer loads `ALERT_RULES_FILE` on startup. Verify
+   the customer's enabled rules before enabling traffic.
+2. Obtain customer approval for a specific Slack webhook or the complete,
+   ordered list of email recipients. Bind that approval to the customer ID.
+   Keep the authorization record in the restricted provisioning system.
+3. Configure the per-customer entries in `ALERT_SLACK_WEBHOOKS` or
+   `ALERT_EMAILS` through the secret manager. Entries use
+   `customer=destination`, separated by commas. Within a customer's email
+   destination, separate addresses with semicolons. Configure the verified
+   sender in `ALERT_EMAIL_FROM` for email. Set `AUDIT_CONSOLE_URL` to the
+   trusted HTTPS console origin, for example `https://console.example`.
+   Omit credentials, paths, query strings and fragments. Verify that the
+   origin belongs to this deployment before enabling delivery. Only isolated
+   fixtures using the sole `test` profile default to a loopback console.
+   Legacy global destinations are ignored.
+4. Provision one row per approved customer and channel in
+   `alert_destination_approvals`. The primary key is `(customer_id, channel)`.
+   The channel is `slack` or `email`. Compute `destination_sha256` privately
+   as lowercase hexadecimal SHA-256 of the exact UTF-8 destination without
+   a trailing newline. For Slack, trim the configured HTTPS URI without
+   rewriting it. For email, trim each address and join the ordered addresses
+   with a single semicolon. A changed recipient list requires new approval.
+   Send only the fingerprint to the database. Treat fingerprints as sensitive.
+5. Verify one permitted and one denied route per channel with local synthetic
+   fixtures. Check destination, body, customer, notified channels and delivery
+   status. Stop rollout on any unexpected send, missing approval or skipped
+   test. Never use a production endpoint for this check.
+
+## Following an alert to evidence
+
+The listener checks the Kafka customer key and minimizes each event before
+matching rules. For each candidate alert it hashes the sorted UTF-8 evidence
+line, excluding the line break. The database must confirm that digest for
+the same customer and event ID in current or retired evidence. An unrelated
+candidate creates no alert and consumes no cooldown. A replay of the same
+customer, rule and event has the same alert ID. This protection applies
+even when no notification succeeded.
+
+The receipt keeps the object key and line digest through suppression,
+retries, rule deletion and event retention. Notifications carry the existing
+authenticated console link. The object key and digest stay behind sign-in.
+If the exact event is unavailable, a notification omits its details.
+
+Open **Alerts**, select the alert and expand **Evidence file**. Compare the
+object key and SHA-256 with the original JSONL object and line. Confirm the
+customer and event ID inside that line. The file digest covers the complete
+object, including line breaks. The line digest covers one event without its
+line break. The alert confirms a match to a committed reference. It does
+not check subsequent object availability or retention policy.
+
+**Unverified legacy evidence** means the alert predates these checks.
+An event ID alone cannot identify the original evidence. V17 closes
+outstanding attempts on these alerts without sending. Review the
+[upgrade outcomes](DATABASE.md#alert-evidence-upgrade) with the customer.
+
+## Revocation and failure
+
+Delete the approval row and commit to revoke a route. Replacing a fingerprint
+invalidates the old route at the same commit. Each attempt, including a retry,
+checks the primary database for that exact customer, channel and destination.
+The check precedes the network call. A request that already passed the check
+can still finish. For a hard cutover stop dispatchers, wait for in-flight
+requests, revoke, change configuration and restart with the approved mapping.
+
+No configured or approved destination means no send. The dispatcher records
+`FAILED` when no channel has a confirmed receipt and `PARTIAL` when only
+some channels have receipts. The alert list and details show unconfirmed
+channels separately. The API field `undeliveredChannels` means configured
+channels without a recorded success. A missing receipt cannot prove that
+the provider rejected or missed a message.
+An unavailable, recovering or read-only approval store prevents sending
+and uses bounded retries. The primary check and approval lookup share
+one SQL statement. A missing approval is a refusal, so correcting a route
+does not automatically resend a settled alert.
+`audit.alerting.log-only=true` suppresses outbound calls and records
+non-delivery. It cannot serve as evidence that a recipient was told.
+Review `notified_channels` before any recovery action. Each attempt locks
+one pending row during a single channel's approval check and send. A competing
+worker skips that row even after lease expiry. The lookup has a two-second
+statement timeout and each outbound call a five-second timeout. Budget one
+database connection per active sender plus room for claims, recording and
+rule refresh. Keep the default one-minute lease unless recovery requirements
+demand a different delay.
+
+A successful channel commits before the next channel starts. Remaining work
+gets a fresh lease. A replacement worker checks the attempt number and sends
+only outstanding channels. V14 prevents the runtime from erasing completed
+channels or reopening `SENT`, `PARTIAL`, `FAILED` and `SUPPRESSED` rows.
+After a worker failure, release its failed database session and let its lease
+expire. A crash or lost database session after remote acceptance and before
+the channel commit can still produce a duplicate. Reconcile uncertain sends
+with receiver records before any manual recovery.
+
+## Dead letters and legacy evidence
+
+Monitor both `audit-events.DLT` and `audit-events-enriched.DLT`. Restrict
+access to the appropriate recovery staff. Use the original topic, partition
+and offset headers to locate failures. Do not paste payloads into tickets.
+
+- Replayable records use the authenticated customer key and minimized event
+  shape. Verify ownership and source provenance before replay. Restore the
+  original key and publish only approved fields to the corresponding input
+  topic. Preserve the event ID. Verify the database row, object digest,
+  customer and delivery state before marking the recovery complete.
+- A marker with `replayable` set to `false` contains no original payload.
+  Resolve it with the source owner. Obtain a fresh authorized submission after
+  fixing the issue. Never infer a tenant from the marker or republish it.
+- Treat pre-upgrade queues and dead letters as sensitive. Keep them restricted.
+  Do not bulk-forward them or copy their headers. Reconcile unverified records
+  with the source owner. Legacy events can have no source ID. Leave historical
+  evidence intact and never invent provenance.
+
+Both consumers remove raw log content and redact SQL literals on replay.
+New evidence digests describe the minimized bytes. The recovery path builds
+new dead letters with only the three source coordinates as headers. Existing
+immutable objects and previously written Kafka records remain unchanged.

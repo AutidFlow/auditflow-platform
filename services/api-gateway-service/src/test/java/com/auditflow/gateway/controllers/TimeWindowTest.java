@@ -13,47 +13,28 @@ class TimeWindowTest {
 
     private static final Duration WEEK = Duration.ofDays(7);
     private static final Duration YEAR = Duration.ofDays(366);
+    private static final Instant T = Instant.parse("2026-09-08T00:00:00Z");
 
     @Test
     void defaultsEndToNowAndStartToTheDefaultLengthBefore() {
         TimeWindow window = TimeWindow.resolve(null, null, WEEK, YEAR);
-        assertThat(window.length()).isEqualTo(WEEK);
         assertThat(window.to()).isBetween(Instant.now().minusSeconds(5), Instant.now());
-    }
-
-    @Test
-    void anExplicitEndStillDefaultsTheStart() {
-        Instant to = Instant.parse("2026-09-08T00:00:00Z");
-        assertThat(TimeWindow.resolve(null, to, WEEK, YEAR)).isEqualTo(new TimeWindow(to.minus(WEEK), to));
+        assertThat(window.from()).isEqualTo(window.to().minus(WEEK));
+        assertThat(TimeWindow.resolve(null, T, WEEK, YEAR)).isEqualTo(new TimeWindow(T.minus(WEEK), T));
     }
 
     @Test
     void invertedOrEmptyWindowsAre400() {
-        Instant t = Instant.parse("2026-09-08T00:00:00Z");
-        assertThatThrownBy(() -> TimeWindow.resolve(t, t, WEEK, YEAR)).isInstanceOf(ResponseStatusException.class);
-        assertThatThrownBy(() -> TimeWindow.resolve(t.plusSeconds(1), t, WEEK, YEAR))
+        assertThatThrownBy(() -> TimeWindow.resolve(T, T, WEEK, YEAR)).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> TimeWindow.resolve(T.plusSeconds(1), T, WEEK, YEAR))
                 .isInstanceOf(ResponseStatusException.class).hasMessageContaining("before");
     }
 
     @Test
     void windowsOverTheCapAre400() {
-        Instant t = Instant.parse("2026-09-08T00:00:00Z");
-        assertThat(TimeWindow.resolve(t.minus(YEAR), t, WEEK, YEAR).length()).isEqualTo(YEAR);
-        assertThatThrownBy(() -> TimeWindow.resolve(t.minus(YEAR).minusSeconds(1), t, WEEK, YEAR))
+        assertThat(TimeWindow.resolve(T.minus(YEAR), T, WEEK, YEAR).from()).isEqualTo(T.minus(YEAR));
+        assertThatThrownBy(() -> TimeWindow.resolve(T.minus(YEAR).minusSeconds(1), T, WEEK, YEAR))
                 .isInstanceOf(ResponseStatusException.class).hasMessageContaining("366 days");
-    }
-
-    @Test
-    void aNullCapAcceptsAnyLength() {
-        Instant t = Instant.parse("2026-09-08T00:00:00Z");
-        assertThat(TimeWindow.resolve(t.minus(Duration.ofDays(3 * 365)), t, WEEK, null).length()).isEqualTo(Duration.ofDays(3 * 365));
-        assertThat(TimeWindow.MAX_LENGTH).isEqualTo(YEAR);
-    }
-
-    @Test
-    void previousIsTheSameLengthEndingAtTheStart() {
-        Instant t = Instant.parse("2026-09-08T00:00:00Z");
-        TimeWindow window = new TimeWindow(t.minus(WEEK), t);
-        assertThat(window.previous()).isEqualTo(new TimeWindow(t.minus(WEEK).minus(WEEK), t.minus(WEEK)));
+        assertThat(TimeWindow.resolve(T.minus(Duration.ofDays(3000)), T, WEEK, null).to()).as("no cap").isEqualTo(T);
     }
 }

@@ -5,16 +5,18 @@ import com.auditflow.common.model.AuditEvent;
 import java.util.List;
 
 /**
- * A destination for persisted audit events, decoupled from any specific
- * storage technology. Business logic depends only on this interface, never
- * on a concrete cloud SDK, so the backing store (S3, a local filesystem,
- * another object store) can be swapped without touching callers.
+ * A destination for audit events, decoupled from any specific storage
+ * technology, so the backing store can be swapped without touching the
+ * pipeline that feeds it.
+ *
+ * <p>When {@link #write} returns, every event in the list is stored. When
+ * it throws, some may be and some not: the caller writes them again, so a
+ * sink must make the second time harmless.
  */
 public interface DataSink {
 
-    void write(AuditEvent event);
+    void write(List<AuditEvent> events);
 
-    void writeBatch(List<AuditEvent> events);
-
+    /** Short and stable: it is a metric tag. */
     String sinkName();
 }

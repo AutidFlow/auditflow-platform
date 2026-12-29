@@ -27,7 +27,7 @@ export default function Shortcuts() {
     let timer: ReturnType<typeof setTimeout> | undefined;
     function onKey(event: KeyboardEvent) {
       if (event.ctrlKey || event.metaKey || event.altKey || inField(event.target)) return;
-      if (document.querySelector('[role="dialog"]') && event.key !== '?') return;
+      if (document.querySelector('[role="dialog"]') && !open) return;
       const range = rangeQuery(params);
       if (pendingGo) {
         pendingGo = false;
@@ -63,7 +63,7 @@ export default function Shortcuts() {
       document.removeEventListener('keydown', onKey);
       clearTimeout(timer);
     };
-  }, [navigate, params]);
+  }, [navigate, params, open]);
 
   if (!open) return null;
   return (

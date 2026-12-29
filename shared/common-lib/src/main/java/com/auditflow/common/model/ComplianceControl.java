@@ -1,119 +1,42 @@
 package com.auditflow.common.model;
 
-import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
-
+import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
+import java.util.stream.Collectors;
 
 /**
- * A config-driven compliance control definition (e.g. SOC 2 "AC-2", "AU-2").
+ * A control some event is evidence for, by reference: {@code SOC2:CC6.1}.
+ * What the control is called and which events count towards it is in
+ * {@code ControlCatalogue}, not on every event.
  */
-@JsonDeserialize(builder = ComplianceControl.Builder.class)
-public final class ComplianceControl {
+public record ComplianceControl(String framework, String controlId) {
 
-    private final String controlId;
-    private final String framework;
-    private final String name;
-    private final String description;
-    private final List<String> evidenceTypes;
-    private final List<String> queryPatterns;
-
-    private ComplianceControl(Builder builder) {
-        this.controlId = builder.controlId;
-        this.framework = builder.framework;
-        this.name = builder.name;
-        this.description = builder.description;
-        this.evidenceTypes = builder.evidenceTypes;
-        this.queryPatterns = builder.queryPatterns;
+    /** As in the {@code audit_events.controls} column: comma-separated references, null for none. */
+    public static String join(List<ComplianceControl> controls) {
+        if (controls == null || controls.isEmpty()) {
+            return null;
+        }
+        return controls.stream().map(ComplianceControl::toString).collect(Collectors.joining(","));
     }
 
-    public String getControlId() {
-        return controlId;
-    }
-
-    public String getFramework() {
-        return framework;
-    }
-
-    public String getName() {
-        return name;
-    }
-
-    public String getDescription() {
-        return description;
-    }
-
-    public List<String> getEvidenceTypes() {
-        return evidenceTypes;
-    }
-
-    public List<String> getQueryPatterns() {
-        return queryPatterns;
-    }
-
-    public static Builder builder() {
-        return new Builder();
-    }
-
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) return true;
-        if (!(o instanceof ComplianceControl that)) return false;
-        return Objects.equals(controlId, that.controlId) && Objects.equals(framework, that.framework);
-    }
-
-    @Override
-    public int hashCode() {
-        return Objects.hash(controlId, framework);
+    /** The inverse of {@link #join}. A malformed reference is skipped rather than failing the row it is on. */
+    public static List<ComplianceControl> split(String joined) {
+        List<ComplianceControl> controls = new ArrayList<>();
+        if (joined == null) {
+            return controls;
+        }
+        for (String reference : joined.split(",")) {
+            int colon = reference.indexOf(':');
+            if (colon > 0 && colon < reference.length() - 1) {
+                controls.add(new ComplianceControl(
+                        reference.substring(0, colon).trim(), reference.substring(colon + 1).trim()));
+            }
+        }
+        return controls;
     }
 
     @Override
     public String toString() {
-        return "ComplianceControl{controlId='%s', framework='%s', name='%s'}".formatted(controlId, framework, name);
-    }
-
-    @JsonPOJOBuilder(withPrefix = "")
-    public static final class Builder {
-        private String controlId;
-        private String framework;
-        private String name;
-        private String description;
-        private List<String> evidenceTypes = List.of();
-        private List<String> queryPatterns = List.of();
-
-        public Builder controlId(String controlId) {
-            this.controlId = controlId;
-            return this;
-        }
-
-        public Builder framework(String framework) {
-            this.framework = framework;
-            return this;
-        }
-
-        public Builder name(String name) {
-            this.name = name;
-            return this;
-        }
-
-        public Builder description(String description) {
-            this.description = description;
-            return this;
-        }
-
-        public Builder evidenceTypes(List<String> evidenceTypes) {
-            this.evidenceTypes = evidenceTypes;
-            return this;
-        }
-
-        public Builder queryPatterns(List<String> queryPatterns) {
-            this.queryPatterns = queryPatterns;
-            return this;
-        }
-
-        public ComplianceControl build() {
-            return new ComplianceControl(this);
-        }
+        return framework + ":" + controlId;
     }
 }
