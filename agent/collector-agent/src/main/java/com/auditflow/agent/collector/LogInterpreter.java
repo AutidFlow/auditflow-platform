@@ -3,13 +3,16 @@ package com.auditflow.agent.collector;
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.model.AuditEvent;
 
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Turns the rows of one read into audit events. It takes them in the order
@@ -22,6 +25,10 @@ import java.util.regex.Pattern;
  * {@code LOGIN_SUCCESS} once the session does something, and a
  * {@code LOGIN_FAILURE} when it is refused. Taken for a success right away,
  * somebody guessing passwords would look like a thousand logins.
+ *
+ * <p>A client can connect and wait, so what tells the outcome can come in a
+ * later read. The attempt is delivered by then and stays as it is. The
+ * success becomes an event of its own, dated when it showed.
  */
 final class LogInterpreter {
 
@@ -36,18 +43,46 @@ final class LogInterpreter {
     private static final Set<String> CHATTER = Set.of("Init DB", "Quit", "Ping", "Statistics", "Prepare", "Long Data",
             "Fetch", "Close stmt", "Reset stmt", "Reset Connection", "Set option");
 
+    /** Nothing ever answers a login to a locked account. Of too many, the latest are kept. */
+    static final int MAX_OPEN = 10_000;
+
     private final Supplier<AuditEvent.Builder> newEvent;
     private final List<AuditEvent> events = new ArrayList<>();
     /** By session, the index in {@link #events} of a login that is still an attempt. */
     private final Map<Long, Integer> attempts = new HashMap<>();
 
-    /** @param newEvent starts an event, with everything on it that is the same for each of them */
-    LogInterpreter(Supplier<AuditEvent.Builder> newEvent) {
+    /** By session, logins of earlier reads that are still attempts. */
+    private final Map<Long, OpenLogin> earlier;
+    private final Instant startedAt;
+
+    /**
+     * @param newEvent   starts an event, with everything on it that is the same for each of them
+     * @param openLogins what {@link #openLogins} said after the read before this one
+     * @param startedAt  when the server started, and with that counted its sessions from one again; null when not known
+     */
+    LogInterpreter(Supplier<AuditEvent.Builder> newEvent, Map<Long, OpenLogin> openLogins, Instant startedAt) {
         this.newEvent = newEvent;
+        this.earlier = new HashMap<>(openLogins);
+        this.startedAt = startedAt;
     }
 
     List<AuditEvent> events() {
         return events;
+    }
+
+    Map<Long, OpenLogin> openLogins() {
+        Map<Long, OpenLogin> open = new HashMap<>(earlier);
+        attempts.forEach((session, index) -> {
+            AuditEvent attempt = events.get(index);
+            open.put(session, new OpenLogin(attempt.getEventId(), attempt.getTimestamp(),
+                    attempt.getUserId().equals(Account.UNKNOWN)));
+        });
+        if (open.size() <= MAX_OPEN) {
+            return open;
+        }
+        return open.entrySet().stream()
+                .sorted(Comparator.comparing((Map.Entry<Long, OpenLogin> login) -> login.getValue().time()).reversed())
+                .limit(MAX_OPEN).collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue));
     }
 
     void add(LogRow row) {
@@ -59,9 +94,10 @@ final class LogInterpreter {
         boolean refused = connects ? !row.text().isEmpty() && !ATTEMPT.matcher(row.text()).matches()
                 : command.equals("Init DB") && row.text().contains("'@'");
         if (connects && !refused) {
+            earlier.remove(row.threadId());
             attempts.put(row.threadId(), events.size());
             report(row, EventType.AUTH_EVENT, LOGIN_ATTEMPT, null);
-        } else if (connects || refused && attempts.containsKey(row.threadId())) {
+        } else if (connects || refused && (attempts.containsKey(row.threadId()) || earlier.containsKey(row.threadId()))) {
             loginFailed(row);
         } else {
             loginSucceeded(row);
@@ -73,6 +109,7 @@ final class LogInterpreter {
 
     private void loginFailed(LogRow row) {
         AuditEvent failure = event(row, EventType.AUTH_EVENT, LOGIN_FAILURE, null);
+        earlier.remove(row.threadId());
         Integer attempt = attempts.remove(row.threadId());
         if (attempt == null) {
             events.add(failure);
@@ -83,9 +120,13 @@ final class LogInterpreter {
 
     /** Whatever a session does shows that its login went well. */
     private void loginSucceeded(LogRow row) {
-        Integer index = attempts.get(row.threadId());
-        if (index == null || row.userHost().startsWith("mysql.session[")) {
+        if (row.userHost().startsWith("mysql.session[")) {
             // that user is MySQL itself, looking up who wants to log in over the X Protocol
+            return;
+        }
+        Integer index = attempts.get(row.threadId());
+        if (index == null) {
+            earlierLoginSucceeded(row);
             return;
         }
         attempts.remove(row.threadId());
@@ -99,6 +140,20 @@ final class LogInterpreter {
                 .ipAddress(account.address())
                 .action(refusedPerhaps ? LOGIN_ATTEMPT : LOGIN_SUCCESS)
                 .build());
+    }
+
+    private void earlierLoginSucceeded(LogRow row) {
+        OpenLogin login = earlier.remove(row.threadId());
+        if (login == null || login.unnamed() && row.command().equals("Quit") || !sameServerRun(login, row)) {
+            return;
+        }
+        events.add(event(row, EventType.AUTH_EVENT, LOGIN_SUCCESS, null).toBuilder()
+                .eventId("mysql-" + Hash.of(16, login.eventId(), "|", row.id(), "|later")).build());
+    }
+
+    /** After a restart the same number is another session. */
+    private boolean sameServerRun(OpenLogin login, LogRow row) {
+        return startedAt != null && (!login.time().isBefore(startedAt) || row.time().isBefore(startedAt));
     }
 
     private void reportUse(LogRow row) {

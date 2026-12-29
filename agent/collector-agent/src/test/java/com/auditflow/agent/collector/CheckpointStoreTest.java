@@ -7,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
@@ -24,7 +25,18 @@ class CheckpointStoreTest {
     }
 
     private Checkpoint saved(long position) {
-        return new Checkpoint(position, "mysql-" + position, WHEN, new LogState(true, "TABLE", WHEN));
+        return new Checkpoint(position, "mysql-" + position, WHEN, new LogState(true, "TABLE", WHEN),
+                Map.of(42L, new OpenLogin("mysql-login", WHEN, false)));
+    }
+
+    @Test
+    void aFileFromBeforeOpenLoginsWereKeptIsStillGood() throws Exception {
+        store().save(saved(3));
+        Path file = dir.resolve("agent.checkpoint");
+        String old = Files.readString(file).replaceFirst(",\"openLogins\":\\{.*?\\}\\}", "");
+        assertThat(old).doesNotContain("openLogins");
+        Files.writeString(file, old);
+        assertThat(store().load()).contains(new Checkpoint(3, "mysql-3", WHEN, new LogState(true, "TABLE", WHEN), Map.of()));
     }
 
     @Test

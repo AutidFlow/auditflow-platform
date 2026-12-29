@@ -181,8 +181,9 @@ the receipt. It quarantines the allowed redacted fields on permanent refusal.
 [Enrollment](SOURCES.md) pins the customer, source and verified server
 identity before the agent can advance its checkpoint.
 After successful handling, the collector commits its position to
-`CheckpointStore`. A missing checkpoint defaults to starting at the current
-end of the log.
+`CheckpointStore`, together with the logins whose outcome has not shown yet.
+Later activity adds a separate `LOGIN_SUCCESS`. A missing checkpoint defaults
+to starting at the current end of the log.
 
 Read `MySqlGeneralLogCollectorIntegrationTest`, `CheckpointStoreTest`,
 `SqlRedactorTest` and `IngestionPublisherTest`.

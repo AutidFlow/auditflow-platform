@@ -8,6 +8,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -16,7 +18,19 @@ class MySqlGeneralLogCollectorTest {
     private static final Instant NOW = Instant.parse("2026-08-31T12:00:00Z");
 
     private static LogInterpreter interpreter() {
-        return new LogInterpreter(() -> AuditEvent.builder().customerId("resistance").resource("resistance-mysql"));
+        return interpreter(Map.of(), NOW.minusSeconds(3600));
+    }
+
+    private static LogInterpreter interpreter(Map<Long, OpenLogin> openLogins, Instant startedAt) {
+        return new LogInterpreter(() -> AuditEvent.builder().customerId("resistance").resource("resistance-mysql"),
+                openLogins, startedAt);
+    }
+
+    private static Map<Long, OpenLogin> afterALogin() {
+        var rows = interpreter();
+        rows.add(row("Connect", "user@host on db using TCP/IP"));
+        assertThat(rows.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_ATTEMPT");
+        return rows.openLogins();
     }
 
     private static LogRow row(String command, String text) {
@@ -133,6 +147,61 @@ class MySqlGeneralLogCollectorTest {
         rows.add(row("Query", "SET autocommit=1"));
         assertThat(rows.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE", "LOGIN_SUCCESS");
         assertThat(rows.events()).allSatisfy(event -> assertThat(event.getQuery()).isNull());
+    }
+
+    @Test
+    void laterActivityConfirmsALoginOfAnEarlierReadOnceWithAnIdOfItsOwn() {
+        var open = afterALogin();
+        var later = interpreter(open, NOW.minusSeconds(3600));
+        later.add(row("Query", "SET autocommit=1"));
+        later.add(row("Query", "SET autocommit=1"));
+        assertThat(later.events()).singleElement().satisfies(event -> {
+            assertThat(event.getAction()).isEqualTo("LOGIN_SUCCESS");
+            assertThat(event.getUserId()).isEqualTo("springstudent");
+            assertThat(event.getEventId()).startsWith("mysql-").isNotEqualTo(open.get(42L).eventId());
+            assertThat(event.getQuery()).isNull();
+        });
+        assertThat(later.openLogins()).isEmpty();
+    }
+
+    @Test
+    void anUnansweredLoginStaysOpenAndARefusalEndsIt() {
+        var open = afterALogin();
+        assertThat(interpreter(open, NOW.minusSeconds(3600)).openLogins()).isEqualTo(open);
+        var refused = interpreter(open, NOW.minusSeconds(3600));
+        refused.add(row("Connect", "Access denied for user 'private'"));
+        refused.add(row("Query", "SET autocommit=1"));
+        assertThat(refused.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+        var noDatabase = interpreter(open, NOW.minusSeconds(3600));
+        noDatabase.add(row("Init DB", "Access denied for user 'private'@'%' to database 'x'"));
+        assertThat(noDatabase.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_FAILURE");
+        assertThat(noDatabase.openLogins()).isEmpty();
+    }
+
+    @Test
+    void aSessionNumberThatIsUsedAgainAfterARestartConfirmsNothing() {
+        for (Instant startedAt : new Instant[] {NOW.plusSeconds(1), null}) {
+            var restarted = interpreter(afterALogin(), startedAt);
+            restarted.add(new LogRow("mysql-later", NOW.plusSeconds(2), "other[other] @ localhost []", 42, false,
+                    "Query", "SET autocommit=1"));
+            assertThat(restarted.events()).isEmpty();
+        }
+        // read late, but written before the restart
+        var backlog = interpreter(afterALogin(), NOW.plusSeconds(1));
+        backlog.add(row("Query", "SET autocommit=1"));
+        assertThat(backlog.events()).extracting(AuditEvent::getAction).containsExactly("LOGIN_SUCCESS");
+    }
+
+    @Test
+    void loginsThatNobodyAnswersCannotFillTheCheckpoint() {
+        Map<Long, OpenLogin> many = new HashMap<>();
+        for (long session = 100; session < 100 + LogInterpreter.MAX_OPEN; session++) {
+            many.put(session, new OpenLogin("mysql-" + session, NOW.minusSeconds(session), false));
+        }
+        var rows = interpreter(many, NOW.minusSeconds(3600));
+        rows.add(row("Connect", "user@host on db using TCP/IP"));
+        assertThat(rows.openLogins()).hasSize(LogInterpreter.MAX_OPEN).containsKeys(42L, 100L)
+                .doesNotContainKey(99L + LogInterpreter.MAX_OPEN);
     }
 
     @Test

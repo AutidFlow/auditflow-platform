@@ -20,6 +20,7 @@ import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -61,7 +62,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     private static final String DRIVER = "SET character_set_results = NULL";
 
     private static final Set<String> OWN =
-            Stream.of(INSTANCE, FIXTURE, READ, COUNT, TIMES, DRIVER, LogSettings.SETTINGS, LogSettings.LAST_CHANGE,
+            Stream.of(INSTANCE, FIXTURE, READ, COUNT, TIMES, DRIVER, LogSettings.SETTINGS, LogSettings.START, LogSettings.LAST_CHANGE,
                             "SET net_write_timeout=600", "SET net_write_timeout = 600")
                     .map(SqlRedactor.MYSQL::redact).collect(Collectors.toUnmodifiableSet());
 
@@ -163,20 +164,21 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             }
             // The server answered, and the answer is no: a grant, the account or the table is gone.
             if (settled == null) {
-                settled = store.load().orElse(new Checkpoint(0, null, settings.now(), null));
+                settled = store.load().orElse(new Checkpoint(0, null, settings.now(), null, Map.of()));
             }
-            Page page = new Page(settled);
+            Page page = new Page(settled, settings.startedAt());
             pending = finish(page, settings, new LogState(false, "mysql.general_log is unreadable", null), false);
         }
         return pending;
     }
 
     private List<AuditEvent> collect(JdbcTemplate jdbc, LogSettings settings) {
-        Page page = read(jdbc, settled);
+        Page page = read(jdbc, settled, settings.startedAt());
         boolean rotated = !page.matches;
         if (rotated) {
             // Replaying retained rows is safe. Guessing a new offset can lose evidence.
-            page = read(jdbc, new Checkpoint(0, null, settled.since(), settled.log()));
+            page = read(jdbc, new Checkpoint(0, null, settled.since(), settled.log(), settled.openLogins()),
+                    settings.startedAt());
         }
         LogState state = new LogState(settings.toTable() && !settings.silent(), settings.text(), settings.changedAt());
         return finish(page, settings, state, rotated);
@@ -188,7 +190,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             return saved;
         }
         if (saved == null && startupLookback.isZero()) {
-            return new Checkpoint(jdbc.queryForObject(COUNT, Long.class), null, now, null);
+            return new Checkpoint(jdbc.queryForObject(COUNT, Long.class), null, now, null, Map.of());
         }
         Instant since = saved == null ? now.minus(startupLookback) : saved.since();
         // Only on first deployment with lookback or an upgrade from a time
@@ -200,15 +202,15 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
             }
             return before;
         });
-        return new Checkpoint(offset, null, since, null);
+        return new Checkpoint(offset, null, since, null, Map.of());
     }
 
-    private Page read(JdbcTemplate jdbc, Checkpoint start) {
+    private Page read(JdbcTemplate jdbc, Checkpoint start, Instant serverStart) {
         boolean overlap = start.position() > 0;
         // Verify the anchor in the same read as the next page so rotation
         // between two queries cannot silently skip the new table's first rows.
         return jdbc.query(READ, rows -> {
-            Page page = new Page(start);
+            Page page = new Page(start, serverStart);
             if (overlap) {
                 if (!rows.next()) {
                     page.matches = false;
@@ -252,14 +254,15 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
     }
 
     private final class Page {
-        private final LogInterpreter interpreter = new LogInterpreter(MySqlGeneralLogCollector.this::newEvent);
+        private final LogInterpreter interpreter;
         private final long start;
         private String last;
         private int count;
         private boolean more;
         private boolean matches = true;
 
-        Page(Checkpoint at) {
+        Page(Checkpoint at, Instant serverStart) {
+            interpreter = new LogInterpreter(MySqlGeneralLogCollector.this::newEvent, at.openLogins(), serverStart);
             start = at.position();
             last = at.lastRow();
         }
@@ -283,7 +286,7 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         }
         behind = page.more;
         collected = new Checkpoint(page.start + page.count, page.last,
-                behind ? settled.since() : settings.now(), state);
+                behind ? settled.since() : settings.now(), state, page.interpreter.openLogins());
         return List.copyOf(events);
     }
 
