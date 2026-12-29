@@ -29,6 +29,8 @@ The collector preflights the binding at `GET /api/v1/source/verify`. A 204 confi
 
 The token goes in `X-Audit-Token`. MySQL requests also send `X-Audit-Customer`, `X-Audit-Source` and `X-Audit-Instance`. The verified enrollment determines the recorded source ID. A conflicting customer or source rejects the entire batch with 403. Nonempty `rawLog` is a field validation error for that item. New source clients should omit it. SQL literal redaction runs before publication. Approved identifiers, resource names and other permitted fields can still contain personal data. Apply source-side minimization.
 
+Before you enroll a source, compare the rows that it logs per second with what one collector can read. Each poll reads up to 20 pages of `agent.batch-size` rows and then waits for `agent.poll-ms`. With 500 rows and 15 seconds that is less than 667 rows per second, and it gets less as the log grows. See the [local measurement](../docker/stress/README.md#measure-the-enrolled-mysql-collector) and how to repeat it.
+
 ## Coverage
 
 An enrolled collector confirms each period it has delivered, so that a report can tell missing activity from no activity. Ingestion takes the customer and source from the credential. The binding headers must match, and a claim has only `from`, `to` and `reason`. Any other field is refused.

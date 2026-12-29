@@ -233,6 +233,7 @@ The calculations are tested without the stack in [schedule.test.mjs](schedule.te
 [clock.test.mjs](clock.test.mjs), [delivery.test.mjs](delivery.test.mjs),
 [delivered.test.mjs](delivered.test.mjs) and [receiver.test.mjs](receiver.test.mjs).
 Every run of `run.sh` starts with them.
+So do those of the [collector run](#measure-the-enrolled-mysql-collector).
 
 ## Measure alert delivery
 
@@ -304,6 +305,120 @@ receivers than that against two copies:
 ```bash
 DELIVERY=1 RATE=1000 ALERTING_COPIES=2 RECEIVERS="hang=3-11" bash docker/stress/run.sh --measured
 ```
+
+## Measure the enrolled MySQL collector
+
+A collector reads its source at intervals, so it has a limit of its own.
+This run enrolls the packaged agent against a dedicated MySQL server that
+writes its general log to a table, as the [security gate](../security/README.md)
+and the recovery drills do. A separate client logs one synthetic statement
+after another at a fixed rate. The stack is isolated like the others and has
+no approved notification destination.
+
+```bash
+RATE=300 bash docker/stress/collector.sh
+```
+
+By default the load runs for three and a half minutes. After a warm-up and the
+scored time, the runner stops the collector for 30 seconds while the load goes
+on, starts it again and lets it catch up. Then it waits for the rows that are left.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `RATE` | 300 | Rows per second that the client logs, 1 to 5000 |
+| `WARMUP_SECONDS`, `MEASURE_SECONDS` | 30, 60 | Load before the scored time, and the scored time. That needs at least two pauses of the collector. |
+| `STOP_SECONDS`, `CATCH_UP_SECONDS` | 30, 60 | How long the collector is stopped, and the load after its restart. Zero for the first leaves both out. |
+| `DRAIN_SECONDS` | 300 | Time after the last row before the run gives up |
+| `REFUSED_ROWS` | 5 | Rows at the very end that a session dates 13 hours back, so that intake refuses them |
+| `HISTORY_ROWS` | 0 | Rows that are in the log before the collector is enrolled, up to 1,000,000 |
+| `COLLECTOR_POLL_MS`, `COLLECTOR_BATCH_SIZE` | 15000, 500 | The settings `agent.poll-ms` and `agent.batch-size`. The defaults are what the agent ships with. |
+| `SEARCH_LIMIT_MS` | 10000 | Limit for the time from acceptance to search, for 95% of the scored rows |
+| `CLOCK_LIMIT_MS`, `LATE_LIMIT_MS`, `OTHER_CPU_LIMIT_PERCENT` | 250, 1000, 10 | When a run is unfit to score |
+| `RESULTS` | `target/stress/<project>` | Folder for the full result and the records behind it |
+
+The exit codes are those of a measured run. 3 means that the collector fell
+behind in the scored time or did not catch up after its restart, that rows were
+left at the drain deadline, or that the scored rows took longer than
+`SEARCH_LIMIT_MS` from acceptance to search. A failed check is 1 and comes first.
+
+- **Times** start at the time of the source row. **Accepted** ends when intake
+  has answered with success, as the TLS endpoint in front of it sees it.
+  **Searchable** ends when the event is committed, as in a measured run. Look-ups
+  through the gateway must agree with the commit times.
+- The limit for search counts from acceptance and not from the source row, because
+  the pause of the collector alone can take longer. The times of the rows after
+  the scored time are reported and have no limit except the drain deadline.
+- A **cycle** is what the collector does between two pauses. It reads up to 20
+  pages. If rows are left then, it has fallen behind. The report lists the
+  cycles with their length, pages and rows. The rate that was measured comes from
+  cycles that stopped at the limit of pages with rows left, and includes the pause.
+- **Checkpoint age** is the time since the moment up to which the saved
+  checkpoint proves coverage. It does not advance while rows are left.
+- **Every row is accounted for.** The alias of a statement survives redaction and
+  tells it from all others. Generated rows must equal the rows in the log, and
+  each has to be accepted, refused or waiting. Waiting means that it comes after the
+  saved position. A row before that position without a receipt is lost and fails
+  the run. The same account is made while the collector is stopped.
+  Refused rows must be in its quarantine, and every accepted row must be stored once.
+- **Coverage must not run ahead.** No claim of the collector may include a row
+  that it had not delivered. No report of the customer may confirm a time
+  before which a row was not stored. The runner asks for that report about every
+  two seconds. After the drain it has to be complete for the whole load, and to
+  name a gap once rows were refused.
+- **Nothing unexpected may pass the TLS endpoint.** One request with an unredacted
+  value, a token in its body, another customer or an unknown route fails the run,
+  even if a later attempt succeeds. So does a token or an unredacted value in an
+  answer of intake. A request that breaks off when the collector is stopped does not.
+- Rows from other sessions, including those of the collector, count for the
+  length of the log and not for any other number. Nothing asks the source
+  for a figure during the load, because the question would be another row.
+- If the collector is behind when it is stopped, the times of the scored rows
+  include the stop. To search for a rate, use `STOP_SECONDS=0`.
+- A run is unfit for the reasons of a measured run that apply here, and if the
+  collector was stopped or started again more than 11 seconds after the scheduled time.
+
+### What one collector sustained on 29 December 2026
+
+One PC with Docker Desktop, eight CPUs and 16 GB of memory for Docker, one
+short statement per row from one client, one customer, revisions `264180c` and
+`c7e492e`, which do not differ for a new log. The agent had its shipped settings and
+256 MB of memory. The first run and the one at 800 had the default times. The others
+had 90 scored seconds and no stop. These are observations and not a guarantee.
+
+20 pages of 500 rows and a pause of 15 seconds allow 666.7 rows per second if
+reading took no time. It does take time, and the time grows with the log. MySQL has
+no index on the log, so each page passes all rows that were read before.
+
+| Rate offered | Rows in the log at the end | Result | Time to acceptance, p50 / p95 / p99 | Rows per second in full cycles |
+| ---: | ---: | --- | ---: | ---: |
+| 300 | 65,879 | Kept up | 7.2 / 14.2 / 15.0 s | 564.6 after the stop |
+| 550 | 68,976 | Kept up | 8.1 / 14.3 / 15.0 s | not reached |
+| 600 | 75,186 | Fell behind | 9.9 / 16.4 / 17.7 s | 580.6 |
+| 800 | 175,352 | Fell behind | includes a stop | 560.2 |
+| 300 | 1,037,632 | Kept up | 7.8 / 15.1 / 16.0 s | not reached |
+| 400 | 1,050,115 | Fell behind | 16.8 / 25.4 / 27.0 s | 347.4 |
+
+- With up to about 70,000 rows in the log, one collector kept up with **550 rows
+  per second**, and 600 was too much. With a million rows it kept up with **300**,
+  and 400 was too much. Each of these runs lasted two minutes.
+- A cycle of 20 pages took 1.8 seconds at 20,000 rows, 3.6 seconds at 172,000
+  and about 14 seconds at a million. No rate is sustained forever while the log
+  keeps growing. At 300 rows per second a million rows take less than an hour.
+  The collector never shortens the log, and replacing it is a
+  [gap in coverage](../../docs/SOURCES.md#coverage).
+- Search followed acceptance by less than a second at the 95th percentile. The
+  pause decides how long a row waits. With 15 seconds it cannot be searchable
+  within 10 seconds of the source row.
+- At 300 rows per second the collector needed 38 seconds after a stop of 30
+  seconds to catch up. At 800 the backlog reached 66,876 rows and the checkpoint
+  an age of 322 seconds. It caught up 184 seconds after the restart, 124 seconds
+  after the load ended.
+- All rows were accounted for in every scored run, and no claim or report covered a
+  row that still waited. With a drain of one second, 72,000 generated rows were
+  59,041 accepted and 12,959 waiting.
+
+Not tested: several sessions at once, long statements, other settings of the
+collector, a network with delay, and more than one collector.
 
 ## Interpreting the measurements
 
@@ -625,7 +740,8 @@ This workload exercises the authenticated HTTP ingestion path, Kafka, the
 Postgres application schema, the S3-compatible volume and signed gateway
 routes. It does not certify isolation for every input or deployment. Cloud
 permissions, real notification destinations, provider configuration,
-multi-replica behavior, external collectors and browser history need separate
-checks. Use a dedicated MySQL instance for each collector customer because
+multi-replica behavior and browser history need separate checks. The
+[collector run](#measure-the-enrolled-mysql-collector) covers one MySQL collector.
+Use a dedicated MySQL instance for each collector customer because
 the general log spans the server. The [interactive guide](../../docs/auditflow.html)
 includes a tour of these checks and their source files.

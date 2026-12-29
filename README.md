@@ -198,7 +198,9 @@ for 10 million events plus 50,000 replays across 100 customers. Both use
 the [fresh-broker settings](docker/throughput.yml). The [interactive timeline](docs/auditflow.html#load)
 compares the completed runs, including storage time and sampled Kafka lag.
 See [queue controls](docs/SECURITY.md#manage-a-growing-queue) for the tradeoff
-between broker lag and client wait time.
+between broker lag and client wait time. `bash docker/stress/collector.sh`
+[measures the enrolled MySQL collector](docker/stress/README.md#measure-the-enrolled-mysql-collector)
+in the same kind of isolated project.
 
 The manual [Deploy workflow](.github/workflows/deploy.yml) builds the four
 service images, assumes the GitHub OIDC role configured via `AWS_ROLE_ARN`
