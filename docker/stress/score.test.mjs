@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {exitCode, hardware, percentile, score} from './score.mjs';
+import {percentile} from './percentiles.mjs';
+import {exitCode, hardware, score} from './score.mjs';
 import {settings} from './schedule.mjs';
 
 const START = 1_700_000_000_000;
