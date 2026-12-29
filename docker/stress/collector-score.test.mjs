@@ -154,6 +154,14 @@ test('an accepted row that was not stored is a miss, and one that is stored twic
   assert.match(fixture(({stored}) => { stored[3][2] += 1; }).violations.join(), /another time/);
 });
 
+test('a stop that came too late makes a run unfit', () => {
+  const late = ms => fixture(({stop}) => { stop.stoppedAt += ms; }, {STOP_SECONDS: '30'});
+  assert.equal(late(5000).verdict, 'pass');
+  assert.match(late(12000).unfit.join(), /stopped 12 s/);
+  assert.equal(late(12000).stop.stoppedMs, plan(settings({...ENV, STOP_SECONDS: '30'})).of('stopped').from + 12000);
+  assert.match(fixture(({stop}) => { stop.resumedAt += 12000; }).unfit.join(), /started again 12 s/);
+});
+
 test('one unexpected request or answer fails a run in which everything else is right', () => {
   const r = fixture(input => { input.sentUnexpected = 1; });
   assert.match(r.violations.join(), /unexpected/);

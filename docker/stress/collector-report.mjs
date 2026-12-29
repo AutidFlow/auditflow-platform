@@ -47,6 +47,10 @@ for (const q of result.series.filter((q, i) => i % 5 === 0)) {
   console.log(`  after ${seconds(q.atMs).padStart(6)} s  waiting ${String(q.waiting.count).padStart(7)}  oldest ${seconds(q.waiting.oldestMs).padStart(6)} s` +
     `  checkpoint age ${seconds(q.checkpointAgeMs).padStart(6)} s`);
 }
+if (result.stop) {
+  const {askedMs, stoppedMs, resumedMs} = result.stop;
+  console.log(`Stop asked for after ${seconds(askedMs)} s, done after ${seconds(stoppedMs)} s. Restart after ${seconds(resumedMs)} s.`);
+}
 if (catchUp) {
   console.log(`After the restart ${catchUp.rows} rows in ${catchUp.cycles} cycles and ${seconds(catchUp.ms)} s until it had caught up, ` +
     `${catchUp.rowsPerBusySecond} rows per second while it worked.`);

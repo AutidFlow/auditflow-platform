@@ -299,6 +299,8 @@ left at the drain deadline, or that the scored rows took longer than
   for a figure during the load, because the question would be another row.
 - If the collector is behind when it is stopped, the times of the scored rows
   include the stop. To search for a rate, use `STOP_SECONDS=0`.
+- A run is unfit for the reasons of a measured run that apply here, and if the
+  collector was stopped or started again more than 11 seconds after the scheduled time.
 
 ### What one collector sustained on 29 December 2026
 

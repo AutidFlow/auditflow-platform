@@ -104,13 +104,14 @@ for i in {1..50}; do if compose exec -T loader test -s /tmp/load.json; then brea
 
 if (( stop_to > stop_from )); then
   until_time "$stop_from"
+  asked_at=$(clock)
   compose stop collector-agent 2>/dev/null
   stopped_at=$(clock)
   echo "Stopped the collector for $(( (stop_to - stop_from) / 1000 )) s. The load goes on."
   until_time "$stop_to"
   resumed_at=$(clock)
   collector_start collector-agent mysql-load-01
-  echo "{\"stoppedAt\":$stopped_at,\"resumedAt\":$resumed_at}" | into_loader stop.json
+  echo "{\"askedAt\":$asked_at,\"stoppedAt\":$stopped_at,\"resumedAt\":$resumed_at}" | into_loader stop.json
   echo 'Started the collector again.'
 fi
 wait "$load"

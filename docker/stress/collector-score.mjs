@@ -10,6 +10,8 @@ const STOLEN_PERCENT = 5;
 const LOOKUP_TOLERANCE_MS = 250;
 const SAMPLE_GAP_MS = 10000;
 const HARDWARE_GAP_MS = 30000;
+// Docker gives the collector ten seconds to end.
+const STOP_LATE_MS = 11000;
 const SERIES_STEP_MS = 2000;
 
 const round = value => value === null ? null : Math.round(value);
@@ -123,6 +125,10 @@ export function score(input) {
   }
   const reconciled = {end: account(input.finalPosition, Infinity)};
   if (stop) {
+    const lateBy = [stop.stoppedAt - load.startedAt - p.of('stopped').from, stop.resumedAt - load.startedAt - p.of('stopped').to];
+    if (Math.max(...lateBy) > STOP_LATE_MS) {
+      unfit.push(`The collector was stopped ${round(lateBy[0] / 1000)} s and started again ${round(lateBy[1] / 1000)} s after the scheduled time`);
+    }
     const held = samples.filter(x => x.at > stop.stoppedAt && x.at < stop.resumedAt);
     if (!held.length || new Set(held.map(x => x.position)).size > 1) {
       violations.push('The checkpoint was not at rest while the collector was stopped');
@@ -268,7 +274,9 @@ export function score(input) {
 
   return {
     verdict: violations.length ? 'failed' : unfit.length ? 'unfit' : missed.length ? 'missed' : 'pass',
-    violations, unfit, missed, reconciled, unfinished, repeated, otherRows, phases, most, catchUp,
+    violations, unfit, missed, reconciled,
+    stop: stop && {askedMs: round(stop.askedAt - load.startedAt), stoppedMs: round(stop.stoppedAt - load.startedAt),
+      resumedMs: round(stop.resumedAt - load.startedAt)}, unfinished, repeated, otherRows, phases, most, catchUp,
     impliedRowsPerSecond: tenth(p.impliedRowsPerSecond), capacityRowsPerSecond: full.length ? tenth(mean(full)) : null,
     capacityPerCycle: full.map(tenth), keptUp: !left && scored.length >= 2, logRows: s.historyRows + log.length,
     checks: {claims: claims.length, reports: reports.length, confirming: answers.length, lookups: seen, contradicted},
