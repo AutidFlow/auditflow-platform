@@ -49,8 +49,9 @@ conflict, retired identity or successful delivery fails verification.
 Use the [migration sequence](../../docs/DATABASE.md#canonical-event-upgrade)
 and [publication guide](../../docs/PUBLICATION.md) for recovery procedures.
 This disposable workload always starts with empty storage. It checks the
-normal path with no approved destinations. Separate interruption and
-receiver tests cover physical retransmission and successful notifications.
+normal path with no approved destinations. A measured run can
+[deliver alerts](#measure-alert-delivery) to a receiver of its own. Separate
+interruption tests cover physical retransmission.
 
 ## What the test checks
 
@@ -169,7 +170,7 @@ the kinds of refusal. The other files are the samples behind the result.
 | Exit code | Meaning |
 | ---: | --- |
 | 0 | All limits were met and all other checks passed |
-| 1 | A check failed, for example for isolation or evidence. This comes before any verdict. |
+| 1 | A check failed, for example for isolation, evidence or the destination of an alert. This comes before any verdict. |
 | 2 | Invalid settings |
 | 3 | A limit was missed |
 | 4 | The run cannot be scored |
@@ -199,7 +200,8 @@ the kinds of refusal. The other files are the samples behind the result.
 - `queues` in the file has a sample every two seconds with the number and
   the oldest age of events waiting to be accepted, stored and published, in
   total and for the customer that waited longest. The age of an unpublished
-  event counts from the start of its storage. Only the owner of the
+  event counts from the start of its storage. `undelivered` counts alerts
+  that were recorded and not yet settled. Only the owner of the
   disposable database reads these across customers.
 - A run is unfit if the clocks of loader and database moved apart, if the
   loader sent more than 1% of the scored events late for its own reasons, if
@@ -227,8 +229,75 @@ RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --m
 ```
 
 The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
-[score.test.mjs](score.test.mjs), [refusal.test.mjs](refusal.test.mjs) and
-[clock.test.mjs](clock.test.mjs). Every run of `run.sh` starts with them.
+[score.test.mjs](score.test.mjs), [refusal.test.mjs](refusal.test.mjs),
+[clock.test.mjs](clock.test.mjs), [delivery.test.mjs](delivery.test.mjs),
+[delivered.test.mjs](delivered.test.mjs) and [receiver.test.mjs](receiver.test.mjs).
+Every run of `run.sh` starts with them.
+
+## Measure alert delivery
+
+A measured run normally approves no destination, and any delivery fails it.
+With `DELIVERY=1` every customer has a webhook on [one local receiver](receiver.mjs),
+and the run also reports how long each customer waits for its alerts.
+
+```bash
+DELIVERY=1 RATE=1000 LARGEST_PERCENT=40 bash docker/stress/run.sh --measured
+DELIVERY=1 RATE=1000 RECEIVERS="hang=3,4 refuse=5 fail=6 slow=7 partial=8" bash docker/stress/run.sh --measured
+```
+
+The receiver uses TLS with a certificate made for the run. [approvals.sql](approvals.sql)
+approves each address in the same table as in production. `load-02` is the
+exception in every run. Its webhook is configured, but the approval is for another address.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `DELIVERY` | 0 | 1 delivers alerts |
+| `DELIVERY_LIMIT_MS` | 30000 | Limit for 95% of each customer's required alerts, from the first attempt to send the event |
+| `RECEIVERS` | none | Receivers that are faulty on purpose, by customer number, such as `hang=3-11 refuse=12,13` |
+| `RECEIVER_SLOW_MS` | 2000 | How long a `slow` receiver takes to confirm. The sender waits 5 seconds. |
+| `RECEIVER_RETRY_AFTER_SECONDS` | 5 | What a `refuse` receiver asks for with every 429 |
+| `COOLDOWN_SECONDS` | 0 | How long a rule stays quiet after an alert |
+| `ALERTING_COPIES` | 1 | Copies of the alerting service, 1 or 2 |
+
+A `fail` receiver answers 503 and a `hang` receiver never answers. A `partial`
+customer has a rule for Slack and e-mail, and its e-mail address is not approved.
+Workers, attempts and waits between attempts are those of the product.
+
+- **Required** is an alert that is not suppressed and whose customer has an
+  approved destination. One event in 100 raises an alert. The runner refuses
+  a scored time in which a customer would have fewer than 20, because a 95%
+  figure would then be only the slowest one. If a cooldown leaves fewer,
+  the run is unfit.
+- **Delivered** ends when the receiver confirmed the alert and the platform
+  recorded it. The time starts at the first attempt to send the event.
+- Failed, partly delivered and waiting alerts, and alerts that were never
+  recorded, count as misses. One of them at a healthy receiver, at any time
+  in the run, fails the run.
+- Only healthy receivers are judged. Customers with a faulty receiver are
+  listed with the same figures, and their undelivered alerts are counted as
+  not judged. The run does not wait for alerts of slow, refusing, failing
+  and hanging receivers, so some are still waiting when the result is taken.
+  Their attempts go on during the last checks.
+- Suppressed alerts are counted and not required. A cooldown can hide a delay,
+  because alerts that arrive together after it are suppressed. The default is therefore none.
+- An alert at another customer's address, any request for `load-02`, any e-mail,
+  a delivery without a confirmation or a confirmation without a recorded attempt
+  is a failed check. The run then exits with 1, whatever it measured.
+- The time of each confirmation is compared with `delivered_at`. A run is unfit
+  if a delivery was recorded before its confirmation, beyond the measured
+  difference between the clocks. `settledLate` counts deliveries recorded
+  more than 2 seconds after their confirmation.
+
+The receiver keeps one small record for each alert, for at most 100,000
+alerts, and never what a request contained. `alerts.txt` and `receipts.txt`
+beside the result hold customers, event and alert IDs, states and times.
+
+One copy of the alerting service has 8 workers. This runs more hanging
+receivers than that against two copies:
+
+```bash
+DELIVERY=1 RATE=1000 ALERTING_COPIES=2 RECEIVERS="hang=3-11" bash docker/stress/run.sh --measured
+```
 
 ## Interpreting the measurements
 
