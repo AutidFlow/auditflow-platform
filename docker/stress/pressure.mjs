@@ -30,9 +30,9 @@ if (perTenant < 50000) {
   console.log('Partial dry-run check needs 50000 events per customer. Skipped for small rehearsal.');
 } else {
   // One private sentinel at the oldest timestamp plus 50,000 ordinary events.
-  // Four simultaneous expensive requests fit in all copies together, and each customer gets only one dry run.
+  // Three simultaneous expensive requests fit in all copies together, and each customer gets only one dry run.
   // Balance the roster across bursts of at most 40, avoiding a small final
-  // group that would fit entirely within the four available work slots.
+  // group that would fit entirely within the three available work slots.
   const groups=Math.ceil(tenants.length/40);
   const bursts=Array.from({length:groups},(_,i)=>tenants.filter((_,j)=>j%groups===i));
   for (const burst of [...bursts,Array(8).fill(tenants[0])]) {

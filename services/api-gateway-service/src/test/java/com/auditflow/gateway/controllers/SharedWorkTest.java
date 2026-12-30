@@ -83,10 +83,10 @@ class SharedWorkTest extends DatabaseTest {
         Download first = download(port, "acme");
         download(port, "beta");
         download(port(second), "gamma");
-        download(port(second), "delta");
 
         double before = refused(second, "shared");
         for (int gateway : List.of(port, port(second))) {
+            assertRefused(ask(gateway, "delta", REPORT));
             assertRefused(ask(gateway, "epsilon", REPORT));
             for (String ordinary : List.of(LIST, STATS, "/api/v1/reports/soc2/summary?" + WINDOW, LIST + "&q=nothing", "/api/v1/alert-rules")) {
                 Instant start = Instant.now();
@@ -94,7 +94,7 @@ class SharedWorkTest extends DatabaseTest {
                 assertThat(Duration.between(start, Instant.now())).as(ordinary).isLessThan(ORDINARY);
             }
         }
-        assertThat(refused(second, "shared")).as("only the operator learns why").isEqualTo(before + 1);
+        assertThat(refused(second, "shared")).as("only the operator learns why").isEqualTo(before + 2);
         assertThat(downloadsOnRecord("epsilon")).as("nothing left").isZero();
 
         first.close();
@@ -239,9 +239,9 @@ class SharedWorkTest extends DatabaseTest {
     @ParameterizedTest
     @ValueSource(strings = {"KILL", "STOP"})
     void theWorkOfALostGatewayEnds(String signal) throws Exception {
-        manyEvents("acme", "beta", "gamma", "delta");
+        manyEvents("acme", "beta", "gamma", "epsilon");
         try (Separate lost = new Separate(arguments("--audit.database.idle-timeout=3s"))) {
-            for (String customer : List.of("acme", "beta", "gamma", "delta")) {
+            for (String customer : List.of("acme", "beta", "gamma")) {
                 download(lost.port, customer);
             }
             assertRefused(ask(port, "acme", REPORT));
@@ -253,7 +253,7 @@ class SharedWorkTest extends DatabaseTest {
                     .untilAsserted(() -> assertThat(downloading()).isZero());
             Duration took = Duration.between(start, Instant.now());
             assertThat(took).isLessThan(Duration.ofSeconds(signal.equals("KILL") ? 3 : 8));
-            for (String customer : List.of("acme", "beta", "gamma", "delta", "epsilon")) {
+            for (String customer : List.of("acme", "beta", "gamma", "epsilon")) {
                 assertThat(ask(port, customer, REPORT).body()).contains("END OF REPORT");
             }
         }

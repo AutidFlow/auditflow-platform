@@ -167,12 +167,13 @@ system. The demo provides no production isolation or retention guarantees.
   Copies of enrichment share the limit on
   [events that wait for publication](docs/PUBLICATION.md#how-much-may-wait), and copies of
   alerting send [one alert at a time](docs/DELIVERY.md#fairness-between-customers) for each customer.
-  Other rate limits and concurrency caps apply per instance. Each gateway allows
-  four concurrent report downloads and dry runs combined by default, and four
-  report summaries, statistics and filtered searches. The rest get **429**. Dry runs stop
+  All gateways together allow [three report downloads and dry runs](docs/SECURITY.md#verification-and-incident-response)
+  at a time by default, and four report summaries, statistics and filtered searches. The rest get **429**.
+  Another gateway does not add to these. Other rate limits and concurrency caps apply per instance. Dry runs stop
   after 50,000 candidates by default. Check `complete` and the actual `from`.
   A report streams from a database snapshot, but the browser still
-  buffers a file. Large reports can hit database, network or browser limits.
+  buffers a file. A download that takes longer than 10 minutes (`audit.database.report-timeout`) breaks off and
+  fails. Choose a shorter period then. Large reports can also hit database, network or browser limits.
 - Delivery is at least once. Retries can duplicate evidence objects or external
   notifications. Monitor consumer lag, dead-letter topics and pending alerts.
   Check `/actuator/health/liveness` and `/actuator/health/readiness` on each

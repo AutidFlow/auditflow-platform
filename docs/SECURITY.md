@@ -254,9 +254,14 @@ alerts with a filter that no index serves: text, type, risk, anomaly or delivery
 Lists of events by person and period, of alerts by rule and period, and of access records have no such limit.
 An index has them in the order of the list, down to the ID, so a page reads a few hundred rows
 even if all events of a customer have the same time. All customers together get
-`audit.database.heavy-requests` (4) of the first two and
+`audit.database.heavy-requests` (3) of the first two and
 `audit.database.look-ups` (4) of the others. The gateway does not start unless
-both together are fewer than `AUDIT_DATABASE_POOL` (10).
+both together are fewer than `AUDIT_DATABASE_POOL` (10). With fewer than three `heavy-requests` one
+customer can take them all, with a download and a dry run. More of them can delay intake if the database has
+[little memory](DATABASE.md#memory).
+
+A list that needs one of the look-ups is read in the order of the index too, and ends when its page is full. If hardly anything matches,
+it reads the whole period, until the time limit of a statement.
 
 The transaction that does the work claims a place in the database first, with advisory locks. It never waits for one.
 **If a gateway dies, its places are free** when its transactions end. That takes about a second if the process is gone, and
@@ -265,7 +270,7 @@ counted, large requests get 503 and all others go on.
 
 A change of a rule can wait until alerting has recorded a batch, up to the 10 seconds of a statement. It keeps a connection
 for that time. So **each gateway** lets one change per customer and two of all customers wait like that, which is half of its look-ups.
-They take the places of look-ups there, so the other half and two more connections are always left for reads. The next change waits
+They take the places of look-ups there, so the other half and three more connections are always left for reads. The next change waits
 up to a second for its turn, without a connection. Every gateway counts these for itself, because they
 can only use up its own pool.
 

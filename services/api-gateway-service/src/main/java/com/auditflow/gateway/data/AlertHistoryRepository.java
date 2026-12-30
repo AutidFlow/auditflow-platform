@@ -30,6 +30,9 @@ public class AlertHistoryRepository {
      * Alerts from before those were recorded fall back to the rule as it is
      * now, if it still exists. A deleted rule has no ID here, because there
      * is nothing to look at any more.
+     *
+     * <p>The bounds and the order of the event leave only the primary key for a list. If the database
+     * does not know a customer yet, it takes an index of all its events for as good, and reads them for each alert.
      */
     private static final String SELECT = """
             SELECT h.alert_id, r.rule_id, coalesce(h.rule_name, r.name) AS rule_name, h.event_id, h.triggered_at,
@@ -39,8 +42,10 @@ public class AlertHistoryRepository {
                    e.risk_level, e.anomalous, e.controls
             FROM alert_history h
             LEFT JOIN alert_rules r ON r.customer_id = h.customer_id AND r.rule_id = h.rule_id
-            LEFT JOIN audit_events e ON e.customer_id = h.customer_id AND e.event_id = h.event_id
-                AND e.evidence_key = h.evidence_key AND e.evidence_sha256 = h.evidence_sha256
+            LEFT JOIN LATERAL (SELECT * FROM audit_events
+                               WHERE customer_id = h.customer_id AND event_id >= h.event_id AND event_id <= h.event_id
+                               ORDER BY event_id LIMIT 1) e
+                ON e.evidence_key = h.evidence_key AND e.evidence_sha256 = h.evidence_sha256
             WHERE h.customer_id = ?""";
 
     private static final RowMapper<AlertRow> ALERT = (rs, i) -> {
@@ -85,7 +90,7 @@ public class AlertHistoryRepository {
             query.olderThan("h.triggered_at", at.get(0), "h.alert_id", olderThan, filter.to());
         }
         query.add(" ORDER BY h.triggered_at DESC, h.alert_id DESC LIMIT ?", limit);
-        return filter.indexed() ? query.page(jdbc, ALERT) : query.list(jdbc, ALERT);
+        return query.page(jdbc, ALERT);
     }
 
     public Optional<AlertRow> findOne(String customerId, String alertId) {

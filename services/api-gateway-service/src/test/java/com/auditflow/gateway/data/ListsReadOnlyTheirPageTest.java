@@ -141,6 +141,37 @@ class ListsReadOnlyTheirPageTest extends DatabaseTest {
         }
     }
 
+    /**
+     * What to look for is no part of an index, so such a list may have to read a whole period. It must not do
+     * so if the first rows match already, also while the database does not know yet how many events there are.
+     */
+    @Test
+    void searchesStopWhenTheirPageIsFull() {
+        jdbc.update("""
+                INSERT INTO audit_events (event_id, customer_id, occurred_at, event_type, risk_level, resource, anomalous, evidence_key, evidence_sha256)
+                SELECT 'e-' || i, 'beta', ?::timestamptz + i * interval '1 second', 'AUTH_EVENT', 'LOW', 'orders', true, 'customer_id=beta/1', repeat('a', 64)
+                FROM generate_series(1, ?) i""", AT.toString(), ROWS);
+        insert("alert_rules", "rule_id", "rule-2", "customer_id", "beta", "name", "rule-2");
+        jdbc.update("""
+                INSERT INTO alert_history (alert_id, event_id, customer_id, rule_id, triggered_at, delivery, evidence_key, evidence_sha256)
+                SELECT 'b-' || i, 'e-' || i, 'beta', 'rule-2', ?::timestamptz + i * interval '1 second', 'FAILED', 'customer_id=beta/1', repeat('a', 64)
+                FROM generate_series(1, ?) i""", AT.toString(), ROWS);
+        awaitOwnReads();
+        Instant to = AT.plusSeconds(ROWS + 1);
+        for (AuditLogFilter filter : List.of(new AuditLogFilter(null, null, null, null, "ORDER", AT, to),
+                new AuditLogFilter("AUTH_EVENT", null, null, null, null, AT, to),
+                new AuditLogFilter(null, "LOW", null, null, null, AT, to),
+                new AuditLogFilter(null, null, null, true, null, AT, to))) {
+            assertReadsItsPage(filter.toString(), () -> events.find("beta", filter, null, PAGE));
+        }
+        for (String delivery : new String[]{null, "FAILED"}) {
+            AlertFilter filter = new AlertFilter(null, delivery, AT, to);
+            assertReadsItsPage(filter.toString(), () -> alerts.find("beta", filter, null, PAGE));
+        }
+        assertThat(alerts.find("beta", AlertFilter.NONE, null, PAGE)).hasSize(PAGE)
+                .allSatisfy(alert -> assertThat(alert.event().eventId()).isEqualTo(alert.eventId()));
+    }
+
     /** They read on only as far as they have to. If they had to sort first, a customer with many events would never get a first line. */
     @Test
     void reportsAndDryRuns() throws Exception {

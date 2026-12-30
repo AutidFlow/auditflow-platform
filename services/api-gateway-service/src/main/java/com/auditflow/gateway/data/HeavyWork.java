@@ -36,7 +36,8 @@ import java.util.function.Supplier;
  * <p>Long work, a report or a dry run, is one of a kind per customer.
  * Look-ups, a report's summary, the statistics or a search that no index
  * serves, are normally short, so a customer gets two. They have room of their own: a download does not keep
- * anyone from a summary, nor the other way round.
+ * anyone from a summary, nor the other way round. Long work has three places by default, because one
+ * customer can take two of them.
  *
  * <p>These limits hold for all gateways together. Each of them first counts its own requests,
  * so that a flood of them costs no connection. Then the transaction that does the work claims
@@ -93,7 +94,7 @@ public class HeavyWork {
         return thread;
     });
 
-    public HeavyWork(@Value("${audit.database.heavy-requests:4}") int atOnce,
+    public HeavyWork(@Value("${audit.database.heavy-requests:3}") int atOnce,
                      @Value("${audit.database.look-ups:4}") int lookUpsAtOnce,
                      @Value("${spring.datasource.hikari.maximum-pool-size:10}") int connections,
                      MeterRegistry registry) {

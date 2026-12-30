@@ -58,7 +58,8 @@ final class Query {
     }
 
     /**
-     * A page of a list that an index has in its order.
+     * A page of a list that an index has in its order. A condition that no index serves is checked on the way,
+     * so the database reads on only until the page is full.
      */
     <T> List<T> page(JdbcOperations jdbc, RowMapper<T> mapper) {
         TenantJdbc.inOrderOfTheIndex(jdbc);

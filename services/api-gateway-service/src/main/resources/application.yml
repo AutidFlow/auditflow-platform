@@ -89,8 +89,10 @@ audit:
     statement-timeout: 10s
     idle-timeout: 30s
     # How many reports and dry runs, all customers and gateways together, may
-    # hold a connection at the same time.
-    heavy-requests: 4
+    # hold a connection at the same time. One customer can take two of them, so fewer
+    # than three can leave the others none. More read more from the database while
+    # intake writes to it, see "Memory" in docs/DATABASE.md.
+    heavy-requests: 3
     # The same for report summaries, statistics and searches that no index
     # serves, beside those above. The gateway does not start unless both together are fewer than the pool has.
     # Changes of rules can wait for alerting. Those of one gateway take half of its look-ups at most.

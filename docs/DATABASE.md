@@ -339,6 +339,15 @@ More copies than in the table need a higher `max_connections`, also for the time
 by side. Each copy keeps its connections open. With the default limit, stop a copy before its successor starts. A managed
 database can reserve further connections for itself. Check that at least 97 are left.
 
+## Memory
+
+Give the database enough memory for the events that are read often, which are usually the latest ones. To read others it has to
+make room, and while events pour in, much of what it holds is not yet on the disk. It then writes that first, and
+every commit waits behind it, also those of intake.
+
+Keep an eye on the disk reads of the database
+during exports. If there are many while intake is slow, add memory before you raise `audit.database.heavy-requests`.
+
 ## Local Docker
 
 Both local Compose stacks wait for the one-shot `migrate` and

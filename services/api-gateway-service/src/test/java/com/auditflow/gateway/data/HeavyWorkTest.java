@@ -34,6 +34,16 @@ class HeavyWorkTest {
         assertThat(heavy.<String>run("initech", "a report", p3 -> "room again")).isEqualTo("room again");
     }
 
+    /** The smallest number of which nobody can take all. It is the default. */
+    @Test
+    void oneCustomerCannotTakeAllOfThree() {
+        HeavyWork three = new HeavyWork(3, 4, 10, meters);
+        three.run("acme", "a report", p1 -> three.run("acme", "a dry run", p2 -> {
+            assertThat(three.<String>run("globex", "a report", p3 -> "another customer")).isEqualTo("another customer");
+            return null;
+        }));
+    }
+
     @Test
     void workThatFailsOrIsRefusedMakesRoomToo() {
         for (int i = 0; i < 5; i++) {

@@ -108,7 +108,7 @@ public class AuditLogRepository {
             query.olderThan("occurred_at", at.get(0), "event_id", olderThan, filter.to());
         }
         query.add(" ORDER BY occurred_at DESC, event_id DESC LIMIT ?", limit);
-        return filter.indexed() ? query.page(jdbc, ROW) : query.list(jdbc, ROW);
+        return query.page(jdbc, ROW);
     }
 
     public Optional<RecordedEvent> findOne(String customerId, String eventId) {
