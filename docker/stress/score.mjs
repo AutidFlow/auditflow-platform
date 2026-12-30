@@ -5,7 +5,7 @@ import {ALERT_QUEUES, EVENT_QUEUES, atStart, drained, peaks} from './backlog.mjs
 import {scoreDelivery} from './delivered.mjs';
 import {claiming} from './claiming.mjs';
 import {diskUse} from './disk.mjs';
-import {addVisibility, checkLookups, LOOKUP_LIMIT_MS} from './lookups.mjs';
+import {checkLookups, LOOKUP_LIMIT_MS, visibility} from './lookups.mjs';
 import {clockError, highest, plus, round, sum, waiting} from './percentiles.mjs';
 import {publication, WORKERS_PER_COPY} from './publication.mjs';
 import {FIRST_MINUTE_MS} from './schedule.mjs';
@@ -56,7 +56,7 @@ export function join(batches, stored, aside, toLoader) {
   return [...joined.values()].map(b => {
     const missing = b.count - sum(b.groups.map(g => g.count));
     if (missing < 0) throw Error('The database holds an event twice');
-    if (missing) b.groups.push({stored: null, notBefore: null, by: null, published: null, count: missing});
+    if (missing) b.groups.push({stored: null, published: null, count: missing});
     return b;
   });
 }
@@ -78,15 +78,15 @@ function unfinishedStages(batches) {
   return stages;
 }
 
-function measure(batches) {
+function measure(batches, visible) {
   const accept = from => batches.map(b => [plus(b.accepted, b[from]), b.count]);
-  const search = (from, time = 'stored') => batches.flatMap(b => b.groups.map(g => [plus(g[time], b[from]), g.count]));
+  const search = (from, time = g => g.stored) => batches.flatMap(b => b.groups.map(g => [plus(time(g), b[from]), g.count]));
   const both = values => ({fromFirstAttempt: waiting(values('attempted')), fromSchedule: waiting(values('due'))});
   return {
     events: sum(batches.map(b => b.count)),
     accepted: both(accept),
     // By the commit times, which can be too early. The other two are its limits, from the first attempt.
-    searchable: {...both(search), atLeast: waiting(search('attempted', 'notBefore')), atMost: waiting(search('attempted', 'by'))},
+    searchable: {...both(search), atLeast: waiting(search('attempted', visible.notBefore)), atMost: waiting(search('attempted', visible.by))},
     // How long after its scheduled time a batch was first sent.
     firstSent: waiting(batches.map(b => [plus(b.attempted, b.due), b.count])),
     storedToPublished: waiting(batches.flatMap(b => b.groups.map(g => [plus(g.published, g.stored), g.count])))
@@ -213,7 +213,7 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const offset = (clocks.before.offsetMs + clocks.after.offsetMs) / 2;
   const toLoader = ms => ms - offset - run.startedAtMs;
   const joined = join(run.batches, stored, aside, toLoader);
-  addVisibility(lookups, joined);
+  const visible = visibility(lookups, joined);
   const roster = [...new Set(joined.map(b => b.customer))];
   const volume = Object.fromEntries(roster.map(c => [c, sum(joined.filter(b => b.customer === c).map(b => b.count))]));
 
@@ -223,10 +223,10 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
     const phases = {};
     for (const phase of PHASES) {
       const batches = own.filter(b => b.phase === phase);
-      if (batches.length) phases[phase] = measure(batches);
+      if (batches.length) phases[phase] = measure(batches, visible);
     }
     const early = own.filter(b => b.due < FIRST_MINUTE_MS);
-    if (early.length) phases.firstMinute = measure(early);
+    if (early.length) phases.firstMinute = measure(early, visible);
     const refusals = {};
     for (const b of run.batches.filter(b => b.customer === customer)) {
       for (const [kind, n] of Object.entries(b.refusals)) refusals[kind] = (refusals[kind] ?? 0) + n;
@@ -351,7 +351,7 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
     customers, ...delivery && {delivery: delivery.result},
     drain,
     all: Object.fromEntries([...PHASES.map(p => [p, joined.filter(b => b.phase === p)]),
-      ['firstMinute', joined.filter(b => b.due < FIRST_MINUTE_MS)]].filter(([, b]) => b.length).map(([p, b]) => [p, measure(b)])),
+      ['firstMinute', joined.filter(b => b.due < FIRST_MINUTE_MS)]].filter(([, b]) => b.length).map(([p, b]) => [p, measure(b, visible)])),
     clocks: {...clocks, driftLimitMs: limits.clockMs}, ownDelay: {eventsTooLate: late, scoredEvents},
     lookups: checked, hardware: {...totals, ...usage, disk: diskUse(machine.disk, machine.samples, ...window)}, queues: series
   };

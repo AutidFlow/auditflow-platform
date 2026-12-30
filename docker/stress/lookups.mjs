@@ -44,16 +44,15 @@ const batchFinder = joined => {
   return l => byBatch.get(l.customer + ' ' + l.first);
 };
 
-// Adds to each stored group of events between which times a search first found it.
-// `notBefore` is its commit time, or the last moment at which a look-up missed it.
-// `by` is the first proof, or 5 s after the commit, because a look-up that misses
-// the event after that contradicts the commit time.
-export function addVisibility(lookups, joined) {
+// Says between which times a search first found a stored group of events. `notBefore`
+// is its commit time, or the last moment at which a look-up missed it. `by` is the
+// first proof, or 5 s after the commit, because a look-up that misses the event
+// after that contradicts the commit time. A long run has too many groups to keep
+// these times with each of them.
+export function visibility(lookups, joined) {
   const finished = finishedBy(joined);
-  for (const g of joined.flatMap(b => b.groups).filter(g => g.stored !== null)) {
-    g.notBefore = g.stored;
-    g.by = Math.min(finished.get(g.stored), g.stored + HIDDEN_LIMIT_MS);
-  }
+  const by = g => g.stored === null ? null : Math.min(finished.get(g.stored), g.stored + HIDDEN_LIMIT_MS);
+  const missed = new Map();
   const batchOf = batchFinder(joined);
   for (const l of lookups.filter(l => l.lastMissing !== null)) {
     const {groups} = batchOf(l);
@@ -61,8 +60,9 @@ export function addVisibility(lookups, joined) {
     // The look-up asks for the last event of the batch and says nothing about the parts before.
     const last = highest(groups.map(g => g.stored));
     // A miss after `by` makes the run unfit and says nothing about the time to search.
-    for (const g of groups.filter(g => g.stored === last)) g.notBefore = Math.max(g.notBefore, Math.min(l.lastMissing, g.by));
+    for (const g of groups.filter(g => g.stored === last)) missed.set(g, Math.max(missed.get(g) ?? last, Math.min(l.lastMissing, by(g))));
   }
+  return {notBefore: g => missed.get(g) ?? g.stored, by};
 }
 
 export function checkLookups(lookups, joined, clockErrorMs) {

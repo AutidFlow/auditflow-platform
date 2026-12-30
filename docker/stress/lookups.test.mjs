@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {addVisibility, checkLookups} from './lookups.mjs';
+import {checkLookups, visibility} from './lookups.mjs';
 
 // Two customers with one batch every second. Each commit is at 1000 ms, 2000 ms and so on,
 // and the platform published each batch 80 ms later. A test adds the pause of PostgreSQL.
@@ -87,7 +87,7 @@ test('an event that is visible before its commit is found', () => {
 });
 
 test('each event has a time before which nobody could find it and one by which it could be found', () => {
-  const limits = (batches, lookups) => { addVisibility(lookups, batches); return batches.map(b => b.groups.map(g => [g.notBefore, g.by])); };
+  const limits = (batches, lookups) => { const v = visibility(lookups, batches); return batches.map(b => b.groups.map(g => [v.notBefore(g), v.by(g)])); };
   // The look-up asked for the last event, so it says nothing about the first transaction of the batch.
   const parts = () => [{customer: 'load-01', first: 100, groups: [{stored: 1000, published: 9000, count: 50}, {stored: 2000, published: 3000, count: 50}]}];
   assert.deepEqual(limits(parts(), [lookup(2700, 2800)]), [[[1000, 2000], [2700, 3000]]]);
