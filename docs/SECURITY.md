@@ -389,7 +389,8 @@ further copy adds capacity and no allowance.
   copy. What a reading of it can miss is what copies were sending meanwhile, so each batch claims its
   room first. The claim counts until a reading that began after the batch was sent.
 
-This costs each event request one more statement. The tables are unlogged, so it does not wait for the disk.
+This costs each event request one more statement. A batch that has to wait asks again after every reading.
+The tables are unlogged, so it does not wait for the disk.
 
 - **If the copies cannot count together, nothing gets in.** Without an answer of the database the source gets 503, and without
   a reading from the last ten seconds 429.

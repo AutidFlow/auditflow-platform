@@ -146,11 +146,8 @@ public final class SharedLimits implements IntakeLimits {
                     throw refused(Limit.NO_MEASUREMENT, customer, submitted, 1);
                 }
                 Integer partition = now == null ? null : PartitionBudget.partition(customer, now.waiting.length);
-                boolean mayWait = partition != null && System.nanoTime() - deadline < 0
-                        && (partition.equals(place) || place == null && waiting.enter(partition, permits));
-                if (mayWait) {
-                    place = partition;
-                }
+                boolean inTime = System.nanoTime() - deadline < 0;
+                boolean mayWait = inTime && partition != null && partition.equals(place);
                 Answer answer = registry.claim(new Request(id, customer, events, eventsPerSecond, burst, partition,
                         now == null ? 0 : room - now.waiting[partition], now == null ? null : now.began, mayWait));
                 switch (answer.outcome()) {
@@ -160,14 +157,20 @@ public final class SharedLimits implements IntakeLimits {
                     case "wait" -> awaitReadingAfter(now, deadline);
                     case "customer-rate" -> throw refused(Limit.CUSTOMER_RATE, customer, submitted,
                             Math.max(1, (long) Math.ceil(answer.missing() / eventsPerSecond)));
-                    case "partition-room" -> throw refused(Limit.PARTITION_ROOM, customer, submitted, 1);
+                    case "partition-room" -> {
+                        // Only now does it need a place here. Most batches never do
+                        if (!inTime || place != null || !waiting.enter(partition, customer, permits)) {
+                            throw refused(Limit.PARTITION_ROOM, customer, submitted, 1);
+                        }
+                        place = partition;
+                    }
                     case "no-measurement" -> throw refused(Limit.NO_MEASUREMENT, customer, submitted, 1);
                     default -> throw new SQLException("Unknown outcome of a claim");
                 }
             }
         } finally {
             if (place != null) {
-                waiting.leave(place, permits);
+                waiting.leave(place, customer, permits);
             }
         }
     }
@@ -260,10 +263,12 @@ public final class SharedLimits implements IntakeLimits {
     /**
      * What may wait here. Waiting requests keep a thread and their body's part of
      * {@code InFlight}, so this protects the memory of one copy and stays its own.
+     * As in the shared queue, a customer has one place. More batches of it cannot take those of others.
      */
     private static final class WaitingRequests {
         private final int most;
-        private final Map<Integer, int[]> held = new HashMap<>();
+        /** By partition and customer, the permits of its batch. */
+        private final Map<Integer, Map<String, Integer>> held = new HashMap<>();
         private int requests;
         private int permits;
 
@@ -271,25 +276,24 @@ public final class SharedLimits implements IntakeLimits {
             this.most = PartitionBudget.waitingPermits(inFlight);
         }
 
-        synchronized boolean enter(int partition, int size) {
-            int[] here = held.computeIfAbsent(partition, p -> new int[2]);
-            if (requests >= PartitionBudget.MAX_WAITERS || here[0] >= PartitionBudget.MAX_PER_PARTITION
-                    || size > most - permits || size > most / 2 - here[1]) {
+        synchronized boolean enter(int partition, String customer, int size) {
+            Map<String, Integer> here = held.computeIfAbsent(partition, p -> new HashMap<>());
+            if (here.containsKey(customer)
+                    || requests >= PartitionBudget.MAX_WAITERS || here.size() >= PartitionBudget.MAX_PER_PARTITION
+                    || size > most - permits
+                    || size > most / 2 - here.values().stream().mapToInt(Integer::intValue).sum()) {
                 return false;
             }
             requests++;
             permits += size;
-            here[0]++;
-            here[1] += size;
+            here.put(customer, size);
             return true;
         }
 
-        synchronized void leave(int partition, int size) {
+        synchronized void leave(int partition, String customer, int size) {
             requests--;
             permits -= size;
-            int[] here = held.get(partition);
-            here[0]--;
-            here[1] -= size;
+            held.get(partition).remove(customer);
         }
     }
 }

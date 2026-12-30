@@ -202,6 +202,76 @@ class IntakeCopiesTest {
         await().until(() -> source(1, tokens.get(2)).post(BATCH, batch(tokens.get(2), 100)).statusCode() == 200);
     }
 
+    /** With these settings a copy lets five small batches of a partition wait. One customer sends six at once. */
+    @Test
+    void parallelBatchesOfACustomerLeaveTheWaitingPlacesToTheOthers() throws Exception {
+        startCopies(1, "--audit.ingestion.backlog.enabled=true", "--audit.ingestion.backlog.sample-ms=100",
+                "--audit.ingestion.max-in-flight=15", "--server.tomcat.threads.max=30");
+        List<String> tokens = customers(2);
+        fill(tokens.get(0));
+
+        var answers = arriveTogether(IntStream.range(0, 7)
+                .mapToObj(i -> tokens.get(i / 6)).map(token -> new Sent(token, bytes(token, 100))).toList());
+        pause(300);
+        assertThat(answers.get(6)).as("the other customer waits for room").isNotDone();
+        stored(1_000);
+
+        assertThat(answers.get(6).join().statusCode()).isEqualTo(200);
+        assertThat(answers.subList(0, 6)).extracting(answer -> answer.join().statusCode())
+                .as("one of them waited").containsExactlyInAnyOrder(200, 429, 429, 429, 429, 429);
+    }
+
+    /** Only who has to wait needs a place, however long the database takes to answer the others. */
+    @Test
+    void batchesThatFindRoomTakeNoWaitingPlace() throws Exception {
+        startCopies(1, "--audit.ingestion.backlog.enabled=true", "--audit.ingestion.backlog.sample-ms=100",
+                "--audit.ingestion.max-in-flight=15", "--server.tomcat.threads.max=30");
+        List<String> tokens = customers(7);
+        fill(tokens.get(0));
+        stored(500);
+        pause(500);
+
+        var answers = arriveTogether(tokens.subList(1, 7).stream()
+                .map(token -> new Sent(token, bytes(token, token.equals(tokens.get(6)) ? 500 : 1))).toList());
+        pause(300);
+        assertThat(answers.get(5)).as("there are five events too many").isNotDone();
+        stored(1_000);
+
+        assertThat(answers).extracting(answer -> answer.join().statusCode()).containsOnly(200);
+    }
+
+    /** The same under load. The partition is always full, and the second customer needs little of what gets free. */
+    @Test
+    void aCustomerWithManySendersDoesNotDelayAnother() throws Exception {
+        startCopies(1, "--audit.ingestion.backlog.enabled=true", "--audit.ingestion.backlog.sample-ms=100");
+        List<String> tokens = customers(2);
+        fill(tokens.get(0));
+        AtomicBoolean done = new AtomicBoolean();
+        var storage = CompletableFuture.runAsync(() -> store(done));
+        var many = CompletableFuture.supplyAsync(() -> send(tokens.subList(0, 1), 100, 100, Duration.ofSeconds(12)));
+        pause(2_000);
+
+        int batches = 0;
+        int refused = 0;
+        Duration slowest = Duration.ZERO;
+        for (long start = System.nanoTime(); since(start).compareTo(Duration.ofSeconds(8)) < 0; batches++) {
+            long asked = System.nanoTime();
+            byte[] batch = bytes(tokens.get(1), 100);
+            while (source(0, tokens.get(1)).postLater(BATCH, batch).join().statusCode() != 200) {
+                refused++;
+                pause(1_000);
+            }
+            if (since(asked).compareTo(slowest) > 0) slowest = since(asked);
+        }
+
+        long others = many.join().get();
+        done.set(true);
+        storage.join();
+        System.out.printf("Beside 100 senders with %d events: %d batches, %d refusals, slowest %s%n", others, batches, refused, slowest);
+        assertThat(refused).isZero();
+        assertThat(slowest).isLessThan(Duration.ofSeconds(2));
+    }
+
     @Test
     void aSourceCannotTellWhichLimitItMetButTheOperatorCan() throws Exception {
         startCopies(1, "--audit.ingestion.backlog.enabled=true");
@@ -377,6 +447,26 @@ class IntakeCopiesTest {
 
     private final Map<String, String> customerOf = new ConcurrentHashMap<>();
     private final AtomicLong eventIds = new AtomicLong();
+
+    private record Sent(String token, byte[] batch) {
+    }
+
+    /** Nobody is told whether there is room before all of them have asked, in this order. */
+    private List<CompletableFuture<HttpResponse<String>>> arriveTogether(List<Sent> batches) throws Exception {
+        List<CompletableFuture<HttpResponse<String>>> answers = new ArrayList<>();
+        try (var other = owner(); var stmt = other.createStatement()) {
+            stmt.execute("SELECT pg_advisory_lock('intake_claims'::regclass::oid::integer, 0)");
+            for (Sent sent : batches) {
+                answers.add(source(0, sent.token()).postLater(BATCH, sent.batch()));
+                await().pollInterval(Duration.ofMillis(10)).pollInSameThread().until(() -> {
+                    try (var asking = stmt.executeQuery("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted")) {
+                        return asking.next() && asking.getInt(1) == answers.size();
+                    }
+                });
+            }
+        }
+        return answers;
+    }
 
     /** So many senders for each customer. Each goes to the next copy with every attempt and never waits long. */
     private AtomicLong send(List<String> tokens, int senders, int size, Duration time) {
