@@ -169,7 +169,7 @@ its reconciliation for failures and a local restore.
 1. Pause intake and collectors. Save checkpoints, backups, evidence
    references and delivery receipts. Drain old workers and stop them.
    Rehearse the [forward migrations](../../docs/DATABASE.md) on a populated
-   synthetic copy. Verify history through V19 and compare legacy receipts.
+   synthetic copy. Verify history through V21 and compare legacy receipts.
    Keep unverified alerts closed. Never infer their evidence from reused IDs.
 2. Check restricted logins, source bindings, identity grants, rules and
    destination approvals. Start alerting, enrichment and the signed gateway

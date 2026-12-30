@@ -52,6 +52,9 @@ class EnrollmentSchemaTest {
         Flyway.configure().dataSource(url, owner, password).target("18").load().migrate();
         assertThatThrownBy(() -> new EnrollmentRegistry(url, "reader", "synthetic").close())
                 .rootCause().hasMessageContaining("auditflow_require_schema_19");
+        Flyway.configure().dataSource(url, owner, password).target("19").load().migrate();
+        assertThatThrownBy(() -> new EnrollmentRegistry(url, "reader", "synthetic").close())
+                .rootCause().hasMessageContaining("auditflow_require_schema_21");
         Flyway.configure().dataSource(url, owner, password).load().migrate();
         try (var registry = new EnrollmentRegistry(url, "reader", "synthetic")) {
             registry.checkAvailable();

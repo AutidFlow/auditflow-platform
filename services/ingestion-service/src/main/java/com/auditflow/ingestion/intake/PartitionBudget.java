@@ -17,8 +17,8 @@ import java.util.concurrent.TimeUnit;
  */
 final class PartitionBudget {
     private static final long MAX_AGE = Duration.ofSeconds(10).toNanos();
-    private static final int MAX_WAITERS = 48;
-    private static final int MAX_PER_PARTITION = 12;
+    static final int MAX_WAITERS = 48;
+    static final int MAX_PER_PARTITION = 12;
 
     private final long limit;
     private final long waitNanos;
@@ -40,9 +40,13 @@ final class PartitionBudget {
         if (limit < 1 || wait.isNegative() || inFlight < 1) throw new IllegalArgumentException("Invalid partition budget");
         this.limit = limit;
         this.waitNanos = wait.toNanos();
-        // Queued requests keep their InFlight slots. One partition may use
-        // at most a third of those permits while waiting, all together two thirds.
-        this.maxWaitingPermits = inFlight / 3 * 2;
+        this.maxWaitingPermits = waitingPermits(inFlight);
+    }
+
+    // Queued requests keep their InFlight slots. One partition may use
+    // at most a third of those permits while waiting, all together two thirds.
+    static int waitingPermits(int inFlight) {
+        return inFlight / 3 * 2;
     }
 
     // A sample may miss a write whose acknowledgement is still in flight.
@@ -74,7 +78,7 @@ final class PartitionBudget {
 
     // Kafka's default partitioner for non-null StringSerializer keys. This
     // predicts available capacity. The producer still chooses the partition.
-    private static int partition(String key, int size) {
+    static int partition(String key, int size) {
         return Utils.toPositive(Utils.murmur2(key.getBytes(StandardCharsets.UTF_8))) % size;
     }
 

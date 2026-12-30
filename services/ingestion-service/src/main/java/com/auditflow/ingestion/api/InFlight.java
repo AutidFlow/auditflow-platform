@@ -1,6 +1,7 @@
 package com.auditflow.ingestion.api;
 
 import com.auditflow.ingestion.intake.RefusedException;
+import com.auditflow.ingestion.intake.RefusedException.Limit;
 import com.auditflow.ingestion.intake.RefusedException.Reason;
 import com.auditflow.ingestion.intake.Source;
 import org.springframework.beans.factory.annotation.Value;
@@ -34,6 +35,9 @@ import java.util.concurrent.Semaphore;
  * <p>One source gets three quarters at most. Otherwise the one that sends
  * slowest, or whose partition has lost its leader, ends up with every permit
  * and shuts the others out.
+ *
+ * <p>Each copy of intake counts for itself, because this protects its own
+ * memory and threads. A further copy brings its own.
  */
 @Component
 class InFlight {
@@ -100,7 +104,7 @@ class InFlight {
                 }
             } catch (SocketTimeoutException e) {
                 // The events are not at fault, so the source must not give up on them
-                throw RefusedException.notStored(1, "the request body took too long; send it again");
+                throw RefusedException.notStored(null, 1, "the request body took too long; send it again");
             } catch (IOException e) {
                 throw new RefusedException(Reason.MALFORMED, 1, 0, "the request body could not be read to its end");
             }
@@ -124,7 +128,7 @@ class InFlight {
             boolean mayHoldMore = heldBySource.merge(source.tenant(), 1, Integer::sum) <= perSource;
             if (!mayHoldMore || !permits.tryAcquire()) {
                 giveBack(1);
-                throw RefusedException.notStored(1, TOO_MANY_WAITING);
+                throw RefusedException.notStored(mayHoldMore ? Limit.IN_FLIGHT : Limit.CUSTOMER_IN_FLIGHT, 1, TOO_MANY_WAITING);
             }
             held++;
         }

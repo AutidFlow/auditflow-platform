@@ -18,7 +18,6 @@ import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -35,30 +34,21 @@ final class KafkaBacklog {
     private final Admin admin;
     private final String topic;
     private final String group;
-    private final PartitionBudget budget;
+    private final IntakeLimits limits;
     private long peak;
     private long lastLog;
     private boolean failed;
 
     KafkaBacklog(KafkaConnection connection, @Value("${audit.ingestion.topic}") String topic,
                  @Value("${audit.ingestion.backlog.group:enrichment-service}") String group,
-                 @Value("${audit.ingestion.max-in-flight:150}") int inFlight,
-                 @Value("${audit.ingestion.backlog.max-per-partition:8000}") long limit) {
+                 @Value("${audit.ingestion.backlog.max-per-partition:8000}") long limit, IntakeLimits limits) {
         if (limit < EventIntake.MAX_BATCH_EVENTS || group.isBlank()) {
             throw new IllegalArgumentException("Backlog requires a group and room for a full event batch");
         }
         this.topic = topic;
         this.group = group;
-        this.budget = new PartitionBudget(limit, Duration.ofSeconds(2), inFlight);
+        this.limits = limits;
         this.admin = Admin.create(connection.adminProperties());
-    }
-
-    boolean reserve(Map<String, Long> counts, int permits) {
-        return budget.reserve(counts, permits);
-    }
-
-    void finished(Map<String, Long> counts) {
-        budget.finished(counts);
     }
 
     static long outstanding(long start, long end, OffsetAndMetadata committed) {
@@ -77,7 +67,7 @@ final class KafkaBacklog {
             for (var p : description.partitions()) {
                 requests.put(new TopicPartition(topic, p.partition()), OffsetSpec.latest());
             }
-            budget.beginSample();
+            limits.beginReading();
             var offsets = admin.listConsumerGroupOffsets(group).partitionsToOffsetAndMetadata();
             var earliest = new HashMap<TopicPartition, OffsetSpec>();
             requests.keySet().forEach(p -> earliest.put(p, OffsetSpec.earliest()));
@@ -94,7 +84,7 @@ final class KafkaBacklog {
                         ends.get(partition).offset(), committed.get(partition));
             }
             long now = System.nanoTime();
-            budget.update(lag, now);
+            limits.read(lag);
             failed = false;
             long total = Arrays.stream(lag).sum();
             if (total > peak || (total > 0 && now - lastLog >= Duration.ofSeconds(10).toNanos())) {
@@ -105,7 +95,7 @@ final class KafkaBacklog {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (Exception e) {
-            if (!failed) log.warn("Enrichment backlog unavailable. Intake pauses after 10s without a fresh sample. Check topic and consumer group access.");
+            if (!failed) log.warn("Enrichment backlog unavailable. Intake pauses after 10s without a fresh sample. Check access to the topic, to the consumer group and to the database.");
             failed = true;
         }
     }

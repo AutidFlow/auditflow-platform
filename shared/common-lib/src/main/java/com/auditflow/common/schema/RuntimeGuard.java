@@ -22,7 +22,8 @@ public final class RuntimeGuard implements BeanPostProcessor, SmartInitializingS
     public enum Workload { GATEWAY, ENRICHMENT, ALERTING, INGESTION }
 
     /** Also used by the private source registry pool outside Spring's DataSource lifecycle. */
-    public static final String INGESTION_CHECK = runtimeCheck("auditflow_ingestion");
+    public static final String INGESTION_CHECK = runtimeCheck("auditflow_ingestion")
+            + ", public.auditflow_require_schema_21(current_schema)";
 
     private final Workload service;
     private final ObjectProvider<DataSource> dataSources;

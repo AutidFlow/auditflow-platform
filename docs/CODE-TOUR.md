@@ -29,8 +29,9 @@ and follow a `POST /api/v1/events`.
    redacts SQL and charges a per-tenant event quota. A different valid
    customer ID refuses the entire request before publication. An absent
    `occurredAt` defaults to arrival time. In Compose, `KafkaBacklog` reads
-   enrichment's committed offsets. `PartitionBudget` debits each admitted
-   batch and queues waiting customers in order on the affected partition.
+   enrichment's committed offsets. `SharedLimits` charges the quota and the
+   room in the partition for all copies of intake, in one call of `claim_intake` from V21, and queues waiting
+   customers in order. Only the synthetic local profile counts in its own process, with `LocalLimits` and `PartitionBudget`.
    The [fresh-broker configuration](../docker/throughput.yml) trades
    smaller per-partition budgets for more partitions and faster feedback.
    It retains the same aggregate target and a separate per-customer quota.
@@ -42,7 +43,7 @@ and follow a `POST /api/v1/events`.
    Without the ID of the raw topic, which `AcceptedLedger` reads every second,
    intake accepts nothing.
 
-Read `IngestionApiTest`, `AcceptedEventsCanBeStoredTest`, `KafkaOutageTest`
+Read `IngestionApiTest`, `AcceptedEventsCanBeStoredTest`, `KafkaOutageTest`, `IntakeCopiesTest`
 and [KafkaConnection](../shared/common-lib/src/main/java/com/auditflow/common/kafka/KafkaConnection.java).
 The latter configures idempotent producers, acknowledgements and the record
 type each consumer accepts.

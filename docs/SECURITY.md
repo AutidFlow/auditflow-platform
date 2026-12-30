@@ -242,8 +242,9 @@ needs. Readers receive no signing key and have no evidence volume mounted.
 
 Monitor consumer lag, dead-letter arrivals, conflicting event IDs, pending publications,
 oldest unsettled publication age, pending
-notifications and failed deliveries. Quotas and concurrency limits apply per
-instance. Size the total database connection budget across replicas. In each
+notifications and failed deliveries. A customer's event rate and the room for waiting
+events hold for [all copies of intake together](#limits-that-copies-of-intake-share). Other quotas and
+concurrency limits apply per instance. Size the total database connection budget across replicas. In each
 gateway a customer gets one download, one dry run and two look-ups at a time.
 Look-ups are report summaries, the dashboard's statistics, and lists of events or
 alerts with a filter that no index serves: text, type, risk, anomaly or delivery.
@@ -358,12 +359,11 @@ ones. Plan a controlled cutover with intake paused, consumers drained
 and offsets, evidence, rule ownership and alert counts reconciled first.
 Keep the original topics available for recovery.
 
-In this overlay the per-customer sustained rate is 6,000 events/s per
-ingestion instance, with a 20,000-event burst. The normal setting is
+In this overlay the per-customer sustained rate is 6,000 events/s, with a
+20,000-event burst. The normal setting is
 2,000/s. For the overlay only, the sampler waits 100 ms between checks
 and allows 2,000 outstanding records per partition. Both configurations
-target 48,000 records in aggregate. This is a feedback target, not a
-guarantee for deployments with several ingestion replicas.
+allow 48,000 records in aggregate, whatever the number of ingestion replicas.
 
 Compose sets `AUDIT_INGESTION_BACKLOG_ENABLED=true`. Elsewhere the feedback
 loop is opt-in. Verify that the ingestion identity can read topic metadata,
@@ -377,9 +377,57 @@ new commit cannot appear to be past the end of a stale snapshot.
 `audit.ingestion.backlog.max-per-partition` defaults to 8,000 records and
 must cover a full 500-event batch. Once capacity runs out, batches wait up
 to two seconds in arrival order. Each customer can have one batch waiting.
-Queue limits also reserve request memory for unrelated work. Reservations
-are local to each ingestion process. In-flight sends and other replicas
-can make the measured lag exceed the target.
+Queue limits also reserve request memory for unrelated work.
+
+#### Limits that copies of intake share
+
+Copies count two things together, in the database that every request needs anyway. So a
+further copy adds capacity and no allowance.
+
+- **The event rate of a customer**, `audit.ingestion.tenant-rate-limit`. Only admitted events are charged.
+- **The room for waiting events in a partition**, with one queue for all copies. Lag in Kafka is the same for every
+  copy. What a reading of it can miss is what copies were sending meanwhile, so each batch claims its
+  room first. The claim counts until a reading that began after the batch was sent.
+
+This costs each event request one more statement. The tables are unlogged, so it does not wait for the disk.
+
+- **If the copies cannot count together, nothing gets in.** Without an answer of the database the source gets 503, and without
+  a reading from the last ten seconds 429.
+- **A copy that starts** has the same limits as the others at once. Until its first reading it refuses events.
+- **A copy that stops** finishes its requests and gives back what it claimed.
+- **A copy that is killed** renews its claims no more. The room it had claimed is free three seconds later at
+  most, once Kafka has been read again. Until then the rest of the room stays open. A batch that waited there loses its place within a second.
+- **A limit can be exceeded in three cases.** A copy that stands still for more than three seconds, or cannot reach the
+  database for that long, can still send what it had claimed. Events of a request that Kafka did not acknowledge in time
+  can arrive later. And if PostgreSQL crashes or fails over, the counts are lost: each customer has its whole burst
+  once more, and batches on their way are not counted.
+- While copies of a release before V21 still run, each of them counts for itself. Stop them before you rely on the limits.
+- The synthetic `local` profile has no database and counts in its own process. Run one copy there.
+
+The other limits of intake stay with each copy. They protect its own memory, threads and connections, and another
+copy brings its own: `InFlight`, `RequestThreads`, the length of the queue, requests per address and
+coverage claims per source. One customer or address can use its part of each copy, and the others keep theirs in each.
+
+**Set the rate for your largest customer.** The defaults stay at 2,000 events/s and a burst of 20,000. They refuse a customer
+who sends 4,000/s for 30 seconds after about ten seconds. The rate and the burst together must cover it:
+`events-per-second: 3000` and `burst: 60000` admit 2,000/s without end and 4,000/s for a minute.
+The setting holds for every customer. Raise it only as far as [the partitions](#partitions) store events.
+
+**Why was a request refused?** The metric `auditflow.ingestion.refused` counts the events by the limit, without a customer.
+
+| `limit` | Meaning | Answer |
+| --- | --- | --- |
+| `customer_rate` | The customer sent more than one may. The log names it. | 429 |
+| `partition_room` | Too many events wait in the partition, or a batch of this customer waits already. The log names the customer. | 429 |
+| `no_measurement` | No reading of the lag for ten seconds. Check Kafka, the group name and permissions. | 429 |
+| `no_coordination` | The database did not count the request. | 503 |
+| `customer_in_flight`, `in_flight` | `InFlight` of this copy is full, for the customer or for all | 503 |
+| `threads` | `RequestThreads` of this copy is full | 503 |
+
+The source reads the same words for each 429 and is not told which limit it was. It can still draw conclusions. A 429 for its own rate comes
+at once, and one for room usually after two seconds. A customer who knows that it sent less than its rate, and has no other
+batch waiting, learns that the platform is busy, but not with whom or how much waits. `Retry-After` is one second for all of them.
+Only with a rate below 500 events/s can it be longer, and then it tells a customer when its own allowance is back.
 
 A body has 20 seconds to arrive (`audit.ingestion.body-timeout`), and ten
 between two pieces of it. An event request that takes longer gets 503. The
@@ -444,7 +492,7 @@ enough while the identity provider does not answer.
 
 If no sample is available, or the last one is over ten seconds old, intake
 returns 429 for otherwise valid events. Check broker connectivity, group
-name and permissions. Clients must keep the same event IDs and timestamps
+name, permissions and the database. Clients must keep the same event IDs and timestamps
 and retry with jitter after the indicated delay. Monitor 429s, client retry
 age, event visibility, consumer lag and dead-letter counts together. A
 smaller Kafka backlog can mean a larger queue at the source.

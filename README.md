@@ -162,7 +162,9 @@ system. The demo provides no production isolation or retention guarantees.
   Nonempty `rawLog` values are rejected. Default Kafka retention
   is seven days. The 400-day event purge leaves alerts, access records, backups,
   evidence objects and downloaded copies on their own retention schedules.
-- Rate limits and concurrency caps apply per instance. Each gateway allows
+- A customer's event rate and the room for waiting events hold for
+  [all copies of ingestion together](docs/SECURITY.md#limits-that-copies-of-intake-share).
+  Other rate limits and concurrency caps apply per instance. Each gateway allows
   four concurrent report downloads and dry runs combined by default, and four
   report summaries, statistics and filtered searches. The rest get **429**. Dry runs stop
   after 50,000 candidates by default. Check `complete` and the actual `from`.
