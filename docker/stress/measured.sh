@@ -75,9 +75,11 @@ live_reader() {
 
 # Slow exports, previews and searches from shortly after the start of the load until shortly before its end.
 work_of_auditors() {
+  local seconds
+  # Inside the pipe it would read the tokens
+  seconds=$(planned 's.warmupSeconds + s.steadySeconds - 15')
   until_load 5
-  loader auditors.mjs tokens |
-    separate_reader "${project}_default" auditors.mjs run "$(planned 's.warmupSeconds + s.steadySeconds - 15')"
+  loader auditors.mjs tokens | separate_reader "${project}_default" auditors.mjs run "$seconds"
 }
 
 # The product never does this itself. It shows what fresh statistics would change.

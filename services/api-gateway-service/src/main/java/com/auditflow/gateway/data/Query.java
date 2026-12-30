@@ -58,11 +58,10 @@ final class Query {
     }
 
     /**
-     * A page of a list that an index has in its order. Where the database expects
-     * only few rows in a period or at one time, it prefers to read and sort all of them.
+     * A page of a list that an index has in its order.
      */
     <T> List<T> page(JdbcOperations jdbc, RowMapper<T> mapper) {
-        jdbc.execute("SET LOCAL enable_sort = off; SET LOCAL enable_incremental_sort = off");
+        TenantJdbc.inOrderOfTheIndex(jdbc);
         return list(jdbc, mapper);
     }
 

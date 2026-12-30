@@ -64,9 +64,13 @@ public class HeavyWork {
      * One of the customer's own places and then one of those for everybody. A session
      * whose gateway is gone ends within a second even in the middle of a statement. If the
      * whole machine is gone, nobody closes the connection, and only time ends it.
+     *
+     * <p>The work gets one process. Otherwise the database would now and then have three of them
+     * read the events of everybody.
      */
     private static final String CLAIM = """
             SELECT set_config('client_connection_check_interval', '1s', true), set_config('tcp_user_timeout', '30s', true),
+                   set_config('max_parallel_workers_per_gather', '0', true),
                    CASE WHEN NOT EXISTS (SELECT FROM generate_series(1, ?) place WHERE pg_try_advisory_xact_lock(
                                 hashtextextended('auditflow/work/own/' || ? || '/' || place, 0))) THEN 'customer'
                         WHEN NOT EXISTS (SELECT FROM generate_series(1, ?) place WHERE pg_try_advisory_xact_lock(

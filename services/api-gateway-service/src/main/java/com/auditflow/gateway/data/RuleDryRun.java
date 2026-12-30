@@ -69,6 +69,7 @@ public class RuleDryRun {
         candidates.add(" ORDER BY occurred_at DESC, event_id DESC LIMIT ?", maxEvents + 1);
 
         return heavy.run(customerId, "a dry run", place -> tenant.read(customerId, place, jdbc -> {
+            TenantJdbc.inOrderOfTheIndex(jdbc);
             Found found = jdbc.query(candidates.cursor(), (ResultSetExtractor<Found>) rs -> evaluate(matcher, rs));
             Instant reached = found.stoppedAt == null ? from : found.stoppedAt;
             long scanned = EventCounts.of(jdbc, customerId, reached, to).total();

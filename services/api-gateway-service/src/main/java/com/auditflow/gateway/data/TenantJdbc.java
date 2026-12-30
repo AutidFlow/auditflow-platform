@@ -113,6 +113,15 @@ public class TenantJdbc {
         return within(writingApart, customerId, null, work);
     }
 
+    /**
+     * For a list that an index has in its order, until the end of the transaction. Where the database
+     * expects only few rows, it prefers to read and sort all of them before it returns the first.
+     * What still has to be sorted then looks so expensive that it would be compiled, which takes longer.
+     */
+    public static void inOrderOfTheIndex(JdbcOperations jdbc) {
+        jdbc.execute("SET LOCAL enable_sort = off; SET LOCAL enable_incremental_sort = off; SET LOCAL jit = off");
+    }
+
     /** A query whose result is too large to hold: rows arrive a thousand at a time as they are read. */
     public static PreparedStatementCreator cursor(String sql, Object... args) {
         return connection -> {

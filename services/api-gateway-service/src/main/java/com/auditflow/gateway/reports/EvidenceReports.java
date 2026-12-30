@@ -137,6 +137,7 @@ public class EvidenceReports {
     /** Adds what it writes to {@code byControl}, the way {@code audit_event_dimensions()} counts it. */
     private static long lines(JdbcOperations jdbc, String customerId, Framework framework, Instant from, Instant to,
                               Layout layout, Map<String, Long> byControl) {
+        TenantJdbc.inOrderOfTheIndex(jdbc);
         // "SOC2:CC6.1,HIPAA:164.312(d)": a framework is at the start or after a comma
         Long events = jdbc.query(TenantJdbc.cursor("""
                         SELECT occurred_at, event_id, event_type, action, user_id, resource, ip_address,
