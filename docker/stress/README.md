@@ -359,7 +359,7 @@ with one of them. The loader therefore calls each copy by the name of its contai
 - The other checks follow the settings. All partitions must be assigned, and each
   copy of enrichment and alerting must have some, before the load and at the end.
   The number of containers must be exact, and none may have restarted.
-- Copies do not share their limits for customers, partitions and addresses. The
+- Copies of intake share their limits for customers and partitions, but not the one for addresses. The
   limit of 48,000 waiting raw records is the same for any number of copies.
   A run that exceeds it writes its result and then exits with 1.
 

@@ -2,16 +2,12 @@ package com.auditflow.ingestion.intake;
 
 import com.auditflow.common.model.AuditEvent;
 import com.auditflow.common.model.Identifiers;
-import com.auditflow.common.ratelimit.TokenBucketLimiter;
 import com.auditflow.common.sql.SqlRedactor;
 import com.auditflow.ingestion.intake.Receipt.Rejection;
-import com.auditflow.ingestion.intake.RefusedException.Reason;
 import com.auditflow.ingestion.intake.Submission.Unreadable;
 import jakarta.validation.ConstraintViolation;
 import jakarta.validation.Validator;
 import org.jspecify.annotations.Nullable;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
 
@@ -40,8 +36,6 @@ public class EventIntake {
 
     public static final int MAX_BATCH_EVENTS = 500;
 
-    private static final Logger log = LoggerFactory.getLogger(EventIntake.class);
-
     /**
      * How far ahead of our clock a source's may be. A little is normal. An
      * event dated next week is a broken clock, or somebody putting evidence
@@ -49,27 +43,20 @@ public class EventIntake {
      */
     private static final Duration MAX_CLOCK_SKEW = Duration.ofMinutes(5);
 
-    /** Far more tenants than one deployment has; it bounds what open mode can be made to remember. */
-    private static final int MAX_TRACKED_TENANTS = 10_000;
-
     private final Validator validator;
     private final EventPublisher publisher;
     private final Duration maxAge;
-    private final TokenBucketLimiter eventRate;
-    private final Optional<KafkaBacklog> backlog;
+    private final IntakeLimits limits;
     private final Optional<AcceptedLedger> ledger;
 
     EventIntake(Validator validator, EventPublisher publisher,
                 @Value("${audit.ingestion.max-age:400d}") Duration maxAge,
-                @Value("${audit.ingestion.tenant-rate-limit.events-per-second:2000}") double eventsPerSecond,
-                @Value("${audit.ingestion.tenant-rate-limit.burst:20000}") long burst,
-                Optional<KafkaBacklog> backlog, Optional<AcceptedLedger> ledger) {
-        this.backlog = backlog;
+                IntakeLimits limits, Optional<AcceptedLedger> ledger) {
+        this.limits = limits;
         this.ledger = ledger;
         this.validator = validator;
         this.publisher = publisher;
         this.maxAge = maxAge;
-        this.eventRate = new TokenBucketLimiter(burst, eventsPerSecond, MAX_TRACKED_TENANTS);
     }
 
     /**
@@ -112,17 +99,10 @@ public class EventIntake {
         // the partition queue. A refusal never reveals the queue depth.
         Map<String, Long> sizes = events.stream().collect(
                 Collectors.groupingBy(AuditEvent::getCustomerId, Collectors.counting()));
-        refuseOverRate(sizes, submissions.size());
-        if (backlog.isPresent() && !backlog.get().reserve(sizes, permits)) {
-            throw new RefusedException(Reason.RATE_LIMITED, submissions.size(), 1,
-                    "too many events; try again in 1 s");
-        }
-        try {
+        try (var claim = limits.admit(sizes, permits, submissions.size())) {
             if (!store(events, credential)) {
-                throw RefusedException.notStored(submissions.size(), "the events could not be stored; send the request again");
+                throw RefusedException.notStored(null, submissions.size(), "the events could not be stored; send the request again");
             }
-        } finally {
-            backlog.ifPresent(guard -> guard.finished(sizes));
         }
         return new Receipt(events.size(), rejected);
     }
@@ -136,22 +116,6 @@ public class EventIntake {
         String topicId = ledger.get().topicId();
         return topicId != null && publisher.append(events)
                 .filter(batches -> ledger.get().record(credential, topicId, batches)).isPresent();
-    }
-
-    /**
-     * All tenants share one topic. The request limit in front of us counts
-     * addresses, and a batch is one request, so without this a single tenant
-     * could keep enrichment busy for everybody.
-     */
-    private void refuseOverRate(Map<String, Long> sizes, int submitted) {
-        sizes.forEach((tenant, count) -> {
-            TokenBucketLimiter.Decision decision = eventRate.tryAcquire(tenant, count);
-            if (!decision.allowed()) {
-                log.info("Refused {} event(s): {} is over its event rate", submitted, tenant);
-                throw new RefusedException(Reason.RATE_LIMITED, submitted, decision.retryAfterSeconds(),
-                        "too many events; try again in " + decision.retryAfterSeconds() + " s");
-            }
-        });
     }
 
     /** Field name to what is wrong with it; empty for an event that may be stored. */

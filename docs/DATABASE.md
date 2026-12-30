@@ -20,7 +20,7 @@
    neither cleans nor baselines existing databases. Stop on a checksum
    mismatch, an unversioned schema or any failed migration. Never edit an
    applied version.
-4. Verify the complete migration history through V20 or later. Check counts
+4. Verify the complete migration history through V21 or later. Check counts
    by customer, historical alert ownership and snapshots, stored evidence
    references, prior access receipts and rule history. A pre-enrollment
    event has no asserted source. Preserve that fact. V13 invalidates prior
@@ -40,7 +40,7 @@
    delivery approvals. Keep TLS verification enabled outside disposable
    local tests. Use the public schema and a separate trusted database
    for each environment. The services check their fixed runtime capability,
-   active schema and successful migration history through V20 on each new
+   active schema and successful migration history through V21 on each new
    physical connection and force a first connection before readiness.
    This includes ingestion's private enrollment pool. Only the owner can
    read the migration history. The runtime check returns no migration data.
@@ -55,7 +55,7 @@
 | Capability | Runtime authority |
 | --- | --- |
 | `auditflow_gateway` | Membership check, scoped tenant transactions, platform summaries and support receipts |
-| `auditflow_ingestion` | Resolve a presented source credential. For the source it proves, read and extend coverage and record what was accepted |
+| `auditflow_ingestion` | Resolve a presented source credential. For the source it proves, read and extend coverage and record what was accepted. Count events against the limits that all copies share |
 | `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications, record processing progress, attribute damaged records to whoever they were accepted from, note for everybody what nobody can assign, settle accepted events or mark them lost, record set-aside events and run retention batches |
 | `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references, publication receipts, coverage and set-aside records |
 | `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, record set-aside events, read limited event fields |
@@ -280,9 +280,24 @@ their own source IDs, kinds and enrollment dates. If the provisioning login
 does not own that table, give it a policy of its own before the upgrade
 reopens provisioning. Without one it sees no sources and cannot enroll any.
 
-Include these tables in backups with the events they describe. Never restore
+Include the tables of V19 in backups with the events they describe. Never restore
 them separately. A newer position would hide events that the older copy lost.
 A dump contains no roles. Follow [the restore runbook](RECOVERY.md#5-database-lost-restore-from-a-backup).
+
+## Shared intake limits
+
+V21 adds what [all copies of intake count together](SECURITY.md#limits-that-copies-of-intake-share). It creates
+new tables only and locks no existing one. All three are unlogged: they are empty after a crash of the
+database and on a replica that takes over, and need no backup. No runtime login can read them.
+
+- `intake_rates` has one row for each customer, with what was left of its allowance at that time.
+- `intake_claims` has the events that copies are sending, or have just sent, by partition. Rows go away
+  about ten seconds after they were sent, with the next claim for the partition.
+- `intake_waiting` has the batches that wait for room.
+
+`claim_intake` takes all events of a request or none, one request of a partition at a time. A lock that takes
+longer than a second ends it, and then the request is refused.
+`renew_intake_claims` is the sign of life of a copy.
 
 ## Local Docker
 

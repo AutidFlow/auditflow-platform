@@ -2,6 +2,7 @@ package com.auditflow.ingestion.api;
 
 import com.auditflow.common.web.RequestThreads;
 import com.auditflow.ingestion.intake.RefusedException;
+import com.auditflow.ingestion.intake.RefusedException.Limit;
 import com.auditflow.ingestion.intake.Source;
 import com.auditflow.ingestion.security.IngestTokenFilter;
 import jakarta.servlet.http.HttpServletRequest;
@@ -42,7 +43,7 @@ class WebConfig implements WebMvcConfigurer {
                 Source source = (Source) request.getAttribute(IngestTokenFilter.SOURCE_ATTRIBUTE);
                 if (!RequestThreads.hold(request, source.tenant())) {
                     int events = request.getRequestURI().startsWith("/api/v1/events") ? 1 : 0;
-                    throw RefusedException.notStored(events, InFlight.TOO_MANY_WAITING);
+                    throw RefusedException.notStored(Limit.THREADS, events, InFlight.TOO_MANY_WAITING);
                 }
                 return true;
             }

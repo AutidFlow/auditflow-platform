@@ -87,6 +87,8 @@ docker compose -p auditflow-demo --profile demo down
 
 1. **Intake, port 8081.** `IngestTokenFilter` binds `X-Audit-Token` to a tenant and source.
    `RequestThreads` keeps slow clients from taking the threads of other customers, also in the gateway.
+   `SharedLimits` counts a customer's rate and the room in a partition for all copies
+   in PostgreSQL. Without its answer nothing gets in. The public refusal never says which limit it was.
    `EventReader` bounds request size, `InFlight` bounds memory and
    `EventIntake` validates timestamps, checks identity and redacts SQL.
    `EventPublisher` waits for Kafka acknowledgements on `audit-events`
@@ -156,7 +158,7 @@ downloads and dry runs per gateway, and separately summaries, statistics and
 searches that no index serves. A customer changes one rule at a time.
 Both together must stay below the pool size. Preserve incomplete dry-run metadata.
 The browser still creates a Blob for downloads. Check database timeouts,
-connection budgets, Kafka partition skew and per-instance quotas before
+connection budgets, Kafka partition skew and which quotas are per instance before
 making capacity claims.
 
 ## Agent skills

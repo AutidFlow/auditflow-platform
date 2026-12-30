@@ -59,7 +59,7 @@ repository does not configure them. Prove each one in the target environment.
 1. Take a restorable database backup. Save the collectors' checkpoints and the
    position of the `alerting-service` consumer group.
 2. Stop enrichment and alerting, then run the [schema job](DATABASE.md)
-   through V20. This release refuses to start without it. Stop ingestion and the
+   through V21. This release refuses to start without it. Stop ingestion and the
    gateway too, or expect errors from them: V19 [builds indexes and locks
    tables](DATABASE.md#what-v19-locks) until it is through.
 3. Start ingestion of this release **before any collector**, and leave no older

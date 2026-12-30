@@ -98,8 +98,9 @@ audit:
       requests-per-second: 10
       burst: 100
     # Events, per tenant, however they are spread over requests: one tenant
-    # must not fill the pipeline all of them share. Counted by each task on
-    # its own, so N tasks allow N times this.
+    # must not fill the pipeline all of them share. All tasks count together,
+    # in the enrollment database. Only the local profile counts for itself.
+    # A customer that sends 4,000/s for 30 seconds needs more, such as 3000 and 60000.
     tenant-rate-limit:
       events-per-second: 2000
       burst: 20000
