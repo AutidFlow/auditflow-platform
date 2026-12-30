@@ -83,6 +83,16 @@ class RuntimeStartupTest extends DatabaseTest {
         });
     }
 
+    /** The other services would find no connection left. The database here has the limit that PostgreSQL sets by default. */
+    @Test
+    void aPoolThatDoesNotFitIntoTheLimitOfTheDatabaseIsRefused() {
+        local().withPropertyValues("spring.datasource.hikari.maximum-pool-size=11", "spring.datasource.hikari.minimum-idle=1").run(context -> {
+            assertThat(context).hasFailed();
+            assertThat(context.getStartupFailure()).hasStackTraceContaining(
+                    "With 11 connections for each copy of this service, all services together can need 99, and the database accepts 97");
+        });
+    }
+
     @Test
     void anOrdinaryMigratedDatabaseCannotServeSyntheticIdentities() {
         jdbc.execute("CREATE DATABASE unmarked");

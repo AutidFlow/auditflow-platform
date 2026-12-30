@@ -1,6 +1,7 @@
 package com.auditflow.gateway.data;
 
 import com.auditflow.gateway.api.AlertRow;
+import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
@@ -64,29 +65,27 @@ public class AlertHistoryRepository {
 
     /** Newest first; {@code olderThan} is the id of the last alert already seen, or null. */
     public List<AlertRow> find(String customerId, AlertFilter filter, String olderThan, int limit) {
-        return filter.indexed() ? list(customerId, filter, olderThan, limit)
-                : heavy.lookUp(customerId, () -> list(customerId, filter, olderThan, limit));
+        return filter.indexed() ? tenant.read(customerId, jdbc -> list(jdbc, customerId, filter, olderThan, limit))
+                : heavy.lookUp(customerId, place -> tenant.read(customerId, place, jdbc -> list(jdbc, customerId, filter, olderThan, limit)));
     }
 
-    private List<AlertRow> list(String customerId, AlertFilter filter, String olderThan, int limit) {
-        return tenant.read(customerId, jdbc -> {
-            Query query = new Query(SELECT, customerId)
-                    .and("h.rule_id = ?", filter.ruleId())
-                    .and("h.delivery = ?", filter.delivery())
-                    .and("h.triggered_at >= ?", filter.from());
-            if (olderThan == null) {
-                query.and("h.triggered_at < ?", filter.to());
-            } else {
-                List<Instant> at = jdbc.query("SELECT triggered_at FROM alert_history WHERE customer_id = ? AND alert_id = ?",
-                        (rs, i) -> rs.getTimestamp(1).toInstant(), customerId, olderThan);
-                if (at.isEmpty()) {
-                    return List.of();
-                }
-                query.olderThan("h.triggered_at", at.get(0), "h.alert_id", olderThan, filter.to());
+    private static List<AlertRow> list(JdbcOperations jdbc, String customerId, AlertFilter filter, String olderThan, int limit) {
+        Query query = new Query(SELECT, customerId)
+                .and("h.rule_id = ?", filter.ruleId())
+                .and("h.delivery = ?", filter.delivery())
+                .and("h.triggered_at >= ?", filter.from());
+        if (olderThan == null) {
+            query.and("h.triggered_at < ?", filter.to());
+        } else {
+            List<Instant> at = jdbc.query("SELECT triggered_at FROM alert_history WHERE customer_id = ? AND alert_id = ?",
+                    (rs, i) -> rs.getTimestamp(1).toInstant(), customerId, olderThan);
+            if (at.isEmpty()) {
+                return List.of();
             }
-            query.add(" ORDER BY h.triggered_at DESC, h.alert_id DESC LIMIT ?", limit);
-            return filter.indexed() ? query.page(jdbc, ALERT) : query.list(jdbc, ALERT);
-        });
+            query.olderThan("h.triggered_at", at.get(0), "h.alert_id", olderThan, filter.to());
+        }
+        query.add(" ORDER BY h.triggered_at DESC, h.alert_id DESC LIMIT ?", limit);
+        return filter.indexed() ? query.page(jdbc, ALERT) : query.list(jdbc, ALERT);
     }
 
     public Optional<AlertRow> findOne(String customerId, String alertId) {

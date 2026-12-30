@@ -17,6 +17,8 @@ diagnose=${DIAGNOSE:-0}
 [[ "$diagnose" =~ ^[01]$ ]] || { echo "DIAGNOSE must be 0 or 1" >&2; exit 2; }
 enrichment_copies=${ENRICHMENT_COPIES:-1} alerting_copies=${ALERTING_COPIES:-1} gateway_copies=${GATEWAY_COPIES:-1}
 containers_expected=$((containers_expected + ${INTAKE_COPIES:-1} + enrichment_copies + alerting_copies + gateway_copies - 4))
+auditors=${AUDITORS:-0}
+[[ "$auditors" =~ ^[01]$ ]] || { echo "AUDITORS must be 0 or 1" >&2; exit 2; }
 if (( diagnose )); then files+=(-f docker/stress/diagnosis.yml); fi
 if (( delivery )); then source docker/stress/delivery.sh; fi
 
@@ -69,6 +71,13 @@ planned() { loader --input-type=module -e "const s = (await import('/stress/sche
 # Runs in the time that the schedule gives it. No file means that it did not finish.
 live_reader() {
   if [[ "$(planned 's.reader ? 1 : 0')" = 1 ]]; then loader read.mjs live scheduled; else echo "No live reader in this run."; fi
+}
+
+# Slow exports, previews and searches from shortly after the start of the load until shortly before its end.
+work_of_auditors() {
+  until_load 5
+  loader auditors.mjs tokens |
+    separate_reader "${project}_default" auditors.mjs run "$(planned 's.warmupSeconds + s.steadySeconds - 15')"
 }
 
 # The product never does this itself. It shows what fresh statistics would change.
@@ -137,6 +146,11 @@ start_measurement() {
     refresh_statistics &
     analyze_job=$!
   fi
+  auditors_job=
+  if (( auditors )); then
+    work_of_auditors > "$results/auditors.json" &
+    auditors_job=$!
+  fi
   pause_job=
   if [[ -n "${PAUSE_STAGE:-}" ]]; then
     pause_stage &
@@ -176,6 +190,10 @@ finish_measurement() {
     wait "$pause_job"
   fi
   if [[ -n "$analyze_job" ]]; then wait "$analyze_job" || true; fi
+  if [[ -n "$auditors_job" ]]; then
+    wait "$auditors_job" || { echo "A check of the auditors failed. See $results/auditors.json" >&2; exit 1; }
+    echo "Auditors at work: $(cat "$results/auditors.json")"
+  fi
   if (( diagnose )); then
     end_sessions stress-diagnosis
     wait "$diagnosis_job" || true

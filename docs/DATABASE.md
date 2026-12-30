@@ -315,6 +315,30 @@ are waiting. It reads the table once for that. Customers can read their alerts e
 moment at the end. Pending alerts stay as they are and get their turn. Their earlier
 attempts are marked `not recorded`.
 
+## Connections
+
+Every service has a limit for its connections, and all of them together fit into the limit that PostgreSQL has by default.
+
+| Who | Copies | Each | Together |
+| --- | --- | --- | --- |
+| Ingestion: 8 for requests, 2 for coverage claims | 3 | 10 | 30 |
+| Gateway | 2 | 10 | 20 |
+| Enrichment | 2 | 10 | 20 |
+| Alerting | 2 | 10 | 20 |
+| Schema job | 1 | 2 | 2 |
+| Operators, monitoring and backups | | | 5 |
+| **Needed** | | | **97** |
+| `max_connections` (100) less the 3 that PostgreSQL reserves for superusers | | | 97 |
+
+Health checks take a connection of the pool of their service. `AUDIT_DATABASE_POOL` sets the pool of the gateway, of enrichment
+or of alerting. The one of ingestion is fixed.
+
+At its start each service adds this up with the size of its own pool and compares the sum with what the database accepts. If that is
+less, it does not start and says so. It cannot see how many copies there are, or what the other services have set.
+More copies than in the table need a higher `max_connections`, also for the time in which a deployment runs old and new copies side
+by side. Each copy keeps its connections open. With the default limit, stop a copy before its successor starts. A managed
+database can reserve further connections for itself. Check that at least 97 are left.
+
 ## Local Docker
 
 Both local Compose stacks wait for the one-shot `migrate` and

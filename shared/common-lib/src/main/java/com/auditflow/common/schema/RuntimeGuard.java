@@ -19,7 +19,18 @@ import java.sql.SQLException;
  */
 public final class RuntimeGuard implements BeanPostProcessor, SmartInitializingSingleton {
 
-    public enum Workload { GATEWAY, ENRICHMENT, ALERTING, INGESTION }
+    public enum Workload {
+        GATEWAY(2, 10), ENRICHMENT(2, 10), ALERTING(2, 10), INGESTION(3, 10);
+
+        /** How many of them are supported at the same time, and the connections that each opens by default at most. */
+        final int copies;
+        final int connections;
+
+        Workload(int copies, int connections) {
+            this.copies = copies;
+            this.connections = connections;
+        }
+    }
 
     /** Also used by the private source registry pool outside Spring's DataSource lifecycle. */
     public static final String INGESTION_CHECK = runtimeCheck("auditflow_ingestion");
@@ -89,10 +100,12 @@ public final class RuntimeGuard implements BeanPostProcessor, SmartInitializingS
             return;
         }
         // Force the first check even with lazy initialization and pool overrides.
-        try (var connection = dataSources.getObject().getConnection()) {
+        DataSource pool = dataSources.getObject();
+        try (var connection = pool.getConnection()) {
             if (!connection.getAutoCommit()) {
                 throw new IllegalStateException("Unsafe database pool configuration");
             }
+            ConnectionBudget.require(connection, service, pool.unwrap(HikariDataSource.class).getMaximumPoolSize());
         } catch (SQLException failure) {
             throw new IllegalStateException("Database runtime verification failed", failure);
         }

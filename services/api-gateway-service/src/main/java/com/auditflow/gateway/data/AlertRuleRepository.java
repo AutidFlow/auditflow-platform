@@ -60,7 +60,7 @@ public class AlertRuleRepository {
     }
 
     public void create(AlertRule rule) {
-        tenant.write(rule.getCustomerId(), jdbc -> {
+        change(rule.getCustomerId(), jdbc -> {
             // Serialize creates for this customer across gateway replicas. The count
             // must run in a separate statement after the prior transaction commits.
             jdbc.queryForObject("SELECT pg_advisory_xact_lock(hashtextextended('auditflow/rules/' || ?, 0))",
@@ -74,7 +74,7 @@ public class AlertRuleRepository {
             jdbc.update("INSERT INTO alert_rules (" + AlertRuleRows.COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     AlertRuleRows.insertParams(rule));
             log(jdbc, Action.RULE_CREATED, null, rule);
-            return null;
+            return true;
         });
     }
 

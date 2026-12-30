@@ -245,8 +245,10 @@ oldest unsettled publication age, pending
 notifications and failed deliveries. These limits hold for all instances of a service together: a customer's event rate
 and the room for waiting events [in intake](#limits-that-copies-of-intake-share), the stored events that
 [wait for publication](PUBLICATION.md#how-much-may-wait), and [one alert on its way](DELIVERY.md#fairness-between-customers)
-for each customer. Other quotas and concurrency limits apply per instance. Size the total database connection budget across replicas. In each
-gateway a customer gets one download, one dry run and two look-ups at a time.
+for each customer, and what is expensive to read in the gateway. Other quotas and concurrency limits apply per instance.
+All pools together have to fit into [what the database accepts](DATABASE.md#connections).
+
+On all gateways together a customer gets one download, one dry run and two look-ups at a time.
 Look-ups are report summaries, the dashboard's statistics, and lists of events or
 alerts with a filter that no index serves: text, type, risk, anomaly or delivery.
 Lists of events by person and period, of alerts by rule and period, and of access records have no such limit.
@@ -254,17 +256,34 @@ An index has them in the order of the list, down to the ID, so a page reads a fe
 even if all events of a customer have the same time. All customers together get
 `audit.database.heavy-requests` (4) of the first two and
 `audit.database.look-ups` (4) of the others. The gateway does not start unless
-both together are fewer than `AUDIT_DATABASE_POOL` (10). A customer can replace or delete
-one rule at a time, because that can wait until alerting has recorded a batch. **Rule changes have no limit for all
-customers together.** As many customers as the pool has connections can hold all of them until alerting is done
-or the statement times out, and the others wait. Beyond a limit a request
+both together are fewer than `AUDIT_DATABASE_POOL` (10).
+
+The transaction that does the work claims a place in the database first, with advisory locks. It never waits for one.
+**If a gateway dies, its places are free** when its transactions end. That takes about a second if the process is gone, and
+at most 40 seconds if the whole machine is, or if it stands still: 10 for a statement and 30 without a new one. If the places cannot be
+counted, large requests get 503 and all others go on.
+
+A change of a rule can wait until alerting has recorded a batch, up to the 10 seconds of a statement. It keeps a connection
+for that time. So **each gateway** lets one change per customer and two of all customers wait like that, which is half of its look-ups.
+They take the places of look-ups there, so the other half and two more connections are always left for reads. The next change waits
+up to a second for its turn, without a connection. Every gateway counts these for itself, because they
+can only use up its own pool.
+
+**A download ends after 10 minutes** (`audit.database.report-timeout`), however slowly it is read, and after 20 seconds in which
+its reader takes nothing. The gateway then cuts the connection without the end of the answer. The browser
+reports a failed download, and the console saves nothing. The connection to the database and the place are
+free at that moment, also if the reader still has the last part of the answer to fetch. The
+access log keeps the entry, because part of the report has left.
+
+Beyond a limit a request
 gets 429, and the console asks once more after two seconds. The answer is the same
 whether the customer's own limit was reached or the one for all. Only the metric
-`auditflow.gateway.refused` tells them apart, with the tag `limit`. Because the
+`auditflow.gateway.refused` tells them apart, with the tag `limit`: `customer`, `shared`, or `unavailable` if
+the places could not be counted. Create an alarm for the last one. Because the
 limits are fixed, a customer can still draw conclusions from its own 429s. If it has
 nothing under way, others fill all the room at that moment. With the default limits
 they are at least two. If it does have something under way, it can also work out
-roughly how many requests the others have. And it knows whether those are look-ups, or
+roughly how many requests the others have, on all gateways. And it knows whether those are look-ups, or
 downloads and dry runs. It cannot tell who the others are or what they ask for. Never
 infer complete delivery from a green liveness probe. Create alarms for
 `auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed`,
@@ -494,7 +513,8 @@ What else can wait in a thread:
   sources can only fill the share of their customer. Of the two database connections
   for claims a customer uses one at a time. Its other claims wait up to two seconds and then get 503.
 - A small answer never waits. The connection holds all that it can ask for in one go.
-- Reports, summaries and dry runs have stricter limits of their own, `audit.database.heavy-requests`.
+- Reports, summaries and dry runs have [stricter limits of their own](#verification-and-incident-response). A
+  download that has run out of time holds only its thread until its last part is sent or 20 seconds pass without progress.
 
 `SlowClientsTest` and `AcceptedLedgerTest` hold these threads through the real services.
 

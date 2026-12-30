@@ -17,62 +17,62 @@ class HeavyWorkTest {
 
     @Test
     void oneOfAKindPerCustomer() {
-        heavy.run("acme", "a report", () -> {
+        heavy.run("acme", "a report", p1 -> {
             assertRefused("acme", "a report", "customer");
-            assertThat(heavy.<String>run("acme", "a dry run", () -> "another kind")).isEqualTo("another kind");
-            assertThat(heavy.<String>run("globex", "a report", () -> "another customer")).isEqualTo("another customer");
+            assertThat(heavy.<String>run("acme", "a dry run", p2 -> "another kind")).isEqualTo("another kind");
+            assertThat(heavy.<String>run("globex", "a report", p3 -> "another customer")).isEqualTo("another customer");
             return null;
         });
     }
 
     @Test
     void aFewForEverybodyTogether() {
-        heavy.run("acme", "a report", () -> heavy.run("globex", "a report", () -> {
+        heavy.run("acme", "a report", p1 -> heavy.run("globex", "a report", p2 -> {
             assertRefused("initech", "a report", "shared");
             return null;
         }));
-        assertThat(heavy.<String>run("initech", "a report", () -> "room again")).isEqualTo("room again");
+        assertThat(heavy.<String>run("initech", "a report", p3 -> "room again")).isEqualTo("room again");
     }
 
     @Test
     void workThatFailsOrIsRefusedMakesRoomToo() {
         for (int i = 0; i < 5; i++) {
-            assertThatThrownBy(() -> heavy.run("acme", "a report", () -> {
+            assertThatThrownBy(() -> heavy.run("acme", "a report", p1 -> {
                 throw new IllegalStateException("half way");
             })).hasMessage("half way");
         }
-        heavy.run("acme", "a report", () -> heavy.run("globex", "a report", () -> {
+        heavy.run("acme", "a report", p2 -> heavy.run("globex", "a report", p3 -> {
             for (int i = 0; i < 5; i++) {
                 assertRefused("initech", "a report", "shared");
             }
             return null;
         }));
-        assertThat(heavy.<String>run("initech", "a report", () -> "room")).isEqualTo("room");
+        assertThat(heavy.<String>run("initech", "a report", p4 -> "room")).isEqualTo("room");
     }
 
     @Test
     void twoLookUpsPerCustomerAndAFewForEverybody() {
-        heavy.lookUp("acme", () -> heavy.lookUp("acme", () -> {
-            assertRefused(() -> heavy.lookUp("acme", () -> null), "customer");
-            return heavy.lookUp("globex", () -> {
-                assertRefused(() -> heavy.lookUp("globex", () -> null), "shared");
-                assertRefused(() -> heavy.lookUp("initech", () -> null), "shared");
+        heavy.lookUp("acme", p1 -> heavy.lookUp("acme", p2 -> {
+            assertRefused(() -> heavy.lookUp("acme", p3 -> null), "customer");
+            return heavy.lookUp("globex", p4 -> {
+                assertRefused(() -> heavy.lookUp("globex", p5 -> null), "shared");
+                assertRefused(() -> heavy.lookUp("initech", p6 -> null), "shared");
                 return null;
             });
         }));
-        assertThat(heavy.<String>lookUp("initech", () -> "room again")).isEqualTo("room again");
-        assertThat(heavy.<String>lookUp("acme", () -> "room again")).isEqualTo("room again");
+        assertThat(heavy.<String>lookUp("initech", p7 -> "room again")).isEqualTo("room again");
+        assertThat(heavy.<String>lookUp("acme", p8 -> "room again")).isEqualTo("room again");
     }
 
     @Test
     void downloadsAndLookUpsDoNotRefuseEachOther() {
-        heavy.run("acme", "a report", () -> heavy.run("globex", "a report", () -> heavy.lookUp("acme", () ->
-                heavy.lookUp("acme", () -> heavy.lookUp("initech", () -> {
+        heavy.run("acme", "a report", p1 -> heavy.run("globex", "a report", p2 -> heavy.lookUp("acme", p3 ->
+                heavy.lookUp("acme", p4 -> heavy.lookUp("initech", p5 -> {
                     assertRefused("initech", "a report", "shared");
                     return null;
                 })))));
-        heavy.lookUp("acme", () -> heavy.lookUp("acme", () -> heavy.lookUp("globex", () -> {
-            assertThat(heavy.<String>run("acme", "a report", () -> "a download")).isEqualTo("a download");
+        heavy.lookUp("acme", p6 -> heavy.lookUp("acme", p7 -> heavy.lookUp("globex", p8 -> {
+            assertThat(heavy.<String>run("acme", "a report", p9 -> "a download")).isEqualTo("a download");
             return null;
         })));
     }
@@ -84,7 +84,7 @@ class HeavyWorkTest {
     }
 
     private void assertRefused(String customer, String what, String limit) {
-        assertRefused(() -> heavy.run(customer, what, () -> null), limit);
+        assertRefused(() -> heavy.run(customer, what, place -> null), limit);
     }
 
     /** By which limit is for the operator. To the customer it would say what the others are doing. */

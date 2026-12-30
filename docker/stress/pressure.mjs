@@ -4,7 +4,7 @@ import {setTimeout as sleep} from 'node:timers/promises';
 import {gateways,share} from './copies.mjs';
 import {token,tenants,perTenant,from,timestamp} from './fixture.mjs';
 
-// Several copies take turns. Each has its own limits, so more requests are admitted.
+// Several copies take turns and share their limits, so no more requests are admitted.
 const turns=share(gateways.length);
 const credentials=new Map(tenants.map(t=>[t,token(t,['customer-analysts'])]));
 async function preview(tenant) {
@@ -30,7 +30,7 @@ if (perTenant < 50000) {
   console.log('Partial dry-run check needs 50000 events per customer. Skipped for small rehearsal.');
 } else {
   // One private sentinel at the oldest timestamp plus 50,000 ordinary events.
-  // Four simultaneous expensive requests fit, and each customer gets only one dry run.
+  // Four simultaneous expensive requests fit in all copies together, and each customer gets only one dry run.
   // Balance the roster across bursts of at most 40, avoiding a small final
   // group that would fit entirely within the four available work slots.
   const groups=Math.ceil(tenants.length/40);

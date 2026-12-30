@@ -22,6 +22,9 @@ spring:
     username: ${AURORA_USERNAME:}
     password: ${AURORA_PASSWORD:}
     hikari:
+      # Two copies are supported. ConnectionBudget adds up all services and
+      # keeps this one from starting if the database accepts fewer.
+      maximum-pool-size: ${AUDIT_DATABASE_POOL:10}
       data-source-properties:
         logServerErrorDetail: false
   # Migrations run only in the dedicated schema job, before this service starts.

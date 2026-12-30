@@ -1,6 +1,7 @@
 package com.auditflow.ingestion.security;
 
 import com.auditflow.common.model.Identifiers;
+import com.auditflow.common.schema.ConnectionBudget;
 import com.auditflow.common.schema.RuntimeGuard;
 import com.auditflow.ingestion.intake.AcceptedBatch;
 import com.auditflow.ingestion.intake.SharedLimits;
@@ -29,6 +30,8 @@ final class EnrollmentRegistry implements SourceAuthority {
 
     private static final Pattern TOKEN = Pattern.compile("af1_[a-f0-9]{64}");
     private static final long MAX_WAIT_MILLIS = 2_000;
+    private static final int REGISTRY_CONNECTIONS = 8;
+    private static final int COVERAGE_CONNECTIONS = 2;
     private final HikariDataSource registry;
     /** A claim can wait for its source. Every request of every customer needs the other pool. */
     private final HikariDataSource coverage;
@@ -40,14 +43,20 @@ final class EnrollmentRegistry implements SourceAuthority {
             throw new IllegalStateException("PostgreSQL source enrollment requires SPRING_DATASOURCE_URL, "
                     + "SPRING_DATASOURCE_USERNAME and SPRING_DATASOURCE_PASSWORD");
         }
-        registry = new HikariDataSource(pool(url, user, password, 8));
+        registry = new HikariDataSource(pool(url, user, password, REGISTRY_CONNECTIONS));
         try {
             checkAvailable();
+            try (var connection = registry.getConnection()) {
+                ConnectionBudget.require(connection, RuntimeGuard.Workload.INGESTION, REGISTRY_CONNECTIONS + COVERAGE_CONNECTIONS);
+            }
         } catch (SQLException unavailable) {
             registry.close();
             throw new IllegalStateException("Cannot verify the source enrollment registry");
+        } catch (IllegalStateException tooMany) {
+            registry.close();
+            throw tooMany;
         }
-        HikariConfig claims = pool(url, user, password, 2);
+        HikariConfig claims = pool(url, user, password, COVERAGE_CONNECTIONS);
         // It connects with the first claim
         claims.setMinimumIdle(0);
         claims.setInitializationFailTimeout(-1);

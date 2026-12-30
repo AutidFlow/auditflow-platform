@@ -1,11 +1,14 @@
 package com.auditflow.gateway.data;
 
+import com.auditflow.gateway.data.HeavyWork.Place;
+import com.zaxxer.hikari.HikariDataSource;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.ArgumentPreparedStatementSetter;
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementCreator;
+import org.springframework.jdbc.datasource.DataSourceUtils;
 import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -13,7 +16,10 @@ import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import javax.sql.DataSource;
+import java.sql.Connection;
 import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Objects;
 import java.util.function.Function;
@@ -63,6 +69,7 @@ public class TenantJdbc {
     private final JdbcTemplate service;
     private final TransactionTemplate reading;
     private final TransactionTemplate writing;
+    private final TransactionTemplate writingApart;
     private final String statementTimeoutMs;
     private final String idleTimeoutMs;
 
@@ -74,18 +81,36 @@ public class TenantJdbc {
         this.reading.setReadOnly(true);
         this.reading.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         this.writing = new TransactionTemplate(transactions);
+        this.writingApart = new TransactionTemplate(transactions);
+        this.writingApart.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.statementTimeoutMs = Long.toString(statementTimeout.toMillis());
         this.idleTimeoutMs = Long.toString(idleTimeout.toMillis());
     }
 
     /** Runs {@code work} against this customer's rows, read-only and all of it on one snapshot. */
     public <T> T read(String customerId, Function<JdbcOperations, T> work) {
-        return within(reading, customerId, work);
+        requireNoTransaction();
+        return within(reading, customerId, null, work);
+    }
+
+    /** The same for large work, once it has its place among that of all gateways. */
+    public <T> T read(String customerId, Place place, Function<JdbcOperations, T> work) {
+        requireNoTransaction();
+        return within(reading, customerId, Objects.requireNonNull(place, "place"), work);
     }
 
     /** Runs {@code work} against this customer's rows: all of it happens, or none of it. */
     public <T> T write(String customerId, Function<JdbcOperations, T> work) {
-        return within(writing, customerId, work);
+        requireNoTransaction();
+        return within(writing, customerId, null, work);
+    }
+
+    /**
+     * What has to be on record before a {@link #read} goes on. It has a connection and a transaction
+     * of its own and is stored when this returns, whatever becomes of the read around it.
+     */
+    <T> T writeApart(String customerId, Function<JdbcOperations, T> work) {
+        return within(writingApart, customerId, null, work);
     }
 
     /** A query whose result is too large to hold: rows arrive a thousand at a time as they are read. */
@@ -98,17 +123,40 @@ public class TenantJdbc {
         };
     }
 
-    private <T> T within(TransactionTemplate transaction, String customerId, Function<JdbcOperations, T> work) {
-        Objects.requireNonNull(customerId, "customerId");
+    private static void requireNoTransaction() {
         if (TransactionSynchronizationManager.isActualTransactionActive()) {
             // Joining it would leave whatever runs after this, in the
             // transaction around it, with this customer's rows.
             throw new IllegalStateException("a customer's scope cannot be opened inside another transaction");
         }
+    }
+
+    private <T> T within(TransactionTemplate transaction, String customerId, Place place, Function<JdbcOperations, T> work) {
+        Objects.requireNonNull(customerId, "customerId");
         return transaction.execute(status -> service.execute((ConnectionCallback<T>) connection -> {
+            if (place != null) {
+                place.whenTimeIsUp(() -> drop(service.getDataSource(), connection));
+            }
             JdbcTemplate tenant = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
             tenant.queryForObject(ENTER, (rs, i) -> true, customerId, statementTimeoutMs, idleTimeoutMs);
+            if (place != null) {
+                place.claim(tenant);
+            }
             return work.apply(tenant);
         }));
+    }
+
+    /** The pool can open another one at once, although a thread still has this one. Whatever that thread does with it fails. */
+    private static void drop(DataSource pool, Connection connection) {
+        Connection pooled = DataSourceUtils.getTargetConnection(connection);
+        try {
+            if (pool.isWrapperFor(HikariDataSource.class)) {
+                pool.unwrap(HikariDataSource.class).evictConnection(pooled);
+            } else {
+                pooled.abort(Runnable::run);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("A connection could not be dropped", e);
+        }
     }
 }

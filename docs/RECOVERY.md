@@ -83,7 +83,9 @@ repository does not configure them. Prove each one in the target environment.
    alerting identity must be allowed to describe the enriched topic, or it
    cannot set a failed event aside. The gateway does not start with an
    `AUDIT_DATABASE_POOL` below 9, unless you
-   [lower its two limits](SECURITY.md#verification-and-incident-response).
+   [lower its two limits](SECURITY.md#verification-and-incident-response). No service starts
+   if the database accepts [fewer connections](DATABASE.md#connections) than all of them need. An older gateway beside
+   a new one counts its large requests for itself.
 6. Check one report per customer. Coverage starts at the upgrade. Earlier
    periods are unverified and stay so.
 

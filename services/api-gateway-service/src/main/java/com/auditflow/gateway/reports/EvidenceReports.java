@@ -10,14 +10,17 @@ import com.auditflow.gateway.data.AccessLog;
 import com.auditflow.gateway.data.EventCounts;
 import com.auditflow.gateway.data.EventCounts.Dimension;
 import com.auditflow.gateway.data.HeavyWork;
+import com.auditflow.gateway.data.HeavyWork.Place;
 import com.auditflow.gateway.data.TenantJdbc;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.jdbc.core.ResultSetExtractor;
 import org.springframework.stereotype.Component;
 
 import java.io.BufferedWriter;
+import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
@@ -26,6 +29,7 @@ import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -41,7 +45,9 @@ import java.util.Map;
  * thousand events at a time, so ten events and ten million take the same
  * memory. The numbers and the coverage at the top and the lines below come
  * from one snapshot and agree even while events keep arriving. If they do
- * not, the report breaks off instead of ending.
+ * not, the report breaks off instead of ending. It does so too when it has
+ * taken longer than {@code audit.database.report-timeout}, because it holds a
+ * connection and a place that others wait for, however slowly it is read.
  *
  * <p>Each line names the object in the evidence bucket that holds the
  * original and the SHA-256 of the event's own line in it. The bucket is
@@ -58,21 +64,27 @@ public class EvidenceReports {
     private final TenantJdbc tenant;
     private final HeavyWork heavy;
     private final AccessLog accessLog;
+    private final Duration longest;
 
-    public EvidenceReports(TenantJdbc tenant, HeavyWork heavy, AccessLog accessLog) {
+    public EvidenceReports(TenantJdbc tenant, HeavyWork heavy, AccessLog accessLog,
+                           @Value("${audit.database.report-timeout:10m}") Duration longest) {
+        if (longest.isNegative() || longest.isZero()) {
+            throw new IllegalArgumentException("audit.database.report-timeout must be longer than 0");
+        }
         this.tenant = tenant;
         this.heavy = heavy;
         this.accessLog = accessLog;
+        this.longest = longest;
     }
 
     /** The numbers at the top of the report, without the report. */
     public ReportSummary summary(String customerId, Framework framework, Instant from, Instant to) {
-        return heavy.lookUp(customerId, () -> tenant.read(customerId, jdbc -> summarise(jdbc, customerId, framework, from, to)));
+        return heavy.lookUp(customerId, place -> tenant.read(customerId, place, jdbc -> summarise(jdbc, customerId, framework, from, to)));
     }
 
     /**
      * Writes the report to what {@code destination} opens, and leaves that
-     * open. Recorded in the customer's access log first.
+     * open. Recorded in the customer's access log before anything is read.
      *
      * @throws IOException when the destination does; the report is then cut short, as it
      *                     is after any other exception, and does not have its end
@@ -80,14 +92,14 @@ public class EvidenceReports {
     public void write(String customerId, Framework framework, Instant from, Instant to, Format format,
                       Destination destination) throws IOException {
         try {
-            heavy.run(customerId, "a report", () -> {
-                accessLog.downloaded(customerId, framework.id(),
-                        Map.of("from", from.toString(), "to", to.toString(), "format", format.name()));
-                return tenant.read(customerId, jdbc -> {
+            heavy.run(customerId, "a report", longest, place ->
+                tenant.read(customerId, place, jdbc -> {
+                    accessLog.downloaded(customerId, framework.id(),
+                            Map.of("from", from.toString(), "to", to.toString(), "format", format.name()));
                     ReportSummary summary = summarise(jdbc, customerId, framework, from, to);
                     try {
                         Writer writer = new BufferedWriter(new OutputStreamWriter(
-                                destination.open(summary.coverage().status()), StandardCharsets.UTF_8), 32 * 1024);
+                                inTime(place, destination.open(summary.coverage().status())), StandardCharsets.UTF_8), 32 * 1024);
                         Layout layout = format == Format.CSV ? new CsvLayout(writer) : new TextLayout(writer);
                         layout.start(customerId, framework, summary);
                         Map<String, Long> byControl = new HashMap<>();
@@ -105,11 +117,21 @@ public class EvidenceReports {
                         throw new UncheckedIOException(e);
                     }
                     return null;
-                });
-            });
+                }));
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
+    }
+
+    /** The database is not asked while a thousand events are written, and that can take a reader any time it likes. */
+    private static OutputStream inTime(Place place, OutputStream out) {
+        return new FilterOutputStream(out) {
+            @Override
+            public void write(byte[] bytes, int offset, int length) throws IOException {
+                place.requireTime();
+                out.write(bytes, offset, length);
+            }
+        };
     }
 
     /** Adds what it writes to {@code byControl}, the way {@code audit_event_dimensions()} counts it. */

@@ -158,6 +158,7 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `INTAKE_COPIES` | 1 | Copies of the ingestion service, 1 to 3 |
 | `ENRICHMENT_COPIES`, `GATEWAY_COPIES`, `ALERTING_COPIES` | 1, 1, 1 | Copies of these services, 1 or 2 each. See [below](#run-several-copies). |
 | `LIVE_READER` | warmup | When the live reader runs: `off`, `warmup` or `scored`. It takes the whole warm-up or the whole scored time. |
+| `AUDITORS` | 0 | 1 lets [auditors](auditors.mjs) work during the load, see [below](#let-auditors-work-during-the-load) |
 | `DIAGNOSE` | 0 | 1 explains [the publication queue](#explain-the-publication-queue) and [the delivery of alerts](#explain-the-delivery-of-alerts). This costs time. |
 | `ANALYZE_AT`, `ANALYZE_TABLES` | none, both tables | Refresh the statistics of `event_publications`, `audit_events` or both with `ANALYZE`, this many seconds after the load began |
 | `PAUSE_STAGE`, `PAUSE_AT`, `PAUSE_SECONDS` | none | Stop `storage` or `publication` on purpose, this long after the load began. Zero seconds, the default, lasts until the result is taken. |
@@ -334,6 +335,21 @@ the percentiles of these two times from the first attempt.
 `lookups` in the file has the longest time that an event stayed hidden under `hidden`,
 and each contradiction with its reason and times under `contradictions`.
 
+### Let auditors work during the load
+
+```bash
+AUDITORS=1 GATEWAY_COPIES=2 bash docker/stress/run.sh --measured
+```
+
+A client with an address of its own works for all customers from the start of the load until
+shortly before the end of the scored time. Five customers export a report over a slow line, again and
+again, and one of them always gives up on the way. Four preview a rule. The others search, and
+read lists, the statistics and summaries. As the console does, it asks once more after a 429.
+
+The run fails if an ordinary list is refused or 95% of them take longer than 2 seconds, if the lines of a report
+disagree with its totals, or if an answer names another customer. `auditors.json` has the numbers.
+How often look-ups were refused is only reported. That depends on how many are under way at the same time.
+
 ### Run several copies
 
 ```bash
@@ -359,7 +375,8 @@ with one of them. The loader therefore calls each copy by the name of its contai
 - The other checks follow the settings. All partitions must be assigned, and each
   copy of enrichment and alerting must have some, before the load and at the end.
   The number of containers must be exact, and none may have restarted.
-- Copies of intake share their limits for customers and partitions, but not the one for addresses. The
+- Copies of intake share their limits for customers and partitions, but not the one for addresses. Copies
+  of the gateway share the limits for reports, previews and look-ups. The
   limit of 48,000 waiting raw records is the same for any number of copies.
   A run that exceeds it writes its result and then exits with 1.
 
