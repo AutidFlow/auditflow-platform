@@ -101,7 +101,8 @@ docker compose -p auditflow-demo --profile demo down
    [control catalogue](shared/common-lib/src/main/resources/compliance/controls.json).
    Batch sinks run in Spring order. S3 evidence comes first, followed by
    Postgres rows with object keys and line digests, then
-   `audit-events-enriched` without `rawLog`. Preserve tenant and event IDs
+   `audit-events-enriched` without `rawLog`. `PublicationGate` stops reading a raw
+   partition when [too many stored events wait](docs/PUBLICATION.md#how-much-may-wait). Preserve tenant and event IDs
    together on every join and deduplication key. Positions belong to one
    topic ID. Never store from another topic of the same name. Check every
    implementer when changing a `shared/common-lib` interface.

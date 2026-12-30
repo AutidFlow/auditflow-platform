@@ -2,7 +2,7 @@
 
 ## Before enabling traffic
 
-Run the schema job through V19 or later before starting the new sender.
+Run the schema job through V20 or later before starting the new sender.
 Drain old workers first. Reconcile existing receipts and pending attempts
 after migration. Start enrichment and alerting with separate runtime
 logins. Only the trusted provisioning process may change destination approvals.

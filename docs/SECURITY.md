@@ -266,14 +266,21 @@ roughly how many requests the others have. And it knows whether those are look-u
 downloads and dry runs. It cannot tell who the others are or what they ask for. Never
 infer complete delivery from a green liveness probe. Create alarms for
 `auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed`,
-`auditflow.enrichment.disputed`, `auditflow.enrichment.topic.replaced` and
-`auditflow.enrichment.log.lost`. Each one means that somebody has to act:
+`auditflow.enrichment.disputed`, `auditflow.enrichment.topic.replaced`,
+`auditflow.enrichment.log.lost` and
+`auditflow.enrichment.publication.unverified`. Each one means that somebody has to act:
 on [a damaged or disputed record](RECOVERY.md#damaged-records),
-[a replaced topic](PUBLICATION.md#a-recreated-raw-topic) or
-[a lost log](PUBLICATION.md#a-raw-topic-that-lost-its-log).
+[a replaced topic](PUBLICATION.md#a-recreated-raw-topic),
+[a lost log](PUBLICATION.md#a-raw-topic-that-lost-its-log) or
+[a batch that failed its check](PUBLICATION.md#a-batch-that-fails-its-check).
+Create one for `auditflow.enrichment.publication.held` too, because the consumer lag
+does not show a partition that [waits for publication](PUBLICATION.md#how-much-may-wait).
 
 Customers share raw partitions, so a backlog from one of them can delay the
-events of another. A customer whose events wait sees them as not stored yet in
+events of another. That includes a customer with [too many stored events that wait for
+publication](PUBLICATION.md#how-much-may-wait): its partition is not read any further. Customers
+on other partitions are not affected, and one customer can take at most a fifth of
+the room for waiting events by default. A customer whose events wait sees them as not stored yet in
 a report. That says something about the customer's own data only. The time
 through which the deployment has stored everything is closed to customers.
 
@@ -357,6 +364,11 @@ the partition count can move a customer's future events ahead of earlier
 ones. Plan a controlled cutover with intake paused, consumers drained
 and offsets, evidence, rule ownership and alert counts reconciled first.
 Keep the original topics available for recovery.
+
+Enrichment also [limits the stored events that wait for
+publication](PUBLICATION.md#how-much-may-wait). At a limit it stops reading a raw partition. The
+backlog then grows there, and the feedback loop below refuses new batches.
+Without that loop only the retention of the raw topic ends its growth.
 
 In this overlay the per-customer sustained rate is 6,000 events/s per
 ingestion instance, with a 20,000-event burst. The normal setting is

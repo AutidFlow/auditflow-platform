@@ -171,6 +171,37 @@ class SchemaTest extends DatabaseTest {
                 .isInstanceOf(DataAccessException.class).rootCause().hasMessageContaining("incomplete application migrations");
     }
 
+    @Test
+    void upgradeFromV19KeepsWaitingPublicationsAndRefusesNone() {
+        JdbcTemplate old = newDatabase("upgrade_v19");
+        flyway(old).target("19").load().migrate();
+        old.update("""
+                INSERT INTO event_publications (customer_id, event_ids, evidence_keys, evidence_sha256, payload, acknowledged_at)
+                VALUES ('first', ARRAY['same'], ARRAY['k'], ARRAY['d'], '\\x00', NULL),
+                       ('second', ARRAY['same'], ARRAY['k'], ARRAY['d'], NULL, now())
+                """);
+        old.update("""
+                UPDATE event_publications SET attempts = 1, lease_token = gen_random_uuid(), lease_until = clock_timestamp() + interval '30 seconds'
+                 WHERE customer_id = 'first'
+                """);
+        var before = old.queryForList("SELECT to_jsonb(p)::text FROM event_publications p ORDER BY id", String.class);
+
+        flyway(old).load().migrate();
+
+        assertThat(old.queryForList("SELECT (to_jsonb(p) - 'refused_at')::text FROM event_publications p ORDER BY id", String.class)).isEqualTo(before);
+        assertThat(old.queryForList("SELECT FROM event_publications WHERE refused_at IS NOT NULL")).isEmpty();
+        // What a copy of the release before it does with the batch that it holds
+        assertThat(old.update("""
+                UPDATE event_publications SET acknowledged_at = clock_timestamp(), lease_token = NULL, lease_until = NULL
+                 WHERE customer_id = 'first' AND lease_until > clock_timestamp()
+                """)).isOne();
+        assertThat(old.queryForList("SELECT FROM event_publications WHERE payload IS NOT NULL")).isEmpty();
+        old.execute("SELECT auditflow_require_schema_20(current_schema)");
+        old.execute("DELETE FROM flyway_schema_history WHERE version='20'");
+        assertThatThrownBy(() -> old.execute("SELECT auditflow_require_schema_20(current_schema)"))
+                .isInstanceOf(DataAccessException.class).rootCause().hasMessageContaining("incomplete application migrations");
+    }
+
     private static List<String> contents(JdbcTemplate database, String table) {
         return database.queryForList("SELECT (" + (table.equals("ingestion_sources") ? "to_jsonb(t) - 'earliest_event_at'"
                 : table.equals("event_conflicts") ? "to_jsonb(t) - 'occurred_at' - 'source_sha256'" : "to_jsonb(t)") + ")::text FROM " + table + " t ORDER BY 1", String.class);
