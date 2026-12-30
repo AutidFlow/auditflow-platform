@@ -325,6 +325,8 @@ class PublicationQueueIntegrationTest {
     void aPlanFromTheFirstMinuteDoesNotReadAllEventsOfTheCustomerLater() {
         owner.execute("ALTER TABLE audit_events SET (autovacuum_enabled = off)");
         owner.execute("ALTER TABLE event_publications SET (autovacuum_enabled = off)");
+        // What PostgreSQL learned about the rows of earlier tests outlives TRUNCATE. A new database knows nothing
+        owner.execute("DELETE FROM pg_statistic WHERE starelid IN ('audit_events'::regclass, 'event_publications'::regclass)");
         var connection = new SingleConnectionDataSource(POSTGRES.getJdbcUrl(), "writer", "local-fixture", true);
         try {
             var session = new JdbcTemplate(connection);
