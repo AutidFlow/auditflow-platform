@@ -13,10 +13,12 @@ import java.util.List;
  * @param occurredAt when the event happened
  * @param suppressed how many alerts of the same rule were held back since the last one anybody was told about
  * @param slow       whether the last attempt for this customer kept its sender waiting
+ * @param hanging    whether it did so and no answer came at all
  */
 public record Alert(String alertId, String customerId, String ruleName,
                     List<String> channels, List<String> notified, int attempt,
-                    String eventType, String action, String risk, Instant occurredAt, long suppressed, boolean slow) {
+                    String eventType, String action, String risk, Instant occurredAt, long suppressed,
+                    boolean slow, boolean hanging) {
 
     /** The channels still to be told. */
     public List<String> owed() {

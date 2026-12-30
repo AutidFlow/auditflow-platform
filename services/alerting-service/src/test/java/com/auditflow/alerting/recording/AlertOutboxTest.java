@@ -58,7 +58,7 @@ class AlertOutboxTest {
     /** Ends a claim after a quick attempt. No receiver asked us to wait. */
     private static boolean settle(AlertOutbox outbox, Alert alert, List<String> notified, Duration retryIn) {
         String failure = notified.containsAll(alert.owed()) ? null : "HTTP 500";
-        return outbox.settle(alert, notified, retryIn, new Attempt(failure, Duration.ZERO, false));
+        return outbox.settle(alert, notified, retryIn, new Attempt(failure, Duration.ZERO, false, false));
     }
 
     /** Every column of every alert. */
@@ -423,7 +423,7 @@ class AlertOutboxTest {
         Alert first = claim(8).get(0);
         assertThat(other.claim(8, 8, ofMinutes(1))).isEmpty();
 
-        outbox.settle(first, List.of(), Duration.ZERO, new Attempt("HTTP 429", ofMinutes(3), false));
+        outbox.settle(first, List.of(), Duration.ZERO, new Attempt("HTTP 429", ofMinutes(3), false, false));
         assertThat(other.claim(8, 8, ofMinutes(1))).as("the receiver has asked us to wait").isEmpty();
         timePasses(ofMinutes(2));
         assertThat(other.claim(8, 8, ofMinutes(1))).isEmpty();
@@ -470,7 +470,7 @@ class AlertOutboxTest {
             }
         }
         claim(12).forEach(alert -> outbox.settle(alert, List.of("slack"), null,
-                new Attempt(null, Duration.ZERO, alert.customerId().startsWith("slow"))));
+                new Attempt(null, Duration.ZERO, alert.customerId().startsWith("slow"), false)));
 
         List<Alert> drawn = outbox.claim(5, 2, ofMinutes(1));
         assertThat(drawn).filteredOn(Alert::slow).hasSize(2).allMatch(alert -> alert.customerId().startsWith("slow"));
@@ -478,6 +478,37 @@ class AlertOutboxTest {
         assertThat(outbox.claim(5, 0, ofMinutes(1))).hasSize(3).noneMatch(Alert::slow);
         assertThat(outbox.claim(5, 0, ofMinutes(1))).as("only slow ones are left").isEmpty();
         assertThat(claim(12)).hasSize(4).allMatch(Alert::slow);
+    }
+
+    @Test
+    void thoseThatHangAndThoseThatAnswerLateTakeTurnsHoweverManyThereAre() {
+        List<String> customers = List.of("hanging-1", "hanging-2", "hanging-3", "hanging-4", "late");
+        for (String customer : customers) {
+            for (int i = 0; i < 4; i++) {
+                fires(save(rule(customer + "-" + i, customer, "slack")), customer + "-" + i);
+            }
+        }
+        claim(5).forEach(this::settleSlowly);
+
+        List<String> served = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            Alert alert = claim(1).get(0);
+            served.add(alert.customerId());
+            settleSlowly(alert);
+        }
+
+        // the late one has work all the time, and still each of the others is tried again
+        assertThat(served).filteredOn("late"::equals).hasSize(3);
+        assertThat(served).filteredOn(customer -> !customer.equals("late")).hasSize(3).doesNotHaveDuplicates();
+        for (int i = 1; i < served.size(); i++) {
+            assertThat(served.get(i).equals("late")).as("%s", served).isNotEqualTo(served.get(i - 1).equals("late"));
+        }
+    }
+
+    private void settleSlowly(Alert alert) {
+        boolean hanging = alert.customerId().startsWith("hanging");
+        outbox.settle(alert, hanging ? List.of() : List.of("slack"), hanging ? ofMinutes(5) : null,
+                new Attempt(hanging ? "no answer" : null, Duration.ZERO, true, hanging));
     }
 
     @Test

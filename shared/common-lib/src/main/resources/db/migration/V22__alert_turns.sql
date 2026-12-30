@@ -22,10 +22,12 @@ CREATE TABLE ${flyway:defaultSchema}.alert_turns (
     -- way, and afterwards the time until which the receiver has asked us to wait.
     free_at timestamptz NOT NULL DEFAULT now(),
     -- The last attempt kept a sender waiting. Such customers share a part of the senders.
-    slow boolean NOT NULL DEFAULT false
+    slow boolean NOT NULL DEFAULT false,
+    -- It did so and no answer came at all. Those that answered late take turns with these.
+    hanging boolean NOT NULL DEFAULT false
 ) WITH (fillfactor = 50);
 REVOKE ALL ON ${flyway:defaultSchema}.alert_turns FROM PUBLIC;
-GRANT SELECT, UPDATE (alert_id, free_at, slow) ON ${flyway:defaultSchema}.alert_turns TO auditflow_alerting;
+GRANT SELECT, UPDATE (alert_id, free_at, slow, hanging) ON ${flyway:defaultSchema}.alert_turns TO auditflow_alerting;
 
 -- Without its row a customer would never get an alert, so no writer can forget it.
 -- In order, so that two batches with the same new customers cannot wait for each other.

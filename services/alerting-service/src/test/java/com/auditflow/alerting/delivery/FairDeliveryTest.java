@@ -73,13 +73,17 @@ class FairDeliveryTest {
     }
 
     private void startTwoReplicas() {
+        startReplicas(2, SETTINGS);
+    }
+
+    private void startReplicas(int count, DeliverySettings settings) {
         StandardEnvironment test = new StandardEnvironment();
         test.setActiveProfiles("test");
         String routes = webhooks.entrySet().stream().map(Object::toString).collect(Collectors.joining(","));
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < count; i++) {
             AlertDispatcher one = new AlertDispatcher(outbox(),
                     Map.of("slack", new NotifierConfig(TestDatabase.sender()).slack(routes, test)),
-                    SETTINGS, false, URI.create("https://console.example/"), new SimpleMeterRegistry());
+                    settings, false, URI.create("https://console.example/"), new SimpleMeterRegistry());
             replicas.add(one);
             one.start();
         }
@@ -128,6 +132,54 @@ class FairDeliveryTest {
         assertThat(waits.get(47)).as("seconds until 95%% had arrived, of %s", waits).isLessThan(30);
         assertThat(jdbc().queryForObject("SELECT count(*) FROM alert_history WHERE delivery = 'PENDING'", Integer.class))
                 .as("the others still wait").isGreaterThan(50);
+    }
+
+    /** With as many alerts each that none of them runs out of work. */
+    private void hanging(int customers) {
+        for (int i = 0; i < customers; i++) {
+            receiver("hanging-" + i, NEVER);
+            for (int n = 0; n < 12; n++) {
+                fires("hanging-" + i + "-" + n, "hanging-" + i);
+            }
+        }
+    }
+
+    private static void awaitThatAllHaveHungOnce(int customers) {
+        await().atMost(ofSeconds(90)).until(() -> jdbc().queryForObject(
+                "SELECT count(DISTINCT customer_id) FROM alert_history WHERE customer_id LIKE 'hanging-%' AND failures IS NOT NULL",
+                Integer.class) == customers);
+    }
+
+    @Test
+    void aSingleWorkerIsNotLeftToTheReceiversThatHang() {
+        hanging(1);
+        IntStream.range(0, 3).forEach(i -> receiver("healthy-" + i, Answer.of(200)));
+        startReplicas(1, new DeliverySettings(1, ofSeconds(15), ofSeconds(1), 6, ofMinutes(5)));
+        awaitThatAllHaveHungOnce(1);
+
+        IntStream.range(0, 3).forEach(i -> fires("healthy-" + i, "healthy-" + i));
+
+        // one attempt that hangs, a poll, and room for a slow machine
+        await().atMost(ofSeconds(15)).until(() ->
+                IntStream.range(0, 3).allMatch(i -> delivery("healthy-" + i).equals("SENT")));
+        int before = requests("hanging-0").size();
+        await().atMost(ofSeconds(20)).until(() -> requests("hanging-0").size() > before);
+    }
+
+    @Test
+    void aReceiverThatAnsweredLateOnceDoesNotWaitForAllThatHang() {
+        hanging(12);
+        receiver("healthy", Answer.of(200).after(ofMillis(1200)), Answer.of(200));
+        // Two of the workers are for slow customers. Each round of those that hang takes 30 seconds.
+        startReplicas(1, SETTINGS);
+        awaitThatAllHaveHungOnce(12);
+        fires("late", "healthy");
+        await().atMost(ofSeconds(15)).until(() -> delivery("late").equals("SENT"));
+
+        fires("next", "healthy");
+
+        // one attempt that hangs, a poll, and room for a slow machine
+        await().atMost(ofSeconds(12)).until(() -> delivery("next").equals("SENT"));
     }
 
     @Test

@@ -94,7 +94,8 @@ audit:
     delivery:
       # Alerts on their way at the same time in this instance, and never two
       # of one customer in all instances. Customers whose last attempt took
-      # longer than a second share half of the workers.
+      # longer than a second share half of the workers, or half of the time
+      # of a single one.
       workers: 8
       # If the instance dies, the other alerts of a customer wait this long
       # too, plus one poll-interval. It can be short, because others skip an

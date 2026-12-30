@@ -35,7 +35,7 @@ class PlanProbeTest {
             jdbc().execute("SET LOCAL plan_cache_mode = force_generic_plan");
             prepare("record_alerts", AlertOutbox.INSERT,
                     "varchar[], varchar[], varchar[], varchar[], varchar[], varchar[], varchar[], bigint");
-            prepare("claim_alerts", AlertOutbox.CLAIM, "bigint, bigint, bigint, bigint");
+            prepare("claim_alerts", AlertOutbox.CLAIM, "boolean, bigint, bigint, bigint, bigint");
             try {
                 // EXPLAIN ANALYZE really inserts and claims. Give both plans the same starting point.
                 Object emptyBatch = tx.createSavepoint();
@@ -65,7 +65,7 @@ class PlanProbeTest {
             jdbc().execute("ANALYZE alert_turns");
             // The row policies of the service are part of its plans.
             jdbc().execute("SET LOCAL ROLE auditflow_alerting");
-            prepare("claim_alerts", AlertOutbox.CLAIM, "bigint, bigint, bigint, bigint");
+            prepare("claim_alerts", AlertOutbox.CLAIM, "boolean, bigint, bigint, bigint, bigint");
             try {
                 for (String plans : List.of("force_generic_plan", "force_custom_plan")) {
                     jdbc().execute("SET LOCAL plan_cache_mode = " + plans);
@@ -97,7 +97,7 @@ class PlanProbeTest {
 
     private static long alertsReadByAClaim(TransactionStatus tx) {
         Object before = tx.createSavepoint();
-        JsonNode claim = explain("claim_alerts(4, 8, 60000, 3600000)");
+        JsonNode claim = explain("claim_alerts(false, 4, 8, 60000, 3600000)");
         assertThat(claim.path("Actual Rows").asInt()).isOne();
         tx.rollbackToSavepoint(before);
         return alertsRead(claim);
@@ -157,7 +157,7 @@ class PlanProbeTest {
                 UPDATE alert_history SET next_attempt_at = now() - interval '1 second'
                 WHERE delivery = 'PENDING' AND rule_id = ?
                 """, PREFIX + 0)).isOne();
-        JsonNode claim = explain("claim_alerts(4, 8, 60000, 3600000)");
+        JsonNode claim = explain("claim_alerts(false, 4, 8, 60000, 3600000)");
         assertThat(claim.path("Actual Rows").asInt()).isOne();
         assertThat(jdbc().queryForObject("""
                 SELECT rule_id FROM alert_history WHERE attempts = 1

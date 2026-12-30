@@ -27,7 +27,7 @@ record DeliverySettings(int workers, Duration lease, Duration pollInterval, int 
 
     /**
      * How many workers customers may use whose last attempt was slow. The others are left to everybody else,
-     * however many receivers hang. With a single worker there is nothing to divide.
+     * however many receivers hang. A single worker is divided by time, see {@link AlertDispatcher}.
      */
     int slowWorkers() {
         return Math.max(1, workers / 2);

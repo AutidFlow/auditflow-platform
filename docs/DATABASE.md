@@ -163,7 +163,7 @@ V22 adds `alert_turns`, which lets the instances of the alerting service
 `alert_history.failures` with the reason for each repeated attempt. A trigger adds the
 row of a customer with its first pending alert. Only the owner and
 `auditflow_alerting` can read the table. It holds customer and alert IDs, times
-and whether the last receiver was slow.
+and whether the last receiver was slow or gave no answer.
 
 Stop alerting during the upgrade. An older instance ignores the turns, so beside a new one
 a customer could have two alerts on their way. Each alert still has only one sender.

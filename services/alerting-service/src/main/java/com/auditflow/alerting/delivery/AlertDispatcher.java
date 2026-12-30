@@ -40,9 +40,11 @@ import java.util.concurrent.atomic.AtomicLong;
  *
  * <p>A receiver that hangs occupies its worker for five seconds. After that its
  * customer counts as slow, and all slow customers together get at most
- * {@linkplain DeliverySettings#slowWorkers half} of the workers. The first quick
- * answer ends that. Only the time matters: a receiver that refuses
- * at once is in nobody's way.
+ * {@linkplain DeliverySettings#slowWorkers half} of the workers. A single worker
+ * gives them half of its time: after each of their attempts it is free for the
+ * others for as long as that took. The first quick answer ends that. Only the
+ * time matters: a receiver that refuses at once is in nobody's way. A late answer
+ * counts as slow too, but those customers take turns with all that hang.
  */
 @Component
 class AlertDispatcher implements SmartLifecycle {
@@ -161,6 +163,7 @@ class AlertDispatcher implements SmartLifecycle {
             idleSlowWorkers.acquireUninterruptibly();
         }
         workers.execute(() -> {
+            long began = System.nanoTime();
             Duration pause = Duration.ZERO;
             try {
                 pause = deliver(alert);
@@ -169,17 +172,26 @@ class AlertDispatcher implements SmartLifecycle {
                 // the alert is sent again: twice is better than never.
                 log.warn("Could not settle alert {}: {}", alert.alertId(), cause(e));
             } finally {
-                if (alert.slow()) {
+                if (alert.slow() && settings.workers() == 1) {
+                    after(Duration.ofNanos(System.nanoTime() - began), () -> {
+                        idleSlowWorkers.release();
+                        wake.release();
+                    });
+                } else if (alert.slow()) {
                     idleSlowWorkers.release();
                 }
                 idleWorkers.release();
                 wake.release();
                 if (!pause.isZero()) {
                     // The database keeps the pause. Without this we would only look at the next poll.
-                    CompletableFuture.delayedExecutor(pause.toMillis(), TimeUnit.MILLISECONDS).execute(wake::release);
+                    after(pause, wake::release);
                 }
             }
         });
+    }
+
+    private static void after(Duration wait, Runnable action) {
+        CompletableFuture.delayedExecutor(wait.toMillis(), TimeUnit.MILLISECONDS).execute(action);
     }
 
     /** @return how long the customer's other alerts have to wait */
@@ -190,11 +202,13 @@ class AlertDispatcher implements SmartLifecycle {
         Duration pause = Duration.ZERO;
         String failure = null;
         AtomicLong waited = new AtomicLong();
+        boolean hanging = false;
         for (String channel : owed) {
             String refusal = alert.alertId() + " " + channel;
             if (refusals.contains(refusal)) {
                 continue;
             }
+            long waitedBefore = waited.get();
             var attempt = outbox.whileClaimed(alert, () -> {
                 long began = System.nanoTime();
                 Outcome result = send(alert, channel);
@@ -204,7 +218,7 @@ class AlertDispatcher implements SmartLifecycle {
                     // Commit success now. Renew from completion if another channel is outstanding.
                     if (notified.size() < owed.size()) {
                         outbox.checkpoint(alert, notified, settings.lease());
-                    } else if (!outbox.settle(alert, notified, null, new Attempt(null, Duration.ZERO, slow(waited)))) {
+                    } else if (!outbox.settle(alert, notified, null, new Attempt(null, Duration.ZERO, slow(waited.get()), false))) {
                         throw new IllegalStateException("Could not record channel delivery");
                     }
                 } else if (!result.notBefore().isZero()) {
@@ -216,6 +230,7 @@ class AlertDispatcher implements SmartLifecycle {
                 return pause;
             }
             Outcome outcome = attempt.get();
+            hanging |= !outcome.answered() && slow(waited.get() - waitedBefore);
             pause = longer(pause, outcome.notBefore());
             if (outcome.result() == Outcome.Result.SENT) {
                 log.info("Alert {}: {} of customer {} told", alert.alertId(), channel, alert.customerId());
@@ -236,7 +251,7 @@ class AlertDispatcher implements SmartLifecycle {
         }
         // A complete set was settled in the last successful channel transaction.
         if (notified.isEmpty() || notified.size() < owed.size()) {
-            outbox.settle(alert, notified, retryIn, new Attempt(failure, pause, slow(waited)));
+            outbox.settle(alert, notified, retryIn, new Attempt(failure, pause, slow(waited.get()), hanging));
         }
         return pause;
     }
@@ -271,8 +286,8 @@ class AlertDispatcher implements SmartLifecycle {
                 "result", result).increment();
     }
 
-    private static boolean slow(AtomicLong nanoseconds) {
-        return nanoseconds.get() > SLOW.toNanos();
+    private static boolean slow(long nanoseconds) {
+        return nanoseconds > SLOW.toNanos();
     }
 
     /** Without the wrapper, which quotes the whole statement. */

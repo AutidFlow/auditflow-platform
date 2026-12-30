@@ -130,7 +130,8 @@ public class AlertOutbox {
      * Nobody claims or settles without the turn, so the oldest alert still is.
      *
      * <p>Customers whose last attempt was slow come first, but only up to their
-     * share. All other places are for the rest.
+     * share. All other places are for the rest. Within that share those that
+     * answered late and those that hang take turns, as {@link #hangingNext} says.
      *
      * <p>An earlier attempt that left no reason was cut off, and says so now.
      *
@@ -153,7 +154,7 @@ public class AlertOutbox {
             ), slow AS (
                 SELECT t.customer_id FROM waiting w JOIN alert_turns t ON t.customer_id = w.customer_id
                 WHERE w.next_attempt_at <= now() AND t.free_at <= now() AND t.slow
-                ORDER BY t.free_at LIMIT ? FOR UPDATE OF t SKIP LOCKED
+                ORDER BY t.hanging = ? DESC, t.free_at LIMIT ? FOR UPDATE OF t SKIP LOCKED
             ), quick AS (
                 SELECT t.customer_id FROM waiting w JOIN alert_turns t ON t.customer_id = w.customer_id
                 WHERE w.next_attempt_at <= now() AND t.free_at <= now() AND NOT t.slow
@@ -176,9 +177,9 @@ public class AlertOutbox {
             ), taken AS (
                 UPDATE alert_turns t SET alert_id = c.alert_id, free_at = c.next_attempt_at
                 FROM claimed c WHERE t.customer_id = c.customer_id
-                RETURNING t.customer_id, t.slow
+                RETURNING t.customer_id, t.slow, t.hanging
             )
-            SELECT c.alert_id, c.customer_id, c.rule_name, c.channels, c.notified_channels, c.attempts, turn.slow,
+            SELECT c.alert_id, c.customer_id, c.rule_name, c.channels, c.notified_channels, c.attempts, turn.slow, turn.hanging,
                    e.event_type, e.action, e.risk_level, coalesce(e.occurred_at, c.triggered_at) AS occurred_at,
                    (SELECT count(*) FROM alert_history s
                     WHERE s.customer_id = c.customer_id AND s.rule_id = c.rule_id AND s.delivery = 'SUPPRESSED'
@@ -233,8 +234,9 @@ public class AlertOutbox {
      * @param failure why it did not end the matter, for the record; null if it did
      * @param pause   how long the receiver has asked us to wait
      * @param slow    whether it kept its sender waiting
+     * @param hanging whether it did so and no answer came at all
      */
-    public record Attempt(String failure, Duration pause, boolean slow) {
+    public record Attempt(String failure, Duration pause, boolean slow, boolean hanging) {
     }
 
     private static final RowMapper<Alert> ALERT = (rs, i) -> new Alert(
@@ -243,11 +245,19 @@ public class AlertOutbox {
             AlertRuleRows.splitChannels(rs.getString("notified_channels")),
             rs.getInt("attempts"),
             rs.getString("event_type"), rs.getString("action"), rs.getString("risk_level"),
-            rs.getTimestamp("occurred_at").toInstant(), rs.getLong("suppressed"), rs.getBoolean("slow"));
+            rs.getTimestamp("occurred_at").toInstant(), rs.getLong("suppressed"),
+            rs.getBoolean("slow"), rs.getBoolean("hanging"));
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final Duration cooldown;
+    /**
+     * Which slow customers are first at the next claim: those that hang, or those
+     * that answered late. A receiver that works and was late once must not wait
+     * until everybody who hangs had a turn. The other way round, late ones that
+     * always have alerts must not keep the others from ever being tried again.
+     */
+    private volatile boolean hangingNext;
     private volatile Runnable listener = () -> {
     };
 
@@ -309,8 +319,12 @@ public class AlertOutbox {
      * @param slow how many of them may be of customers whose last attempt was slow
      */
     public List<Alert> claim(int max, int slow, Duration lease) {
-        return jdbc.query(CLAIM, ALERT, Math.min(slow, max), max, lease.toMillis(),
+        List<Alert> claimed = jdbc.query(CLAIM, ALERT, hangingNext, Math.min(slow, max), max, lease.toMillis(),
                 cooldown.multipliedBy(COOLDOWNS_COUNTED).toMillis());
+        if (claimed.stream().anyMatch(Alert::slow)) {
+            hangingNext = claimed.stream().noneMatch(Alert::hanging);
+        }
+        return claimed;
     }
 
     /**
@@ -356,10 +370,10 @@ public class AlertOutbox {
             }
             write(alert, notified, retryIn);
             return jdbc.update("""
-                    UPDATE alert_turns SET alert_id = NULL, slow = ?,
+                    UPDATE alert_turns SET alert_id = NULL, slow = ?, hanging = ?,
                         free_at = clock_timestamp() + ? * interval '1 millisecond'
                     WHERE customer_id = ?
-                    """, attempt.slow(), attempt.pause().toMillis(), alert.customerId());
+                    """, attempt.slow(), attempt.hanging(), attempt.pause().toMillis(), alert.customerId());
         }).isPresent();
     }
 

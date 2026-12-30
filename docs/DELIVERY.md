@@ -134,13 +134,26 @@ A customer whose last attempt kept a worker for more than a second counts as slo
 All slow customers together get at most half of the workers of each instance,
 4 of 8 by default. The rest is left to the others, however many receivers hang.
 The next quick answer ends that, whether it is a success or an error.
-Two limits follow from this:
+
+Among the slow customers, those whose receiver answered late take turns with those whose
+receiver gave no answer at all. So a receiver that works but was late once does not wait
+for all that hang. Its next alert is claimed when one or two of the workers for slow
+customers are free again, usually within 10 seconds.
+
+An instance with a single worker gives slow customers half of its time instead. After each
+of their attempts the worker is free for the others for as long as the attempt took.
+
+Three limits follow from this:
 
 - A receiver that begins to hang holds a normal worker once, for up to 7 seconds for each
   channel. If many begin at the same moment, the others wait for that first round. With 8 workers
   in each of two instances and 48 such receivers with one channel, that is about 15 seconds.
-- Slow customers wait for each other. A receiver that needs two seconds for every
-  answer can wait behind those that hang.
+- Customers whose receivers hang wait for each other. That also holds for a working receiver
+  that missed a single answer. A round takes 5 seconds for each of these customers, divided by the workers
+  for slow customers in all instances: 30 seconds for 48 of them and 8 such workers. It takes up to
+  twice as long while receivers that answer late have alerts too.
+- Customers whose receivers always answer late wait for each other as well, and for every second
+  turn of those that hang.
 
 ## Dead letters and legacy evidence
 
