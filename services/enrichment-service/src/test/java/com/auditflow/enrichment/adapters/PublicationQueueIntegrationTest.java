@@ -91,6 +91,31 @@ class PublicationQueueIntegrationTest {
         }
     }
 
+    @Test
+    void moreLargeBacklogsThanWorkersDoNotKeepAnotherCustomerWaiting() {
+        for (String customer : List.of("one", "two", "three")) {
+            for (int i = 0; i < 100; i++) {
+                storage.write(List.of(event(customer, "waiting-" + i)));
+            }
+        }
+        storage.write(List.of(event("small", "last")));
+        var publisher = new PublicationPublisher(queue, accepting());
+        publisher.start();
+        try {
+            await().until(() -> jdbc.queryForObject("SELECT count(*) = 0 FROM event_publications WHERE acknowledged_at IS NULL", Boolean.class));
+        } finally {
+            publisher.stop();
+        }
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM event_publications
+                 WHERE acknowledged_at < (SELECT acknowledged_at FROM event_publications WHERE customer_id = 'small')
+                """, Integer.class)).as("batches published before it").isLessThan(30);
+        assertThat(jdbc.queryForObject("""
+                SELECT count(*) FROM (SELECT acknowledged_at < lag(acknowledged_at) OVER (PARTITION BY customer_id ORDER BY id) AS early
+                                        FROM event_publications) p WHERE early
+                """, Integer.class)).as("out of order").isZero();
+    }
+
     @EnableScheduling
     static class Scheduling {
     }

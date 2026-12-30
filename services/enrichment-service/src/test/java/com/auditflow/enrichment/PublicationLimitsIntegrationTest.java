@@ -153,7 +153,10 @@ class PublicationLimitsIntegrationTest {
             send(partition, events(run + "-" + partition, 0, 30));
         }
 
+        // A partition is held before the events that were admitted with it are stored
         await().untilAsserted(() -> assertThat(held()).isEqualTo(6));
+        await().until(() -> waitingInTotal() >= 20);
+        Thread.sleep(1_000);
         // Both consumers can take the same room at the same moment, once
         assertThat(waitingInTotal()).isBetween(20, CONSUMERS * 25);
         assertThat(owner.queryForList("""

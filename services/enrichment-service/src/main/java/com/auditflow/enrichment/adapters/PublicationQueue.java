@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -81,11 +82,17 @@ class PublicationQueue {
     }
 
     Optional<Claim> claim() {
+        return claim(Set.of());
+    }
+
+    /** The oldest batch that may be published now, except those of some customers. */
+    Optional<Claim> claim(Set<String> except) {
         return transaction.execute(status -> jdbc.query("""
                 WITH next AS (
                     SELECT q.id FROM event_publications q
                      WHERE q.acknowledged_at IS NULL AND q.ready_at <= now()
                        AND (q.lease_until IS NULL OR q.lease_until <= now())
+                       AND q.customer_id <> ALL (?)
                        -- Saves the search below for each batch of a long queue behind one that is held.
                        AND q.customer_id NOT IN (
                            SELECT customer_id FROM event_publications
@@ -104,7 +111,8 @@ class PublicationQueue {
                        lease_until = clock_timestamp() + interval '%s'
                   FROM next WHERE p.id = next.id
                 RETURNING p.id, p.lease_token, p.customer_id
-                """.formatted(CLAIM), (row, index) -> new Claim(row.getLong(1), row.getObject(2, UUID.class), row.getString(3)))
+                """.formatted(CLAIM), (row, index) -> new Claim(row.getLong(1), row.getObject(2, UUID.class), row.getString(3)),
+                        (Object) except.toArray(String[]::new))
                 .stream().findFirst());
     }
 

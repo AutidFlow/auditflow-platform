@@ -6,9 +6,13 @@ import org.springframework.context.SmartLifecycle;
 import org.springframework.scheduling.concurrent.CustomizableThreadFactory;
 import org.springframework.stereotype.Component;
 
+import java.util.HashSet;
+import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /** Raw offsets are independent. The pending receipt is the publisher's restart point. */
 @Component
@@ -19,6 +23,8 @@ class PublicationPublisher implements SmartLifecycle {
     private static final int WORKERS = 2;
     private final PublicationQueue queue;
     private final EnrichedTopicSink sink;
+    /** Customers that had a turn since all the others had one. Only one worker uses it. */
+    private final Set<String> served = new HashSet<>();
     private volatile ExecutorService workers;
 
     PublicationPublisher(PublicationQueue queue, EnrichedTopicSink sink) {
@@ -29,8 +35,11 @@ class PublicationPublisher implements SmartLifecycle {
     @Override
     public void start() {
         workers = Executors.newFixedThreadPool(WORKERS, new CustomizableThreadFactory("publication-"));
-        for (int i = 0; i < WORKERS; i++) {
-            workers.execute(this::drain);
+        // What waits longest is published first. But a few customers with a long backlog, such as after a repair,
+        // would keep all workers for as long as that lasts. So one worker serves the customers in turn.
+        workers.execute(() -> drain(this::nextInTurn));
+        for (int i = 1; i < WORKERS; i++) {
+            workers.execute(() -> drain(queue::claim));
         }
     }
 
@@ -52,10 +61,10 @@ class PublicationPublisher implements SmartLifecycle {
         }
     }
 
-    private void drain() {
+    private void drain(Supplier<Optional<PublicationQueue.Claim>> claims) {
         while (isRunning()) {
             try {
-                if (publish()) {
+                if (publish(claims.get())) {
                     continue;
                 }
             } catch (PublicationQueue.Refused refused) {
@@ -74,8 +83,21 @@ class PublicationPublisher implements SmartLifecycle {
         }
     }
 
+    private Optional<PublicationQueue.Claim> nextInTurn() {
+        var next = queue.claim(served);
+        if (next.isEmpty() && !served.isEmpty()) {
+            served.clear();
+            next = queue.claim();
+        }
+        next.ifPresent(claim -> served.add(claim.customerId()));
+        return next;
+    }
+
     boolean publish() {
-        var next = queue.claim();
+        return publish(queue.claim());
+    }
+
+    private boolean publish(Optional<PublicationQueue.Claim> next) {
         if (next.isEmpty()) {
             return false;
         }
