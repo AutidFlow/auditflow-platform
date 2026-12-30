@@ -3,17 +3,15 @@
 // since the load began, on the clock of the loader.
 import {ALERT_QUEUES, EVENT_QUEUES, atStart, drained, peaks} from './backlog.mjs';
 import {scoreDelivery} from './delivered.mjs';
+import {claiming} from './claiming.mjs';
 import {diskUse} from './disk.mjs';
+import {checkLookups, LOOKUP_LIMIT_MS} from './lookups.mjs';
 import {clockError, highest, plus, round, sum, waiting} from './percentiles.mjs';
 import {publication, WORKERS_PER_COPY} from './publication.mjs';
 import {FIRST_MINUTE_MS} from './schedule.mjs';
 
 const OWN_DELAY_SHARE = 0.01;
 const STOLEN_PERCENT = 5;
-// PostgreSQL notes the time of a commit shortly before others can see it.
-const LOOKUP_TOLERANCE_MS = 250;
-// Look-ups ask at least twice a second. This leaves room for a slow answer.
-const LOOKUP_LIMIT_MS = 2000;
 // Queues are sampled every 2 s, and docker stats needs a few seconds for each sample.
 const QUEUE_GAP_MS = 10000;
 const HARDWARE_GAP_MS = 30000;
@@ -163,30 +161,6 @@ export function hardware(text, project, from, to) {
   return {samples: rounds.size, longestGapMs: longestGap([...rounds.keys()], from, to), services};
 }
 
-function checkLookups(lookups, joined) {
-  const byBatch = new Map(joined.map(b => [b.customer + ' ' + b.first, b]));
-  let contradicted = 0, confirmed = 0, tooSlow = 0, late = 0, unseen = 0;
-  const behindCommit = [];
-  const errors = {};
-  for (const l of lookups) {
-    const stored = byBatch.get(l.customer + ' ' + l.first).groups.map(g => g.stored);
-    // The look-up asks for the last event of the batch, which commits last.
-    const commit = stored.includes(null) ? null : highest(stored);
-    for (const [kind, n] of Object.entries(l.errors)) errors[kind] = (errors[kind] ?? 0) + n;
-    if (commit !== null && l.found !== null) behindCommit.push(l.found - commit);
-    // An answer without the event came long after its commit, or one with it before.
-    if (commit !== null && l.lastMissing !== null && l.lastMissing > commit + LOOKUP_TOLERANCE_MS
-        || l.found !== null && (commit === null || l.found < commit - LOOKUP_TOLERANCE_MS)) contradicted++;
-    // The gateway did not find a committed event although the look-up kept asking.
-    else if (commit !== null && (l.found ?? l.ended) > Math.max(commit, l.started) + LOOKUP_LIMIT_MS) tooSlow++;
-    else if (l.found === null) unseen++;
-    // Without an earlier answer that lacked the event, this shows only that the commit was not later.
-    else if (l.lastMissing === null) late++;
-    else confirmed++;
-  }
-  return {confirmed, contradicted, tooSlow, late, unseen, errors, maxMsAfterCommit: behindCommit.length ? round(highest(behindCommit)) : null};
-}
-
 // What the loader sent to each copy of intake in the scored time, and what the
 // copies of the gateway answered to the live reader and the look-ups.
 function copyShares({intake, gateway}, batches, lookups, reader) {
@@ -307,13 +281,13 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
 
   if (delivery) missed.push(...delivery.missed);
 
-  const checked = checkLookups(lookups, joined);
+  const drift = clockError(clocks);
+  const checked = checkLookups(lookups, joined, drift);
   if (checked.tooSlow) {
-    missed.push(`${checked.tooSlow} gateway look-ups did not find a committed event within ${LOOKUP_LIMIT_MS} ms`);
+    missed.push(`${checked.tooSlow} gateway look-ups did not find a visible event within ${LOOKUP_LIMIT_MS} ms`);
   }
 
   const unfit = delivery ? [...delivery.unfit] : [];
-  const drift = clockError(clocks);
   if (!(drift <= limits.clockMs)) unfit.push(`The clocks of loader and database can differ by ${round(drift)} ms more at the end than at the start`);
   const scored = joined.filter(b => b.phase === 'steady');
   const late = sum(scored.filter(b => b.ownDelay > limits.ownDelayMs).map(b => b.count));
@@ -349,7 +323,7 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const refreshed = analyzed.length ? {fromMs: round(toLoader(analyzed[0].from)), toMs: round(toLoader(analyzed[0].to))} : null;
   if (settings.analyze && !refreshed) unfit.push('The statistics were not refreshed as planned');
   if (refreshed) notes.push(`The statistics of ${settings.analyze.tables.join(' and ')} were refreshed on purpose after ${round(refreshed.fromMs / 1000)} s. The product does not do that.`);
-  if (settings.diagnose) notes.push('The diagnosis of the publication queue took part of the time of the database.');
+  if (settings.diagnose) notes.push('The diagnosis took part of the time of the database.');
 
   const p95 = c => customers[c].steady?.searchable.fromFirstAttempt.p95;
   const slower = (a, b) => (p95(b) ?? Infinity) > (p95(a) ?? Infinity) ? b : a;
@@ -361,7 +335,8 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
     smallest: roster.reduce((a, b) => volume[b] <= volume[a] ? b : a),
     largest: roster.reduce((a, b) => volume[b] > volume[a] ? b : a),
     notes, analyzed: refreshed, reader, copies: shares,
-    ...diagnosis && {publication: publication({...diagnosis, toLoader, workers: WORKERS_PER_COPY * settings.copies.enrichment})},
+    ...diagnosis && {publication: publication({...diagnosis, toLoader, workers: WORKERS_PER_COPY * settings.copies.enrichment}),
+      claiming: claiming({...diagnosis, toLoader, copies: settings.copies.alerting})},
     customers, ...delivery && {delivery: delivery.result},
     drain,
     all: Object.fromEntries([...PHASES.map(p => [p, joined.filter(b => b.phase === p)]),

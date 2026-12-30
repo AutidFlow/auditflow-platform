@@ -92,7 +92,8 @@ interruption tests cover physical retransmission.
    Above 40 customers, ten separate Docker clients split the caller roster.
    Each client checks every other customer for each caller it owns. Each
    stays under the gateway's 20 requests/s per IP and receives only its
-   own synthetic caller tokens via stdin. For runs of at least ten million
+   own synthetic caller tokens via stdin. It can write nothing except a
+   private temporary folder of 1 MB. For runs of at least ten million
    events with more than 40 customers, start an additional sweep once a
    quarter of the events and every private alert are visible. Check the
    targets as their owners first. Fail if the live sweep never starts.
@@ -157,7 +158,7 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `INTAKE_COPIES` | 1 | Copies of the ingestion service, 1 to 3 |
 | `ENRICHMENT_COPIES`, `GATEWAY_COPIES`, `ALERTING_COPIES` | 1, 1, 1 | Copies of these services, 1 or 2 each. See [below](#run-several-copies). |
 | `LIVE_READER` | warmup | When the live reader runs: `off`, `warmup` or `scored`. It takes the whole warm-up or the whole scored time. |
-| `DIAGNOSE` | 0 | 1 [explains the publication queue](#explain-the-publication-queue). This costs time. |
+| `DIAGNOSE` | 0 | 1 explains [the publication queue](#explain-the-publication-queue) and [the delivery of alerts](#explain-the-delivery-of-alerts). This costs time. |
 | `ANALYZE_AT`, `ANALYZE_TABLES` | none, both tables | Refresh the statistics of `event_publications`, `audit_events` or both with `ANALYZE`, this many seconds after the load began |
 | `PAUSE_STAGE`, `PAUSE_AT`, `PAUSE_SECONDS` | none | Stop `storage` or `publication` on purpose, this long after the load began. Zero seconds, the default, lasts until the result is taken. |
 | `RESULTS` | `target/stress/<project>` | Folder for the full result. Git ignores the default, and `mvn clean` removes it. |
@@ -196,7 +197,9 @@ of 40% would already exceed that customer's own limit at a total above 5,000 eve
 
 The runner prints a summary and writes `result.json`. `batches.json` has one
 record per batch with its schedule, first attempt, acceptance, attempts and
-the kinds of refusal. The other files are the samples behind the result.
+the kinds of refusal. `lookups.json` has every request of the look-ups, with
+its times, its answer and the copy of the gateway, but nothing that the answer contained.
+The other files are the samples behind the result.
 
 | Exit code | Meaning |
 | ---: | --- |
@@ -210,9 +213,9 @@ the kinds of refusal. The other files are the samples behind the result.
   ends when the event is committed. PostgreSQL records commit times in this
   stack only. The default time in a row is the start of its transaction and
   would hide the storage time. Look-ups through the gateway follow a few
-  batches from missing to found. They must not find an event more than 250 ms
-  before its commit or miss it more than 250 ms after, or the run is unfit.
-  If the gateway answers with errors or so slowly that a committed event is not
+  batches from missing to found and must [agree with the commit times](#check-the-commit-times),
+  or the run is unfit.
+  If the gateway answers with errors or so slowly that a visible event is not
   found within 2 seconds, the limits count as missed.
 - Times start at the first attempt, so they include refusals and pauses
   between attempts. The limits use these. Times from the schedule also include
@@ -289,13 +292,35 @@ RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --m
 
 The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
 [score.test.mjs](score.test.mjs), [refusal.test.mjs](refusal.test.mjs),
-[clock.test.mjs](clock.test.mjs), [drift.test.mjs](drift.test.mjs),
+[clock.test.mjs](clock.test.mjs), [drift.test.mjs](drift.test.mjs), [lookups.test.mjs](lookups.test.mjs),
 [backlog.test.mjs](backlog.test.mjs), [disk.test.mjs](disk.test.mjs), [delivery.test.mjs](delivery.test.mjs),
 [delivered.test.mjs](delivered.test.mjs), [receiver.test.mjs](receiver.test.mjs),
-[copies.test.mjs](copies.test.mjs), [publication.test.mjs](publication.test.mjs) and
+[copies.test.mjs](copies.test.mjs), [publication.test.mjs](publication.test.mjs), [claiming.test.mjs](claiming.test.mjs) and
 [compare.test.mjs](compare.test.mjs).
-Every run of `run.sh` starts with them.
+Every run of `run.sh` starts with them, and with one of them as a separate client of the pair checks.
 So do those of the [collector run](#measure-the-enrolled-mysql-collector).
+
+### Check the commit times
+
+PostgreSQL notes the time of a commit, then waits until the disk has it, and only
+then shows the event to others. While the disk is slow, an event can stay hidden for a
+second or more after its commit time. **Searchable** can be too short by that time.
+A look-up during such a pause is right not to find the event, and
+[lookups.mjs](lookups.mjs) allows for it as long as nothing proves that the commit was finished.
+
+- Two things are proof. The platform published the event, or it stored the next events of the same
+  customer, which the same consumer begins only after the commit before. Commits reach the disk
+  in one order, so a proof for a later commit also holds for all before it.
+- A look-up that misses the event after the first proof contradicts the commit time. So does one that
+  misses it more than 5 seconds after the commit, even without a proof. In 55 runs of
+  December 2026 every commit was proven within 3.6 seconds, and 95% within 0.4.
+- An event can never be visible before its commit time, so a look-up that finds it earlier contradicts it too.
+- All three allow 25 ms, plus what the two comparisons of the clocks leave open. The engine corrects its
+  time of day by a few milliseconds, and a session can need a moment to go on after its commit.
+- The 2 seconds for a slow gateway count from the proof and not from the commit time.
+
+`lookups` in the file has the longest time that an event stayed hidden under `hidden`,
+and each contradiction with its reason and times under `contradictions`.
 
 ### Run several copies
 
@@ -343,7 +368,7 @@ RATE=8000 BATCH=500 DIAGNOSE=1 ANALYZE_AT=20 bash docker/stress/run.sh --measure
 ```
 
 [diagnosis.yml](diagnosis.yml) lets the disposable database count what each
-statement costs and explain one in 20 statements of enrichment as they really ran.
+statement costs and explain one in 20 statements of enrichment and alerting as they really ran.
 [diagnosis.sql](diagnosis.sql) takes a sample every second as its owner, and
 [publication.mjs](publication.mjs) puts both together. Do not use the times of such a
 run as a baseline.
@@ -365,6 +390,27 @@ run as a baseline.
 `diagnosis.txt` and `plans.txt` hold the samples and plans, without values from
 the statements. `ANALYZE_AT` also works without `DIAGNOSE`. The product never
 refreshes statistics itself, so the summary says when a run did.
+
+### Explain the delivery of alerts
+
+A run with `DIAGNOSE=1` also explains the alerting service, best together with
+[`DELIVERY=1`](#measure-alert-delivery). One thread in each copy claims the next alerts for all
+workers, at most one for each customer. While its statement is slow, every customer waits.
+[claiming.mjs](claiming.mjs) shows what it does.
+
+- **Statements** of alerting are split into time in which an alert had been due for more than 2 seconds
+  and time in which none had. `claim alerts` takes the next alerts, `hold alert` keeps one
+  during its delivery, `settle alert` records the outcome and `record alerts` stores new ones.
+  `claimerPercent` is the share of the time in which the claiming thread waited for its statement.
+  An alert behind another one of the same customer is due too, also at a receiver that is faulty on purpose.
+- **Plans** of the claim are grouped by shape, as above. `due` is how many alerts waited then, and
+  `alertsRead` is how many the statement read. Its time is split by step. `oldest` looks for
+  the oldest alert of each customer, `drawn` draws among them and locks them, `claimed` marks them,
+  `suppressed` counts the alerts that were kept back, and `rest` reads and checks their events.
+  `runs` says how often a step ran. More than one run of `oldest` means that the plan
+  repeats the search for each waiting alert.
+- **Refreshes** are the automatic vacuums and analyzes of `alert_history` with their time.
+  A session can keep a plan until the next one.
 
 ### Compare configurations
 

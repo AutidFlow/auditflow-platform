@@ -41,7 +41,21 @@ compose() { docker compose -p "$project" "${files[@]}" "$@"; }
 db() { compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -v tenants="$TENANTS" -v extra_events="$EXTRA_EVENTS" -v per_tenant="$PER_TENANT" -v largest="$largest" -U auditflow "$@"; }
 loader() { compose exec -T loader node "$@"; }
 kafka() { compose exec -T -e KAFKA_HEAP_OPTS=-Xmx96m kafka "/opt/kafka/bin/$1.sh" --bootstrap-server kafka:19092 "${@:2}"; }
-loader_tests() { compose run --rm --no-deps -T loader sh -c 'node --test --test-reporter=dot *.test.mjs'; }
+# A client of its own, without access to the evidence volume. It can write only to a small
+# temporary folder in memory, where the clock of the runner keeps its beginning.
+separate_reader() {
+  docker run --rm -i --pull=never --network "$1" --user node --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=1m \
+    -e PROJECT="$project" -e GATEWAY_COPIES="$gateway_copies" \
+    --security-opt no-new-privileges --cap-drop ALL --memory 128m \
+    "$reader_image" node "${@:2}"
+}
+loader_tests() {
+  compose run --rm --no-deps -T loader sh -c 'node --test --test-reporter=dot *.test.mjs'
+  reader_image="$project-loader"
+  # The readers start only after the load. Find out now whether their clock could.
+  local output
+  output=$(separate_reader none clock.test.mjs </dev/null) || { echo "$output"; return 1; }
+}
 # Every partition has a consumer, and every copy has partitions.
 assigned() {
   awk -v enrichment="$enrichment_copies" -v alerting="$alerting_copies" '
@@ -56,12 +70,7 @@ pair_readers() (
   network="${project}_default"
   [[ "$(docker network inspect --format '{{.Internal}}' "$network")" = true ]]
   for ((i=0; i<readers; i++)); do
-    # The standalone readers have no access to the evidence volume.
-    (loader read.mjs manifest "$i" "$readers" |
-      docker run --rm -i --pull=never --network "$network" --user node --read-only \
-        -e PROJECT="$project" -e GATEWAY_COPIES="$gateway_copies" \
-        --security-opt no-new-privileges --cap-drop ALL --memory 128m \
-        "$reader_image" node read.mjs pairs) &
+    (loader read.mjs manifest "$i" "$readers" | separate_reader "$network" read.mjs pairs) &
     jobs_to_check+=("$!")
     # Avoid ten signing processes competing with the export in the loader.
     sleep 1

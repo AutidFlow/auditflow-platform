@@ -97,7 +97,7 @@ test('an event that the gateway finds long after its commit fails the run', () =
   const slow = lookup => {
     const r = fixture(({lookups}) => lookups.push({customer: 'load-01', first: 0, started: 1110, ...lookup}));
     assert.equal(r.verdict, 'missed');
-    assert.match(r.missed.join(), /^1 gateway look-ups did not find a committed event within 2000 ms/);
+    assert.match(r.missed.join(), /^1 gateway look-ups did not find a visible event within 2000 ms/);
     return r.lookups;
   };
   const found = slow({lastMissing: 1950, found: 21000, ended: 21000, errors: {500: 30, timeout: 1}});
@@ -113,6 +113,17 @@ test('a look-up that began after the commit or ended soon after it is not slow',
     {customer: 'load-01', first: 100, started: 2110, lastMissing: 2900, found: null, ended: 2950, errors: {}}));
   assert.equal(r.verdict, 'pass');
   assert.deepEqual([r.lookups.late, r.lookups.unseen, r.lookups.tooSlow], [1, 1, 0]);
+});
+
+test('a commit that PostgreSQL shows late does not make a run unfit, but an event missing after that does', () => {
+  // The first batch of load-01 commits at 2000 ms and is published at 2500.
+  const missing = until => fixture(({lookups}) => lookups.push({customer: 'load-01', first: 0, started: 1110, lastMissing: until, found: until + 50, ended: until + 50, errors: {}}));
+  const late = missing(2450);
+  assert.deepEqual([late.verdict, late.lookups.contradicted, late.lookups.hidden.maxMs], ['pass', 0, 450]);
+  const wrong = missing(2600);
+  assert.equal(wrong.verdict, 'unfit');
+  assert.deepEqual(wrong.unfit, ['1 gateway look-ups contradict the commit times']);
+  assert.equal(wrong.lookups.contradictions[0].finishedByMs, 2500);
 });
 
 test('unfinished events are listed by customer and stage and count as misses', () => {

@@ -92,6 +92,8 @@ async function run(tenant, customer) {
 
 // A few look-ups through the gateway check the commit times that the result
 // uses. They stay far below the request limit that they share with the live reader.
+// Every request is kept with its times, its answer and the copy that gave it, so
+// that a contradiction can be explained later. Nothing from the answer itself is kept.
 const lookups = [];
 const gatewayTurns = share(gateways.length);
 async function lookUp() {
@@ -106,7 +108,7 @@ async function lookUp() {
     while (sending && !latest.has(tenant) && at() < patience) await sleep(20);
     const batch = latest.get(tenant);
     if (!batch) continue;
-    const found = {customer: tenant, first: batch.first, started: at(), lastMissing: null, found: null, ended: null, errors: {}};
+    const found = {customer: tenant, first: batch.first, started: at(), lastMissing: null, found: null, ended: null, errors: {}, asked: []};
     lookups.push(found);
     const giveUp = at() + 20000;
     for (let asks = 0; at() < Math.min(giveUp, deadline); asks++) {
@@ -123,6 +125,7 @@ async function lookUp() {
         kind = failureKind(error);
       }
       found.ended = at();
+      found.asked.push([asked, found.ended, kind, copy]);
       if (kind === 200) {
         found.found = found.ended;
         if (text.match(/load-\d+/g)?.some(id => id !== tenant)) violations.push('foreign marker in a look-up');

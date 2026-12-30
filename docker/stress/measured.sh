@@ -82,10 +82,10 @@ refresh_statistics() {
   echo "Refreshed the statistics of $tables on purpose."
 }
 
-# Before enrichment connects, so that every one of its sessions is explained.
+# Before enrichment and alerting connect, so that every one of their sessions is explained.
 prepare_diagnosis() {
   db -q -c "CREATE SCHEMA diagnosis" -c "CREATE EXTENSION pg_stat_statements SCHEMA diagnosis" \
-    -c "ALTER ROLE demo_enrichment SET auto_explain.log_min_duration = 0"
+    -c "ALTER ROLE demo_enrichment SET auto_explain.log_min_duration = 0" -c "ALTER ROLE demo_alerting SET auto_explain.log_min_duration = 0"
 }
 
 # Both pauses let the stage before it go on, cause no error and leave no
@@ -147,6 +147,8 @@ start_measurement() {
 # Wait until nothing is waiting any more, but not beyond the drain deadline.
 finish_measurement() {
   local left until receipts stored waiting told
+  # First of all, so that a check that fails later cannot lose them.
+  loader -e 'const {startedAtMs, lookups} = require("/tmp/run.json"); process.stdout.write(JSON.stringify({startedAtMs, lookups}))' > "$results/lookups.json"
   wait "$pairs_job"
   left=$(loader -e 'console.log(Math.max(0, Math.ceil((require("/tmp/started.json").deadlineMs - Date.now()) / 1000)))')
   until=$((SECONDS+left))

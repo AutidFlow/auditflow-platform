@@ -110,7 +110,7 @@ for (const [queue, w] of Object.entries(result.drain.queues)) {
 if (d && Object.values(d.customers).some(c => !reliable(c.receiver))) {
   console.log('  undelivered leaves out customers with a slow, refusing, failing or hanging receiver.');
 }
-const {copies, reader, publication: q} = result;
+const {copies, reader, publication: q, claiming: a} = result;
 copies.intake.forEach((c, i) => console.log(`Intake copy ${i + 1}: ${c.firstSentPercent}% of the scored events first, ` +
   `${c.answered} of ${c.tried} attempts answered, ${c.refused} refused, ${c.acceptedEvents} events accepted, ${c.acceptedPercent}%.`));
 copies.gateway.forEach((c, i) => console.log(`Gateway copy ${i + 1}: ${c.answered} useful answers to the live reader and the look-ups, ${c.percent}%.`));
@@ -128,6 +128,22 @@ if (q) {
   console.log(`Most connections to the database: ${q.mostConnections}.`);
   for (const m of q.maintenance) console.log(`Automatic ${m.kind} of ${m.table} after ${seconds(m.atMs)} s, took ${m.elapsedMs} ms.`);
   for (const {example, ...p} of q.plans) console.log('Plan', JSON.stringify(p));
+  console.log('');
+}
+if (a) {
+  console.log('Alerts that wait for delivery');
+  for (const [name, part] of [['With an alert due for more than 2 s', a.split.waiting], ['Without one', a.split.notWaiting]]) {
+    if (!part) { console.log(`${name}: never.`); continue; }
+    console.log(`${name}: ${part.seconds} s.`);
+    for (const [statement, cost] of Object.entries(part.statements)) console.log('  ', statement.padEnd(13), JSON.stringify(cost));
+    for (const session of part.sessions.slice(0, 5)) console.log('   sessions', JSON.stringify(session));
+  }
+  console.log('Most alerts due', JSON.stringify(a.largest));
+  for (const m of a.refreshes) console.log(`Automatic ${m.kind} of ${m.table} after ${seconds(m.atMs)} s, took ${m.elapsedMs} ms.`);
+  for (const {example, steps, ...p} of a.plans) {
+    console.log('Plan', JSON.stringify(p));
+    for (const [step, cost] of Object.entries(steps)) console.log('  ', step.padEnd(10), JSON.stringify(cost));
+  }
   console.log('');
 }
 console.log(result.emptyAfterMs === null ? 'The queues did not become empty.'
