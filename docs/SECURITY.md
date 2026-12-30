@@ -242,9 +242,10 @@ needs. Readers receive no signing key and have no evidence volume mounted.
 
 Monitor consumer lag, dead-letter arrivals, conflicting event IDs, pending publications,
 oldest unsettled publication age, pending
-notifications and failed deliveries. A customer's event rate and the room for waiting
-events hold for [all copies of intake together](#limits-that-copies-of-intake-share). Other quotas and
-concurrency limits apply per instance. Size the total database connection budget across replicas. In each
+notifications and failed deliveries. These limits hold for all instances of a service together: a customer's event rate
+and the room for waiting events [in intake](#limits-that-copies-of-intake-share), the stored events that
+[wait for publication](PUBLICATION.md#how-much-may-wait), and [one alert on its way](DELIVERY.md#fairness-between-customers)
+for each customer. Other quotas and concurrency limits apply per instance. Size the total database connection budget across replicas. In each
 gateway a customer gets one download, one dry run and two look-ups at a time.
 Look-ups are report summaries, the dashboard's statistics, and lists of events or
 alerts with a filter that no index serves: text, type, risk, anomaly or delivery.
@@ -431,7 +432,7 @@ The setting holds for every customer. Raise it only as far as [the partitions](#
 | `limit` | Meaning | Answer |
 | --- | --- | --- |
 | `customer_rate` | The customer sent more than one may. The log names it. | 429 |
-| `partition_room` | Too many events wait in the partition, or a batch of this customer waits already. The log names the customer. | 429 |
+| `partition_room` | Too many events wait in the partition, or a batch of this customer waits already. The log names the customer. If enrichment does not read the partition because of [what waits for publication](PUBLICATION.md#how-much-may-wait), its gauge `auditflow.enrichment.publication.held` is above zero. | 429 |
 | `no_measurement` | No reading of the lag for ten seconds. Check Kafka, the group name and permissions. | 429 |
 | `no_coordination` | The database did not count the request. | 503 |
 | `customer_in_flight`, `in_flight` | `InFlight` of this copy is full, for the customer or for all | 503 |

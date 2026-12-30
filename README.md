@@ -164,6 +164,9 @@ system. The demo provides no production isolation or retention guarantees.
   evidence objects and downloaded copies on their own retention schedules.
 - A customer's event rate and the room for waiting events hold for
   [all copies of ingestion together](docs/SECURITY.md#limits-that-copies-of-intake-share).
+  Copies of enrichment share the limit on
+  [events that wait for publication](docs/PUBLICATION.md#how-much-may-wait), and copies of
+  alerting send [one alert at a time](docs/DELIVERY.md#fairness-between-customers) for each customer.
   Other rate limits and concurrency caps apply per instance. Each gateway allows
   four concurrent report downloads and dry runs combined by default, and four
   report summaries, statistics and filtered searches. The rest get **429**. Dry runs stop
