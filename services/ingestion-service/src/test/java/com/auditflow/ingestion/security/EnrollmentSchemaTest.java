@@ -49,9 +49,9 @@ class EnrollmentSchemaTest {
         String url = POSTGRES.getJdbcUrl().replace("/" + POSTGRES.getDatabaseName(), "/partial_upgrade");
         String owner = POSTGRES.getUsername();
         String password = POSTGRES.getPassword();
-        Flyway.configure().dataSource(url, owner, password).target("18").load().migrate();
+        Flyway.configure().dataSource(url, owner, password).target("19").load().migrate();
         assertThatThrownBy(() -> new EnrollmentRegistry(url, "reader", "synthetic").close())
-                .rootCause().hasMessageContaining("auditflow_require_schema_19");
+                .rootCause().hasMessageContaining("auditflow_require_schema_20");
         Flyway.configure().dataSource(url, owner, password).load().migrate();
         try (var registry = new EnrollmentRegistry(url, "reader", "synthetic")) {
             registry.checkAvailable();

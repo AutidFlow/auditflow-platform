@@ -58,6 +58,9 @@ class PublicationPublisher implements SmartLifecycle {
                 if (publish()) {
                     continue;
                 }
+            } catch (PublicationQueue.Refused refused) {
+                // Tried again and again, in case the evidence is repaired
+                log.error("Publication {} failed its check. It is not sent, and neither is anything later of its customer", refused.id());
             } catch (RuntimeException failure) {
                 // A claimed batch stays pending until its lease expires. Never quote the payload.
                 log.warn("Publication interrupted, will retry ({})", failure.getClass().getSimpleName());

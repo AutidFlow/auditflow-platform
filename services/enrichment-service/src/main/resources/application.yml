@@ -95,6 +95,21 @@ audit:
       multiplier: 2.0
       max-interval: 8s
       max-retries: 8
+    # How many stored events may wait for their publication to alerting. Beyond
+    # that, a partition of the raw topic is not read any further, its backlog
+    # grows, and intake refuses new batches by its own budget. The total must
+    # be at least twice the share of one customer.
+    publication:
+      max-waiting-per-customer: 20000
+      max-waiting: 100000
+      # Nothing more of a customer is stored behind an event that waits longer.
+      max-age: 15s
+      # A batch whose stored evidence does not match waits for a repair, and so
+      # does everything later of its customer. That much is still stored, so
+      # that customers on the same partition need not wait too.
+      max-batches-after-failed-check: 10000
+      # How often the backlog is measured and, if partitions wait, logged.
+      report-interval: 15s
     # How often to compare what is stored with the broker's log, to publish the
     # time through which everything accepted is stored or set aside, for
     # operators, and to empty the ledger of accepted events behind storage.

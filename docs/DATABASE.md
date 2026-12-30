@@ -20,7 +20,7 @@
    neither cleans nor baselines existing databases. Stop on a checksum
    mismatch, an unversioned schema or any failed migration. Never edit an
    applied version.
-4. Verify the complete migration history through V19 or later. Check counts
+4. Verify the complete migration history through V20 or later. Check counts
    by customer, historical alert ownership and snapshots, stored evidence
    references, prior access receipts and rule history. A pre-enrollment
    event has no asserted source. Preserve that fact. V13 invalidates prior
@@ -40,7 +40,7 @@
    delivery approvals. Keep TLS verification enabled outside disposable
    local tests. Use the public schema and a separate trusted database
    for each environment. The services check their fixed runtime capability,
-   active schema and successful migration history through V19 on each new
+   active schema and successful migration history through V20 on each new
    physical connection and force a first connection before readiness.
    This includes ingestion's private enrollment pool. Only the owner can
    read the migration history. The runtime check returns no migration data.
@@ -155,6 +155,17 @@ historical reference is backfilled. Compare previous receipts, references
 and counts before restarting. Include the new receipts in backups and
 retention planning. Follow [upload recovery](PUBLICATION.md#interruptions)
 for any occupied key without proof.
+
+## Bounded publication
+
+V20 adds `event_publications.refused_at`, the time at which the check of a batch
+[failed first](PUBLICATION.md#a-batch-that-fails-its-check). It is null in every existing row. The trigger
+now lets the holder of a claim extend its lease by at most a minute, and set that mark once. It
+still refuses every other change, and no login can take the mark away or change it later.
+Enrichment sets it, and the reconciliation role can read it. The migration
+builds one small index and locks `event_publications` for that long. It reads the whole
+table, so allow for its size. Enrichment of the release before works with V20, but it neither
+limits what waits nor marks a batch.
 
 ## Coverage and recovery records
 

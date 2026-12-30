@@ -56,6 +56,8 @@ public class KafkaConsumerConfig {
 
     private static final int FETCH_AT_LEAST_BYTES = 64 * 1024;
     private static final Duration IDLE_CHECK = Duration.ofSeconds(5);
+    /** Shorter than Spring's five seconds, or a consumer that has only waiting partitions would notice late that it can go on. */
+    private static final Duration POLL = Duration.ofMillis(500);
 
     @Bean
     public ConsumerFactory<String, AuditEvent> auditEventConsumerFactory(
@@ -144,11 +146,14 @@ public class KafkaConsumerConfig {
     public ConcurrentKafkaListenerContainerFactory<String, AuditEvent> kafkaListenerContainerFactory(
             ConsumerFactory<String, AuditEvent> auditEventConsumerFactory,
             DefaultErrorHandler auditEventErrorHandler,
+            PublicationGate gate,
             @Value("${audit.enrichment.concurrency:2}") int concurrency) {
         ConcurrentKafkaListenerContainerFactory<String, AuditEvent> factory = new ConcurrentKafkaListenerContainerFactory<>();
+        auditEventConsumerFactory.addPostProcessor(gate::limit);
         factory.setConsumerFactory(auditEventConsumerFactory);
         factory.setCommonErrorHandler(auditEventErrorHandler);
         factory.setBatchListener(true);
+        factory.getContainerProperties().setPollTimeout(POLL.toMillis());
         // A customer's events share a partition and a partition has one
         // consumer, so they stay in order whatever this is.
         factory.setConcurrency(concurrency);

@@ -129,6 +129,7 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
                 SELECT customer_id, event_id, evidence_key, evidence_sha256, source_sha256 FROM audit_events
                 """)).hasSize(2);
         denied(writer, "UPDATE event_publications SET ready_at=now()");
+        denied(writer, "UPDATE event_publications SET created_at=now()");
         denied(writer, "UPDATE audit_event_counts SET n=0");
         assertThatThrownBy(() -> writer.execute("SELECT purge_expired_events(now(), 100)"))
                 .isInstanceOf(DataAccessException.class);

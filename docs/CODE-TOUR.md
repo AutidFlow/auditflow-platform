@@ -77,7 +77,9 @@ lines written to evidence, in customer order. The raw-topic offset can
 advance before the publisher receives a Kafka acknowledgement.
 `PublicationPublisher` asks `PublicationQueue` for a lease, then the queue
 checks the canonical references and passes the exact lines to `EnrichedTopicSink`.
-The active claim settles after Kafka acknowledges the batch. Follow the
+The active claim settles after Kafka acknowledges the batch. `PublicationGate`
+stops reading a raw partition when `PublicationBacklog` finds [too many stored
+events waiting](PUBLICATION.md#how-much-may-wait). Follow the
 [canonical event contract](DATABASE.md#canonical-event-upgrade) to compare
 inputs and the [publication guide](PUBLICATION.md) to inspect recovery.
 
