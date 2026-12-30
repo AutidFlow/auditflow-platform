@@ -65,7 +65,7 @@ final class EmailNotifier implements Notifier {
             // permission to use it, and both can be put right in time.
             return e.statusCode() == 400 && !e.isThrottlingException() ? Outcome.refused(reason) : Outcome.retry(reason);
         } catch (SdkException e) {
-            return Outcome.retry(e.getClass().getSimpleName());
+            return Outcome.noAnswer(e.getClass().getSimpleName());
         }
     }
 

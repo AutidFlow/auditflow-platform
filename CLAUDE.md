@@ -111,7 +111,8 @@ docker compose -p auditflow-demo --profile demo down
 3. **Alerting, port 8083.** `matching/RuleBook` refreshes enabled rules from
    Postgres. `recording/AlertOutbox` records deterministic alerts, snapshots
    and cooldowns. `delivery/AlertDispatcher` leases pending alerts and retries
-   outstanding channels. A successful send followed by a crash can duplicate
+   outstanding channels. `alert_turns` lets a customer have one alert on its way in all
+   instances, and slow receivers share half of the workers. A successful send followed by a crash can duplicate
    the notification. Check [per-customer approvals](docs/DELIVERY.md)
    before each send. Never substitute another route.
 4. **Gateway, port 8080.** `SecurityConfig` protects decoded API paths before

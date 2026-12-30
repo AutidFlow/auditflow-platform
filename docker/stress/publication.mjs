@@ -11,7 +11,7 @@ const STATEMENTS = [['claim', /^\s*WITH next AS \(/], ['check', /^\s*WITH locked
   ['settle', /^\s*UPDATE event_publications\s+SET acknowledged_at/]];
 // The statement of AlertOutbox that takes the next alerts for delivery.
 export const CLAIM_ALERTS = 'claim alerts';
-const EXPLAINED = [...STATEMENTS, [CLAIM_ALERTS, /^\s*WITH oldest AS \(/]];
+const EXPLAINED = [...STATEMENTS, [CLAIM_ALERTS, /^\s*WITH RECURSIVE waiting AS \(/]];
 export const TABLES = ['event_publications', 'audit_events'];
 export const ALERT_TABLE = 'alert_history';
 // PublicationPublisher has this many threads in each copy of enrichment.

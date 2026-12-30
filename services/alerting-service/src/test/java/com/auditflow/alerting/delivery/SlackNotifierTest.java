@@ -148,7 +148,7 @@ class SlackNotifierTest {
 
             Outcome outcome = sendTo("http://127.0.0.1:" + full.getLocalPort() + "/hook", MESSAGE);
 
-            assertThat(outcome).isEqualTo(Outcome.retry("HttpConnectTimeoutException"));
+            assertThat(outcome).isEqualTo(Outcome.noAnswer("HttpConnectTimeoutException"));
             assertThat(Duration.between(start, Instant.now())).isBetween(Duration.ofMillis(1500), Duration.ofSeconds(4));
         } finally {
             for (Socket socket : queue) {

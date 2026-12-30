@@ -1,6 +1,7 @@
 package com.auditflow.alerting.recording;
 
 import com.auditflow.alerting.matching.Match;
+import com.auditflow.alerting.recording.AlertOutbox.Attempt;
 import com.auditflow.alerting.testing.TestDatabase;
 import com.auditflow.common.json.EvidenceJson;
 import com.auditflow.common.model.AlertRule;
@@ -23,6 +24,7 @@ import java.util.stream.IntStream;
 import static com.auditflow.alerting.testing.TestDatabase.alertsFor;
 import static com.auditflow.alerting.testing.TestDatabase.delivery;
 import static com.auditflow.alerting.testing.TestDatabase.event;
+import static com.auditflow.alerting.testing.TestDatabase.failures;
 import static com.auditflow.alerting.testing.TestDatabase.jdbc;
 import static com.auditflow.alerting.testing.TestDatabase.rule;
 import static com.auditflow.alerting.testing.TestDatabase.save;
@@ -53,8 +55,19 @@ class AlertOutboxTest {
         outbox.record(List.of(new Match(rule, savedEvent(eventId, rule.getCustomerId()))));
     }
 
+    /** Ends a claim after a quick attempt. No receiver asked us to wait. */
+    private static boolean settle(AlertOutbox outbox, Alert alert, List<String> notified, Duration retryIn) {
+        String failure = notified.containsAll(alert.owed()) ? null : "HTTP 500";
+        return outbox.settle(alert, notified, retryIn, new Attempt(failure, Duration.ZERO, false, false));
+    }
+
+    /** Every column of every alert. */
+    private static List<String> history() {
+        return jdbc().queryForList("SELECT to_jsonb(h)::text FROM alert_history h ORDER BY alert_id", String.class);
+    }
+
     private List<Alert> claim(int max) {
-        return outbox.claim(max, ofMinutes(1), List.of());
+        return outbox.claim(max, max, ofMinutes(1));
     }
 
     @Test
@@ -146,7 +159,7 @@ class AlertOutboxTest {
         assertThat(delivery("e1")).isEqualTo("PENDING");
 
         // sent in the meantime, delivered by Kafka again, by another instance
-        outbox.settle(claim(1).get(0), List.of("slack"), null);
+        settle(outbox, claim(1).get(0), List.of("slack"), null);
         outbox(ofMinutes(5)).record(List.of(match));
         assertThat(alertsFor("e1")).hasSize(1);
         assertThat(delivery("e1")).isEqualTo("SENT");
@@ -231,7 +244,7 @@ class AlertOutboxTest {
         timePasses(ofMinutes(6));
         fires(rule, "lost");
         fires(rule, "e4");
-        outbox.settle(claim(1).get(0), List.of(), null);
+        settle(outbox, claim(1).get(0), List.of(), null);
         assertThat(delivery("lost")).isEqualTo("FAILED");
 
         timePasses(ofMinutes(6));
@@ -242,7 +255,7 @@ class AlertOutboxTest {
     /** What the notification about this event, the only one due, says about those there was none about. */
     private long suppressedBefore(String eventId) {
         Alert alert = claim(1).get(0);
-        outbox.settle(alert, List.of("slack"), null);
+        settle(outbox, alert, List.of("slack"), null);
         assertThat(delivery(eventId)).isEqualTo("SENT");
         return alert.suppressed();
     }
@@ -346,7 +359,7 @@ class AlertOutboxTest {
     void aClaimIsExclusiveUntilItsLeaseEnds() throws Exception {
         fires(save(rule("r1", "acme", "slack")), "e1");
 
-        assertThat(outbox.claim(1, ofMillis(300), List.of())).hasSize(1);
+        assertThat(outbox.claim(1, 1, ofMillis(300))).hasSize(1);
         assertThat(claim(1)).isEmpty();
 
         Thread.sleep(400);
@@ -356,14 +369,14 @@ class AlertOutboxTest {
     @Test
     void whoeverLostTheLeaseNoLongerDecides() throws Exception {
         fires(save(rule("r1", "acme", "slack")), "e1");
-        Alert slow = outbox.claim(1, ofMillis(1), List.of()).get(0);
+        Alert slow = outbox.claim(1, 1, ofMillis(1)).get(0);
         Thread.sleep(20);
         Alert current = claim(1).get(0);
 
-        assertThat(outbox.settle(slow, List.of(), null)).isFalse();
+        assertThat(settle(outbox, slow, List.of(), null)).isFalse();
         assertThat(delivery("e1")).isEqualTo("PENDING");
 
-        assertThat(outbox.settle(current, List.of("slack"), null)).isTrue();
+        assertThat(settle(outbox, current, List.of("slack"), null)).isTrue();
         assertThat(delivery("e1")).isEqualTo("SENT");
     }
 
@@ -375,9 +388,11 @@ class AlertOutboxTest {
         fires(save(rule("globex-1", "globex", "slack")), "g1");
         fires(save(rule("initech-1", "initech", "slack")), "i1");
 
-        assertThat(claim(3)).extracting(Alert::customerId).containsExactlyInAnyOrder("acme", "globex", "initech");
+        List<Alert> first = claim(3);
+        assertThat(first).extracting(Alert::customerId).containsExactlyInAnyOrder("acme", "globex", "initech");
+        assertThat(claim(3)).as("each has an alert on its way").isEmpty();
+        first.forEach(alert -> settle(outbox, alert, List.of("slack"), null));
         assertThat(claim(3)).extracting(Alert::customerId).containsExactly("acme");
-        assertThat(outbox.claim(3, ofMinutes(1), List.of("acme"))).isEmpty();
     }
 
     @Test
@@ -388,29 +403,146 @@ class AlertOutboxTest {
             fires(save(rule("globex-" + i, "globex", "slack")), "g" + i);
         }
         for (int i = 0; i < 40; i++) {
-            claim(1).forEach(alert -> served.add(alert.customerId()));
+            Alert alert = claim(1).get(0);
+            served.add(alert.customerId());
+            settle(outbox, alert, List.of("slack"), null);
         }
 
-        // the odds of 40 fair draws missing this are one in ten thousand million
-        assertThat(served).contains("acme", "globex");
+        // whoever has waited longest is next
+        for (int i = 2; i < served.size(); i++) {
+            assertThat(served.get(i)).isEqualTo(served.get(i - 2)).isNotEqualTo(served.get(i - 1));
+        }
+    }
+
+    @Test
+    void theTurnOfACustomerHoldsForEveryReplica() {
+        AlertOutbox other = new AlertOutbox(TestDatabase.sender(), TestDatabase.senderTransactions(), ofMinutes(5));
+        fires(save(rule("r1", "acme", "slack")), "e1");
+        fires(save(rule("r2", "acme", "slack")), "e2");
+
+        Alert first = claim(8).get(0);
+        assertThat(other.claim(8, 8, ofMinutes(1))).isEmpty();
+
+        outbox.settle(first, List.of(), Duration.ZERO, new Attempt("HTTP 429", ofMinutes(3), false, false));
+        assertThat(other.claim(8, 8, ofMinutes(1))).as("the receiver has asked us to wait").isEmpty();
+        timePasses(ofMinutes(2));
+        assertThat(other.claim(8, 8, ofMinutes(1))).isEmpty();
+        timePasses(ofMinutes(1));
+        assertThat(other.claim(8, 8, ofMinutes(1))).hasSize(1);
+    }
+
+    @Test
+    void whoeverLostTheTurnToAnotherAlertMayNotSendBesideIt() {
+        fires(save(rule("r1", "acme", "slack")), "e1");
+        Alert stale = claim(1).get(0);
+        fires(save(rule("r2", "acme", "slack")), "e2");
+        jdbc().update("UPDATE alert_turns SET free_at = now()");
+        Alert current = claim(1).get(0);
+        assertThat(current.alertId()).isNotEqualTo(stale.alertId());
+
+        assertThat(outbox.whileClaimed(stale, () -> "sent")).isEmpty();
+        assertThat(settle(outbox, stale, List.of("slack"), null)).isFalse();
+        assertThat(outbox.whileClaimed(current, () -> "sent")).contains("sent");
+    }
+
+    @Test
+    void aPauseOutlivesTheSenderThatWasAskedForIt() {
+        fires(save(rule("r1", "acme", "slack")), "e1");
+        Alert alert = outbox.claim(1, 1, ofMillis(1)).get(0);
+        // and then it is never heard of again
+        outbox.whileClaimed(alert, () -> {
+            outbox.pause(alert, ofMinutes(3));
+            return true;
+        });
+
+        timePasses(ofMinutes(2));
+        assertThat(claim(1)).isEmpty();
+        timePasses(ofMinutes(1));
+        assertThat(claim(1)).hasSize(1);
+    }
+
+    @Test
+    void customersWithASlowReceiverGetTheirShareAndTheOthersTheRest() {
+        for (int i = 0; i < 6; i++) {
+            for (String customer : List.of("slow-" + i, "quick-" + i)) {
+                fires(save(rule(customer + "-1", customer, "slack")), customer + "-1");
+                fires(save(rule(customer + "-2", customer, "slack")), customer + "-2");
+            }
+        }
+        claim(12).forEach(alert -> outbox.settle(alert, List.of("slack"), null,
+                new Attempt(null, Duration.ZERO, alert.customerId().startsWith("slow"), false)));
+
+        List<Alert> drawn = outbox.claim(5, 2, ofMinutes(1));
+        assertThat(drawn).filteredOn(Alert::slow).hasSize(2).allMatch(alert -> alert.customerId().startsWith("slow"));
+        assertThat(drawn).filteredOn(alert -> !alert.slow()).hasSize(3).allMatch(alert -> alert.customerId().startsWith("quick"));
+        assertThat(outbox.claim(5, 0, ofMinutes(1))).hasSize(3).noneMatch(Alert::slow);
+        assertThat(outbox.claim(5, 0, ofMinutes(1))).as("only slow ones are left").isEmpty();
+        assertThat(claim(12)).hasSize(4).allMatch(Alert::slow);
+    }
+
+    @Test
+    void thoseThatHangAndThoseThatAnswerLateTakeTurnsHoweverManyThereAre() {
+        List<String> customers = List.of("hanging-1", "hanging-2", "hanging-3", "hanging-4", "late");
+        for (String customer : customers) {
+            for (int i = 0; i < 4; i++) {
+                fires(save(rule(customer + "-" + i, customer, "slack")), customer + "-" + i);
+            }
+        }
+        claim(5).forEach(this::settleSlowly);
+
+        List<String> served = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            Alert alert = claim(1).get(0);
+            served.add(alert.customerId());
+            settleSlowly(alert);
+        }
+
+        // the late one has work all the time, and still each of the others is tried again
+        assertThat(served).filteredOn("late"::equals).hasSize(3);
+        assertThat(served).filteredOn(customer -> !customer.equals("late")).hasSize(3).doesNotHaveDuplicates();
+        for (int i = 1; i < served.size(); i++) {
+            assertThat(served.get(i).equals("late")).as("%s", served).isNotEqualTo(served.get(i - 1).equals("late"));
+        }
+    }
+
+    private void settleSlowly(Alert alert) {
+        boolean hanging = alert.customerId().startsWith("hanging");
+        outbox.settle(alert, hanging ? List.of() : List.of("slack"), hanging ? ofMinutes(5) : null,
+                new Attempt(hanging ? "no answer" : null, Duration.ZERO, true, hanging));
+    }
+
+    @Test
+    void everyFurtherAttemptHasTheReasonForItOnRecord() {
+        fires(save(rule("r1", "acme", "slack", "email")), "e1");
+        assertThat(failures("e1")).isEmpty();
+        settle(outbox, claim(1).get(0), List.of("slack"), Duration.ZERO);
+        assertThat(failures("e1")).containsExactly("HTTP 500");
+
+        claim(1);
+        timePasses(ofMinutes(1));
+        settle(outbox, claim(1).get(0), List.of("email"), null);
+
+        assertThat(delivery("e1")).isEqualTo("SENT");
+        assertThat(alertsFor("e1").get(0)).containsEntry("attempts", 3);
+        assertThat(failures("e1")).containsExactly("HTTP 500", "interrupted");
     }
 
     @Test
     void aPendingRetryCannotLoseItsEarlierSuccessOrItsAttemptNumber() {
         AlertOutbox sender = new AlertOutbox(TestDatabase.sender(), TestDatabase.senderTransactions(), ofMinutes(5));
         fires(save(rule("r1", "acme", "slack", "email")), "partial");
-        Alert first = sender.claim(1, ofMinutes(1), List.of()).get(0);
-        assertThat(sender.settle(first, List.of("slack"), Duration.ZERO)).isTrue();
-        var before = alertsFor("partial");
+        Alert first = sender.claim(1, 1, ofMinutes(1)).get(0);
+        assertThat(settle(sender, first, List.of("slack"), Duration.ZERO)).isTrue();
+        var before = history();
         for (String edit : List.of("notified_channels = ''", "notified_channels = 'email'",
                 "delivered_at = NULL", "delivered_at = now() + interval '1 hour'", "attempts = 99")) {
             assertThatThrownBy(() -> TestDatabase.sender().update("UPDATE alert_history SET " + edit))
                     .isInstanceOf(DataAccessException.class);
         }
-        assertThat(alertsFor("partial")).isEqualTo(before);
-        Alert retry = sender.claim(1, ofMinutes(1), List.of()).get(0);
+        assertThat(history()).isEqualTo(before);
+        Alert retry = sender.claim(1, 1, ofMinutes(1)).get(0);
         assertThat(retry.owed()).containsExactly("email");
-        assertThat(sender.settle(retry, List.of("email"), null)).isTrue();
+        assertThat(settle(sender, retry, List.of("email"), null)).isTrue();
         assertThat(delivery("partial")).isEqualTo("SENT");
     }
 
@@ -420,39 +552,40 @@ class AlertOutboxTest {
         AlertRule rule = save(rule("r1", "acme", "slack", "email"));
         sender.record(List.of(new Match(rule, savedEvent("sent", "acme")),
                 new Match(rule, savedEvent("suppressed", "acme"))));
-        Alert first = sender.claim(1, ofMinutes(1), List.of()).get(0);
-        assertThat(sender.settle(first, List.of("slack"), Duration.ZERO)).isTrue();
-        Alert retry = sender.claim(1, ofMinutes(1), List.of()).get(0);
+        Alert first = sender.claim(1, 1, ofMinutes(1)).get(0);
+        assertThat(settle(sender, first, List.of("slack"), Duration.ZERO)).isTrue();
+        Alert retry = sender.claim(1, 1, ofMinutes(1)).get(0);
         assertThat(retry.owed()).containsExactly("email");
-        assertThat(sender.settle(retry, List.of("email"), null)).isTrue();
+        assertThat(settle(sender, retry, List.of("email"), null)).isTrue();
         for (String id : List.of("partial", "failed")) {
             AlertRule other = save(rule(id, "acme", "slack", "email"));
             sender.record(List.of(new Match(other, savedEvent(id, "acme"))));
-            assertThat(sender.settle(sender.claim(1, ofMinutes(1), List.of()).get(0),
+            assertThat(settle(sender, sender.claim(1, 1, ofMinutes(1)).get(0),
                     id.equals("partial") ? List.of("email") : List.of(), null)).isTrue();
         }
 
         jdbc().update("DELETE FROM alert_rules");
-        var before = jdbc().queryForList("SELECT * FROM alert_history ORDER BY delivery");
-        assertThat(before).extracting(row -> row.get("delivery")).containsExactly("FAILED", "PARTIAL", "SENT", "SUPPRESSED");
+        assertThat(jdbc().queryForList("SELECT delivery FROM alert_history ORDER BY delivery", String.class))
+                .containsExactly("FAILED", "PARTIAL", "SENT", "SUPPRESSED");
+        var before = history();
         assertThat(TestDatabase.sender().update("""
                 UPDATE alert_history SET attempts = 0, delivery = 'PENDING', notified_channels = '',
                     delivered_at = NULL, next_attempt_at = now()""")).isZero();
         assertThat(TestDatabase.sender().update("UPDATE alert_history SET notified_channels = NULL")).isZero();
-        assertThat(jdbc().queryForList("SELECT * FROM alert_history ORDER BY delivery")).isEqualTo(before);
-        assertThat(sender.claim(10, ofMinutes(1), List.of())).isEmpty();
+        assertThat(history()).isEqualTo(before);
+        assertThat(sender.claim(10, 10, ofMinutes(1))).isEmpty();
     }
 
     @Test
     void anAlertIsSentWhenEveryChannelHasTakenIt() {
         fires(save(rule("r1", "acme", "slack", "email")), "e1");
 
-        outbox.settle(claim(1).get(0), List.of("slack"), Duration.ZERO);
+        settle(outbox, claim(1).get(0), List.of("slack"), Duration.ZERO);
         assertThat(alertsFor("e1").get(0)).containsEntry("delivery", "PENDING").containsEntry("notified_channels", "slack");
 
         Alert again = claim(1).get(0);
         assertThat(again.owed()).containsExactly("email");
-        outbox.settle(again, List.of("email"), null);
+        settle(outbox, again, List.of("email"), null);
 
         assertThat(alertsFor("e1").get(0)).containsEntry("delivery", "SENT")
                 .containsEntry("notified_channels", "slack,email").containsEntry("next_attempt_at", null)
@@ -463,9 +596,9 @@ class AlertOutboxTest {
     @Test
     void anAlertThatIsGivenUpOnSaysWhetherAnybodyWasTold() {
         fires(save(rule("r1", "acme", "slack", "email")), "nobody");
-        outbox.settle(claim(1).get(0), List.of(), null);
+        settle(outbox, claim(1).get(0), List.of(), null);
         fires(save(rule("r2", "acme", "slack", "email")), "somebody");
-        outbox.settle(claim(1).get(0), List.of("email"), null);
+        settle(outbox, claim(1).get(0), List.of("email"), null);
 
         assertThat(alertsFor("nobody").get(0)).containsEntry("delivery", "FAILED").containsEntry("delivered_at", null);
         assertThat(alertsFor("somebody").get(0)).containsEntry("delivery", "PARTIAL")
@@ -475,7 +608,7 @@ class AlertOutboxTest {
     @Test
     void anAlertToBeTriedAgainIsNotDueBeforeItsTime() {
         fires(save(rule("r1", "acme", "slack")), "e1");
-        outbox.settle(claim(1).get(0), List.of(), ofMinutes(2));
+        settle(outbox, claim(1).get(0), List.of(), ofMinutes(2));
         assertThat(claim(1)).isEmpty();
         assertThat(outbox.pending()).isEqualTo(1);
 
@@ -509,18 +642,18 @@ class AlertOutboxTest {
         assertThat(alertsFor("late")).singleElement().satisfies(row -> assertThat(row)
                 .containsEntry("evidence_key", "customer_id=acme/late.jsonl")
                 .containsEntry("evidence_sha256", EvidenceJson.digest(canonical)));
-        assertThat(sender.claim(1, ofMinutes(1), List.of())).singleElement().extracting(Alert::action).isNull();
+        assertThat(sender.claim(1, 1, ofMinutes(1))).singleElement().extracting(Alert::action).isNull();
     }
 
     @Test
     void aRetryNeverDescribesAReplacementWithTheSameId() {
         var sender = new AlertOutbox(TestDatabase.sender(), TestDatabase.senderTransactions(), ofMinutes(5));
         fires(save(rule("r1", "acme", "slack", "email")), "same");
-        Alert first = sender.claim(1, ofMinutes(1), List.of()).get(0);
-        assertThat(sender.settle(first, List.of("slack"), Duration.ZERO)).isTrue();
+        Alert first = sender.claim(1, 1, ofMinutes(1)).get(0);
+        assertThat(settle(sender, first, List.of("slack"), Duration.ZERO)).isTrue();
         jdbc().update("DELETE FROM audit_events");
         save(event("same", "acme").action("REPLACEMENT"));
-        assertThat(sender.claim(1, ofMinutes(1), List.of())).singleElement().satisfies(retry -> {
+        assertThat(sender.claim(1, 1, ofMinutes(1))).singleElement().satisfies(retry -> {
             assertThat(retry.owed()).containsExactly("email");
             assertThat(retry.eventType()).isNull();
             assertThat(retry.action()).isNull();

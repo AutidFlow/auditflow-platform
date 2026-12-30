@@ -146,7 +146,7 @@ class EmailNotifierTest {
         amazon.answer("/", ACCEPTED.after(Duration.ofSeconds(8)));
         Instant start = Instant.now();
 
-        assertThat(email.send("acme", MESSAGE)).isEqualTo(Outcome.retry("ApiCallTimeoutException"));
+        assertThat(email.send("acme", MESSAGE)).isEqualTo(Outcome.noAnswer("ApiCallTimeoutException"));
         assertThat(Duration.between(start, Instant.now())).isBetween(Duration.ofSeconds(4), Duration.ofSeconds(7));
     }
 }

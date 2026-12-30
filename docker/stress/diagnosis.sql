@@ -20,9 +20,9 @@ SELECT json_build_object('at', extract(epoch FROM clock_timestamp()) * 1000,
                FROM (SELECT customer_id, next_attempt_at, evidence_sha256 IS NOT NULL AND next_attempt_at <= now() AS due
                      FROM alert_history WHERE delivery = 'PENDING') a),
     'alertStatements', (SELECT coalesce(json_object_agg(name, json_build_array(calls, ms, n, blocks)), '{}') FROM (
-        SELECT CASE WHEN query LIKE 'WITH oldest AS (%' THEN 'claim alerts'
-                    WHEN query ~ '^SELECT alert_id FROM alert_history\s+WHERE alert_id' THEN 'hold alert'
-                    WHEN query ~ '^UPDATE alert_history\s+SET delivery' THEN 'settle alert'
+        SELECT CASE WHEN query LIKE 'WITH RECURSIVE waiting AS (%' THEN 'claim alerts'
+                    WHEN query LIKE 'WITH turn AS MATERIALIZED (%' THEN 'hold alert'
+                    WHEN query ~ '^UPDATE alert_(history|turns)\s+SET' THEN 'settle alert'
                     WHEN query LIKE 'WITH candidates AS MATERIALIZED%' THEN 'record alerts' END AS name,
                sum(calls) AS calls, sum(total_plan_time + total_exec_time) AS ms, sum(rows) AS n,
                sum(shared_blks_hit + shared_blks_read) AS blocks
@@ -36,9 +36,9 @@ SELECT json_build_object('at', extract(epoch FROM clock_timestamp()) * 1000,
                CASE WHEN ltrim(query, E' \n') LIKE 'WITH next AS (%' THEN 'claim'
                     WHEN ltrim(query, E' \n') LIKE 'WITH locked AS MATERIALIZED%' THEN 'check'
                     WHEN ltrim(query, E' \n') ~ '^UPDATE event_publications\s+SET acknowledged_at' THEN 'settle'
-                    WHEN ltrim(query, E' \n') LIKE 'WITH oldest AS (%' THEN 'claim alerts'
-                    WHEN ltrim(query, E' \n') ~ '^SELECT alert_id FROM alert_history\s+WHERE alert_id' THEN 'hold alert'
-                    WHEN ltrim(query, E' \n') ~ '^UPDATE alert_history\s+SET delivery' THEN 'settle alert'
+                    WHEN ltrim(query, E' \n') LIKE 'WITH RECURSIVE waiting AS (%' THEN 'claim alerts'
+                    WHEN ltrim(query, E' \n') LIKE 'WITH turn AS MATERIALIZED (%' THEN 'hold alert'
+                    WHEN ltrim(query, E' \n') ~ '^UPDATE alert_(history|turns)\s+SET' THEN 'settle alert'
                     WHEN ltrim(query, E' \n') LIKE 'WITH candidates AS MATERIALIZED%' THEN 'record alerts'
                     WHEN query ILIKE 'COMMIT' THEN 'commit' ELSE 'other' END AS statement, count(*) AS n
         FROM pg_stat_activity WHERE usename LIKE 'demo\_%' AND state <> 'idle' GROUP BY 1, 2, 3, 4, 5) a),

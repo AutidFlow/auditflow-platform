@@ -416,11 +416,11 @@ workers, at most one for each customer. While its statement is slow, every custo
   `claimerPercent` is the share of the time in which the claiming thread waited for its statement.
   An alert behind another one of the same customer is due too, also at a receiver that is faulty on purpose.
 - **Plans** of the claim are grouped by shape, as above. `due` is how many alerts waited then, and
-  `alertsRead` is how many the statement read. Its time is split by step. `oldest` looks for
-  the oldest alert of each customer, `drawn` draws among them and locks them, `claimed` marks them,
-  `suppressed` counts the alerts that were kept back, and `rest` reads and checks their events.
-  `runs` says how often a step ran. More than one run of `oldest` means that the plan
-  repeats the search for each waiting alert.
+  `alertsRead` is how many the statement read. Its time is split by step. `waiting` looks for the
+  customers that have a waiting alert, `drawn` locks the turns of some of them and finds their oldest
+  alerts, `claimed` marks both, `suppressed` counts the alerts that were kept back, and `rest` reads
+  and checks their events. `runs` says how often a step ran. `waiting` should read one alert
+  for each customer. More of them mean that the cost grows with the backlog.
 - **Refreshes** are the automatic vacuums and analyzes of `alert_history` with their time.
   A session can keep a plan until the next one.
 

@@ -161,7 +161,7 @@ class AlertDispatcherTest {
     void anAlertWhoseSenderDiedIsSentWhenTheLeaseEnds() {
         fires("e1", "acme", "slack");
         // another instance took it, and was never heard of again
-        assertThat(outbox().claim(1, ofMillis(1500), List.of())).hasSize(1);
+        assertThat(outbox().claim(1, 1, ofMillis(1500))).hasSize(1);
 
         dispatch();
 

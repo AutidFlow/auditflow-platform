@@ -2,7 +2,7 @@
 
 ## Before enabling traffic
 
-Run the schema job through V20 or later before starting the new sender.
+Run the schema job through V22 or later before starting the new sender.
 Drain old workers first. Reconcile existing receipts and pending attempts
 after migration. Start enrichment and alerting with separate runtime
 logins. Only the trusted provisioning process may change destination approvals.
@@ -87,23 +87,73 @@ does not automatically resend a settled alert.
 `audit.alerting.log-only=true` suppresses outbound calls and records
 non-delivery. It cannot serve as evidence that a recipient was told.
 Review `notified_channels` before any recovery action. Each attempt locks
-one pending row during a single channel's approval check and send. A competing
-worker skips that row even after lease expiry. The lookup has a two-second
-statement timeout and each outbound call a five-second timeout. Budget one
-database connection per active sender plus room for claims, recording and
-rule refresh. Keep the default one-minute lease unless recovery requirements
-demand a different delay.
+one pending alert and the turn of its customer during a single channel's
+approval check and send. A competing worker skips them even after lease expiry.
+The lookup has a two-second statement timeout and each outbound call a
+five-second timeout. Budget one database connection per active sender plus
+room for claims, recording and rule refresh.
 
 A successful channel commits before the next channel starts. Remaining work
 gets a fresh lease. A replacement worker checks the attempt number and sends
 only outstanding channels. V14 prevents the runtime from erasing completed
 channels or reopening `SENT`, `PARTIAL`, `FAILED` and `SUPPRESSED` rows.
-After a worker failure, release its failed database session and let its lease
-expire. A crash or lost database session after remote acceptance and before
+After a worker failure the lease has to expire. PostgreSQL ends the session of
+an instance that vanished or stands still after 10 seconds. A crash or lost database session after remote acceptance and before
 the channel commit can still produce a duplicate. So can an answer that is
 lost or takes longer than the timeout, because the channel is then tried
-again. Reconcile uncertain sends
+again. `alert_history.failures` has the reason for every further attempt, in the
+order of the attempts: what each channel answered, such as `slack: HTTP 503`, or
+`interrupted` if the attempt left no result. `not recorded` stands for
+attempts from before V22. Reconcile uncertain sends
 with receiver records before any manual recovery.
+
+## Fairness between customers
+
+A customer has one alert on its way at a time, in all instances of the alerting
+service together. `alert_turns` has one row for each customer that ever had an
+alert to send. It names the alert on its way and the time from which the next one may
+be claimed. Whoever has waited longest since its last turn is next, however
+many alerts the others have.
+
+| What happens to an alert | How long the customer's other alerts wait for it |
+| --- | --- |
+| The receiver refuses it or answers with an error | No longer than the attempt. The alert itself is tried again later, at most six times in about half an hour. |
+| The receiver hangs or approvals cannot be read | At most 7 seconds for each channel of the alert: 2 for the approval and 5 for the answer |
+| The instance dies or stands still | At most 27 seconds: an attempt for a first channel, the lease of 15 seconds and the poll interval of 5 |
+| The receiver answers 429 with `Retry-After` | As long as it asked for, at most 10 minutes, in all instances |
+
+A dead instance also leaves behind the partitions of the enriched topic that it read.
+Kafka gives them to another instance after 15 seconds without a heartbeat. Until then
+nobody records new alerts for the customers in them, whatever their receivers do.
+
+The lease and the poll interval are `audit.alerting.delivery.lease` and
+`poll-interval`. A longer lease makes customers wait longer after a crash. It does
+not protect an active send, because the lock does that.
+
+A customer whose last attempt kept a worker for more than a second counts as slow.
+All slow customers together get at most half of the workers of each instance,
+4 of 8 by default. The rest is left to the others, however many receivers hang.
+The next quick answer ends that, whether it is a success or an error.
+
+Among the slow customers, those whose receiver answered late take turns with those whose
+receiver gave no answer at all. So a receiver that works but was late once does not wait
+for all that hang. Its next alert is claimed when one or two of the workers for slow
+customers are free again, usually within 10 seconds.
+
+An instance with a single worker gives slow customers half of its time instead. After each
+of their attempts the worker is free for the others for as long as the attempt took.
+
+Three limits follow from this:
+
+- A receiver that begins to hang holds a normal worker once, for up to 7 seconds for each
+  channel. If many begin at the same moment, the others wait for that first round. With 8 workers
+  in each of two instances and 48 such receivers with one channel, that is about 15 seconds.
+- Customers whose receivers hang wait for each other. That also holds for a working receiver
+  that missed a single answer. A round takes 5 seconds for each of these customers, divided by the workers
+  for slow customers in all instances: 30 seconds for 48 of them and 8 such workers. It takes up to
+  twice as long while receivers that answer late have alerts too.
+- Customers whose receivers always answer late wait for each other as well, and for every second
+  turn of those that hang.
 
 ## Dead letters and legacy evidence
 

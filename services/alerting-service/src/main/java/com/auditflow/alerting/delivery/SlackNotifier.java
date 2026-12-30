@@ -48,7 +48,7 @@ final class SlackNotifier implements Notifier {
             return outcome(response);
         } catch (IOException e) {
             // not its message, which can contain the webhook
-            return Outcome.retry(e.getClass().getSimpleName());
+            return Outcome.noAnswer(e.getClass().getSimpleName());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return Outcome.retry("interrupted");

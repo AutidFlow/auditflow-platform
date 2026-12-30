@@ -28,6 +28,7 @@ import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.boot.test.web.server.LocalServerPort;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Bean;
+import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaConsumerFactory;
 import org.springframework.kafka.core.DefaultKafkaProducerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
@@ -119,6 +120,8 @@ class AlertingEndToEndTest {
 
     @Autowired
     private RuleBook rules;
+    @Autowired
+    private ConsumerFactory<String, AuditEvent> consumers;
     @Autowired
     private MeterRegistry meters;
     @LocalServerPort
@@ -334,6 +337,11 @@ class AlertingEndToEndTest {
                 FROM set_aside_events WHERE topic_id = ? ORDER BY customer_id
                 """, String.class, enrichedTopicId())).containsExactly("alerting/" + ENRICHED + "/acme/-", "alerting/" + ENRICHED + "/-/-",
                 "alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/-/-", "alerting/" + ENRICHED + "/-/-");
+    }
+
+    @Test
+    void theBrokerGivesTheCustomersOfADeadInstanceToAnotherOneInTime() {
+        assertThat(consumers.getConfigurationProperties()).containsEntry("session.timeout.ms", 15_000);
     }
 
     private static String enrichedTopicId() throws Exception {

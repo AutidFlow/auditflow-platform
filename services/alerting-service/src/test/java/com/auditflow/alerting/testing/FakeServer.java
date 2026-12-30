@@ -17,6 +17,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Somebody else's server, on this machine: Slack's or Amazon's. It answers
@@ -24,7 +25,8 @@ import java.util.concurrent.Executors;
  */
 public final class FakeServer implements AutoCloseable {
 
-    public record Request(String path, String body) {
+    /** @param at when it arrived, on {@link System#nanoTime}'s clock */
+    public record Request(String path, String body, long at) {
     }
 
     /** @param after how long to think about it first */
@@ -51,6 +53,8 @@ public final class FakeServer implements AutoCloseable {
     private final ExecutorService threads = Executors.newCachedThreadPool();
     private final Map<String, Deque<Answer>> answers = new ConcurrentHashMap<>();
     private final List<Request> requests = new CopyOnWriteArrayList<>();
+    private final Map<String, AtomicInteger> unanswered = new ConcurrentHashMap<>();
+    private final Map<String, Integer> mostUnanswered = new ConcurrentHashMap<>();
 
     public FakeServer() {
         try {
@@ -81,14 +85,24 @@ public final class FakeServer implements AutoCloseable {
         return requests.stream().filter(request -> request.path().equals(path)).map(Request::body).toList();
     }
 
+    /** The most requests for this path that were waiting for their answer at the same time. */
+    public int mostAtOnce(String path) {
+        return mostUnanswered.getOrDefault(path, 0);
+    }
+
     private void handle(HttpExchange exchange) throws IOException {
+        String path = exchange.getRequestURI().getPath();
+        AtomicInteger now = unanswered.computeIfAbsent(path, p -> new AtomicInteger());
         try (exchange) {
-            String path = exchange.getRequestURI().getPath();
-            requests.add(new Request(path, new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+            mostUnanswered.merge(path, now.incrementAndGet(), Math::max);
+            requests.add(new Request(path, new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8),
+                    System.nanoTime()));
             Answer answer = next(path);
             Thread.sleep(answer.after().toMillis());
             answer.headers().forEach(exchange.getResponseHeaders()::add);
             byte[] body = answer.body().getBytes(StandardCharsets.UTF_8);
+            // Before the answer, because the next request can follow it at once.
+            now.decrementAndGet();
             exchange.sendResponseHeaders(answer.status(), body.length == 0 ? -1 : body.length);
             exchange.getResponseBody().write(body);
         } catch (InterruptedException e) {

@@ -15,7 +15,7 @@ class AlertMessageTest {
 
     static Alert alert(String ruleName, String action, long suppressed) {
         return new Alert("0f8fad5b-d9cb-369f-a165-70867728950e", "acme", ruleName, List.of("slack", "email"), List.of(), 1,
-                "AUTH_EVENT", action, "HIGH", Instant.parse("2026-07-01T10:15:30.123Z"), suppressed);
+                "AUTH_EVENT", action, "HIGH", Instant.parse("2026-07-01T10:15:30.123Z"), suppressed, false, false);
     }
 
     static AlertMessage message(String ruleName, String action) {
@@ -37,7 +37,7 @@ class AlertMessageTest {
 
     @Test
     void itLeavesOutWhatThereIsNot() {
-        Alert bare = new Alert("id", "acme", "Any", List.of("slack"), List.of(), 1, null, null, null, Instant.EPOCH, 0);
+        Alert bare = new Alert("id", "acme", "Any", List.of("slack"), List.of(), 1, null, null, null, Instant.EPOCH, 0, false, false);
         AlertMessage message = AlertMessage.about(bare, CONSOLE);
 
         assertThat(message.subject()).isEqualTo("[AuditFlow] Any");
