@@ -8,6 +8,7 @@ import com.auditflow.common.model.AuditEvent;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.consumer.ConsumerConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
@@ -24,6 +25,7 @@ import org.springframework.kafka.core.ProducerFactory;
 import org.springframework.kafka.listener.DefaultErrorHandler;
 
 import java.time.Duration;
+import java.util.Map;
 
 /**
  * Consuming enriched events, and what happens when one cannot be recorded.
@@ -41,6 +43,14 @@ class KafkaConsumerConfig {
 
     private static final Logger log = LoggerFactory.getLogger(KafkaConsumerConfig.class);
 
+    /**
+     * How long the broker waits for an instance that has died before others get its
+     * partitions. Nobody raises the alerts of these customers until then, and the
+     * default of 45 seconds is more than an alert may take. Heartbeats have a
+     * thread of their own every three seconds, so a slow batch does not matter here.
+     */
+    private static final Duration SESSION_TIMEOUT = Duration.ofSeconds(15);
+
     @Bean
     KafkaConnection kafkaConnection(@Value("${spring.kafka.bootstrap-servers}") String bootstrapServers,
                                     @Value("${audit.kafka.msk-iam:false}") boolean mskIam) {
@@ -52,6 +62,7 @@ class KafkaConsumerConfig {
             KafkaConnection kafka, @Value("${spring.kafka.consumer.group-id}") String groupId,
             MeterRegistry meterRegistry) {
         ConsumerFactory<String, AuditEvent> factory = kafka.consumer(groupId, AuditEvent.class);
+        factory.updateConfigs(Map.of(ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, (int) SESSION_TIMEOUT.toMillis()));
         // Kafka client metrics into the registry; the aws profile exports
         // only records.lag.max of them.
         factory.addListener(new MicrometerConsumerListener<>(meterRegistry));

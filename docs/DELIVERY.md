@@ -122,6 +122,10 @@ many alerts the others have.
 | The instance dies or stands still | At most 27 seconds: an attempt for a first channel, the lease of 15 seconds and the poll interval of 5 |
 | The receiver answers 429 with `Retry-After` | As long as it asked for, at most 10 minutes, in all instances |
 
+A dead instance also leaves behind the partitions of the enriched topic that it read.
+Kafka gives them to another instance after 15 seconds without a heartbeat. Until then
+nobody records new alerts for the customers in them, whatever their receivers do.
+
 The lease and the poll interval are `audit.alerting.delivery.lease` and
 `poll-interval`. A longer lease makes customers wait longer after a crash. It does
 not protect an active send, because the lock does that.
