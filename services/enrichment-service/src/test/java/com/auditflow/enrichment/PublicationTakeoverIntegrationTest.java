@@ -102,6 +102,15 @@ class PublicationTakeoverIntegrationTest {
 
             copies.get(publishing).destroyForcibly().waitFor();
             Instant killed = Instant.now();
+            // Whichever partitions were its own, their customers must not wait as long as Kafka would by default
+            for (int partition = 0; partition < 6; partition++) {
+                send(partition, "after-" + partition, 0);
+            }
+            await().atMost(Duration.ofSeconds(60)).until(() -> owner.queryForObject(
+                    "SELECT count(*) FROM audit_events WHERE customer_id LIKE 'after-%'", Integer.class) == 6 * 50);
+            Duration reading = Duration.between(killed, Instant.now());
+            System.out.println("All partitions were read again " + reading.toMillis() + " ms after the kill");
+            assertThat(reading).isLessThan(Duration.ofSeconds(20));
             await().atMost(Duration.ofSeconds(90)).until(() -> settled(owner, "interrupted") == EVENTS);
             Duration takeover = Duration.between(killed, owner.queryForObject("""
                     SELECT acknowledged_at FROM event_publications WHERE customer_id = 'interrupted' AND attempts > 1
