@@ -51,7 +51,7 @@ class EnrollmentSchemaTest {
         String password = POSTGRES.getPassword();
         Flyway.configure().dataSource(url, owner, password).target("18").load().migrate();
         assertThatThrownBy(() -> new EnrollmentRegistry(url, "reader", "synthetic").close())
-                .rootCause().hasMessageContaining("auditflow_require_schema_19");
+                .rootCause().hasMessageContaining("auditflow_require_schema_22");
         Flyway.configure().dataSource(url, owner, password).load().migrate();
         try (var registry = new EnrollmentRegistry(url, "reader", "synthetic")) {
             registry.checkAvailable();

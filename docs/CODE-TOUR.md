@@ -127,14 +127,15 @@ the original evidence reference. History retains the rule name and configured ch
 even after rule deletion. A match during the cooldown can be `SUPPRESSED`.
 
 [AlertDispatcher](../services/alerting-service/src/main/java/com/auditflow/alerting/delivery/AlertDispatcher.java)
-leases pending alerts from the database. It records which channels succeeded
-and retries outstanding deliveries. Each attempt requires a current
+leases pending alerts from the database, one for each customer at a time in all instances.
+Customers whose receiver is slow [share half of the workers](DELIVERY.md#fairness-between-customers).
+It records which channels succeeded and retries outstanding deliveries. Each attempt requires a current
 [customer destination approval](DELIVERY.md). A crash between an external send and
 settlement can send the same message twice. Inspect `delivery`,
-`notified_channels` and `delivered_at` in `alert_history` when investigating a
+`notified_channels`, `failures` and `delivered_at` in `alert_history` when investigating a
 missed notification.
 
-Read `RuleBookTest`, `AlertOutboxTest`, `AlertDispatcherTest`,
+Read `RuleBookTest`, `AlertOutboxTest`, `AlertDispatcherTest`, `FairDeliveryTest`,
 `DestinationsTest` and `AlertingEndToEndTest`.
 
 ## 4. Read a customer's data

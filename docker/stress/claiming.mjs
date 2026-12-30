@@ -8,31 +8,37 @@ import {ALERT_TABLE, CLAIM_ALERTS, groupPlans, meanSessions, refreshesOf, sample
 
 const one = value => Math.round(value * 10) / 10;
 
-// The parts of the statement, as the comment on AlertOutbox.CLAIM describes them. PostgreSQL
-// makes "oldest" a part of "drawn", where only the choice of one alert for each customer has this type.
-const stepOf = node => node['Node Type'] === 'Unique' ? 'oldest'
-  : {'CTE drawn': 'drawn', 'CTE claimed': 'claimed'}[node['Subplan Name']]
-    ?? (/^SubPlan /.test(node['Subplan Name']) ? 'suppressed' : null);
+// The parts of the statement, as the comment on AlertOutbox.CLAIM describes them.
+const STEPS = {waiting: 'waiting', slow: 'drawn', quick: 'drawn', drawn: 'drawn', claimed: 'claimed', taken: 'claimed'};
+const cteOf = node => /^CTE (.*)/.exec(node['Subplan Name'])?.[1];
 
 // The time of each step without the steps inside it, how often it ran, and how many alerts
 // it read. A scan reports the mean of its runs, for the rows that it kept and that it dropped.
 function stepsOf(plan) {
-  const steps = Object.fromEntries(['oldest', 'drawn', 'claimed', 'suppressed', 'rest'].map(name => [name, {ms: 0, runs: 0, alertsRead: 0}]));
+  const steps = Object.fromEntries(['waiting', 'drawn', 'claimed', 'suppressed', 'rest'].map(name => [name, {ms: 0, runs: 0, alertsRead: 0}]));
+  const ctes = [], scans = [];
   const walk = (node, outer) => {
-    const step = stepOf(node) ?? outer ?? 'rest', runs = node['Actual Loops'];
-    if (step !== outer) {
-      const ms = node['Actual Total Time'] * runs;
+    const cte = cteOf(node), runs = node['Actual Loops'], ms = node['Actual Total Time'] * runs;
+    const step = STEPS[cte] ?? (/^SubPlan /.test(node['Subplan Name']) ? 'suppressed' : outer ?? 'rest');
+    if (cte || step !== outer) {
       steps[step].ms += ms;
-      steps[step].runs += runs;
-      // The plan lists "drawn" beside "claimed", but it runs when "claimed" asks for its rows.
-      if (outer) steps[step === 'drawn' ? 'claimed' : outer].ms -= ms;
+      steps[step].runs = Math.max(steps[step].runs, runs);
+      if (cte) ctes.push({name: cte, ms});
+      else if (outer) steps[outer].ms -= ms;
     }
+    if (node['CTE Name']) scans.push({name: node['CTE Name'], step, ms});
     if (node['Relation Name'] === ALERT_TABLE && node['Node Type'].endsWith('Scan')) {
       steps[step].alertsRead += runs * (node['Actual Rows'] + (node['Rows Removed by Filter'] ?? 0) + (node['Rows Removed by Index Recheck'] ?? 0));
     }
     for (const child of node.Plans ?? []) walk(child, step);
   };
   walk(plan);
+  // The plan lists these parts beside each other, but one runs when another asks for its rows.
+  // Its time is then in that scan too.
+  for (const {name, ms} of ctes) {
+    const asking = scans.filter(s => s.name === name).sort((a, b) => b.ms - a.ms)[0];
+    if (asking) steps[asking.step].ms -= ms;
+  }
   for (const step of Object.values(steps)) step.ms = Math.max(0, one(step.ms));
   return steps;
 }

@@ -12,10 +12,11 @@ import java.util.List;
  * @param eventType  null, like action and risk, when the event is no longer stored
  * @param occurredAt when the event happened
  * @param suppressed how many alerts of the same rule were held back since the last one anybody was told about
+ * @param slow       whether the last attempt for this customer kept its sender waiting
  */
 public record Alert(String alertId, String customerId, String ruleName,
                     List<String> channels, List<String> notified, int attempt,
-                    String eventType, String action, String risk, Instant occurredAt, long suppressed) {
+                    String eventType, String action, String risk, Instant occurredAt, long suppressed, boolean slow) {
 
     /** The channels still to be told. */
     public List<String> owed() {

@@ -83,7 +83,7 @@ public final class TestDatabase {
     }
 
     public static void empty() {
-        JDBC.execute("TRUNCATE alert_history, alert_rules, audit_events, retired_events, alert_destination_approvals, set_aside_events");
+        JDBC.execute("TRUNCATE alert_history, alert_turns, alert_rules, audit_events, retired_events, alert_destination_approvals, set_aside_events");
     }
 
     /** A rule that every event of its customer trips. */
@@ -136,11 +136,19 @@ public final class TestDatabase {
         return JDBC.queryForObject("SELECT delivery FROM alert_history WHERE event_id = ?", String.class, eventId);
     }
 
+    /** Why the attempts for this event's alert did not end the matter, in their order. */
+    public static List<String> failures(String eventId) {
+        return JDBC.queryForList("""
+                SELECT f FROM alert_history, unnest(failures) WITH ORDINALITY u (f, n) WHERE event_id = ? ORDER BY n
+                """, String.class, eventId);
+    }
+
     /** As if everything so far had happened that much earlier. */
     public static void timePasses(Duration duration) {
         JDBC.update("""
                 UPDATE alert_history SET triggered_at = triggered_at - ? * interval '1 millisecond',
                                          next_attempt_at = next_attempt_at - ? * interval '1 millisecond'""",
                 duration.toMillis(), duration.toMillis());
+        JDBC.update("UPDATE alert_turns SET free_at = free_at - ? * interval '1 millisecond'", duration.toMillis());
     }
 }

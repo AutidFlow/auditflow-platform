@@ -171,6 +171,41 @@ class SchemaTest extends DatabaseTest {
                 .isInstanceOf(DataAccessException.class).rootCause().hasMessageContaining("incomplete application migrations");
     }
 
+    /** What was waiting before the upgrade must still be sent, and nothing is claimed about attempts that nobody recorded. */
+    @Test
+    void upgradeFromV19GivesEveryWaitingCustomerATurnAndKeepsItsAlerts() {
+        JdbcTemplate old = newDatabase("upgrade_v19");
+        flyway(old).target("19").load().migrate();
+        old.update("""
+                INSERT INTO audit_events (event_id, customer_id, occurred_at, event_type, evidence_key, evidence_sha256)
+                SELECT 'same', customer, now(), 'API_CALL', 'customer_id=' || customer || '/event.jsonl', repeat('a', 64)
+                FROM unnest(ARRAY['new', 'retried', 'done']) customer
+                """);
+        old.update("""
+                INSERT INTO alert_history (alert_id, customer_id, event_id, channels, notified_channels, delivery, attempts,
+                                           next_attempt_at, evidence_key, evidence_sha256)
+                SELECT 'of-' || customer, customer, 'same', 'slack', '', delivery, attempts, due,
+                       'customer_id=' || customer || '/same.jsonl', repeat('a', 64)
+                FROM (VALUES ('new', 'PENDING', 0, now()), ('retried', 'PENDING', 2, now()), ('done', 'FAILED', 6, NULL))
+                    a (customer, delivery, attempts, due)
+                """);
+        String unchanged = "SELECT (to_jsonb(h) - 'failures')::text FROM alert_history h ORDER BY alert_id";
+        var before = old.queryForList(unchanged, String.class);
+
+        flyway(old).load().migrate();
+
+        assertThat(old.queryForList(unchanged, String.class)).isEqualTo(before);
+        assertThat(old.queryForList("""
+                SELECT customer_id FROM alert_turns WHERE alert_id IS NULL AND free_at <= now() AND NOT slow ORDER BY 1
+                """, String.class)).containsExactly("new", "retried");
+        assertThat(old.queryForList("SELECT alert_id || coalesce(failures::text, '') FROM alert_history ORDER BY 1", String.class))
+                .containsExactly("of-done", "of-new", "of-retried{\"not recorded\",\"not recorded\"}");
+        old.execute("SELECT auditflow_require_schema_22(current_schema)");
+        old.execute("DELETE FROM flyway_schema_history WHERE version='22'");
+        assertThatThrownBy(() -> old.execute("SELECT auditflow_require_schema_22(current_schema)"))
+                .isInstanceOf(DataAccessException.class).rootCause().hasMessageContaining("incomplete application migrations");
+    }
+
     private static List<String> contents(JdbcTemplate database, String table) {
         return database.queryForList("SELECT (" + (table.equals("ingestion_sources") ? "to_jsonb(t) - 'earliest_event_at'"
                 : table.equals("event_conflicts") ? "to_jsonb(t) - 'occurred_at' - 'source_sha256'" : "to_jsonb(t)") + ")::text FROM " + table + " t ORDER BY 1", String.class);

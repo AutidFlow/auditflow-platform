@@ -122,6 +122,11 @@ class RuntimePrivilegesTest extends RuntimeLoginTest {
         denied(sender, "SELECT evidence_key, evidence_sha256 FROM audit_events");
         denied(sender, "UPDATE alert_history SET customer_id='other'");
         denied(writer, "SELECT * FROM alert_history");
+        denied(writer, "SELECT * FROM alert_turns");
+        denied(serviceJdbc, "SELECT * FROM alert_turns");
+        denied(sender, "INSERT INTO alert_turns (customer_id) VALUES ('first')");
+        denied(sender, "UPDATE alert_turns SET customer_id='other'");
+        denied(sender, "DELETE FROM alert_turns");
         for (String field : new String[]{"query", "user_id", "session_id", "ip_address", "tags", "action", "resource"}) {
             denied(writer, "SELECT " + field + " FROM audit_events");
         }

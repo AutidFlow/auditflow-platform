@@ -20,7 +20,7 @@
    neither cleans nor baselines existing databases. Stop on a checksum
    mismatch, an unversioned schema or any failed migration. Never edit an
    applied version.
-4. Verify the complete migration history through V19 or later. Check counts
+4. Verify the complete migration history through V22 or later. Check counts
    by customer, historical alert ownership and snapshots, stored evidence
    references, prior access receipts and rule history. A pre-enrollment
    event has no asserted source. Preserve that fact. V13 invalidates prior
@@ -40,7 +40,7 @@
    delivery approvals. Keep TLS verification enabled outside disposable
    local tests. Use the public schema and a separate trusted database
    for each environment. The services check their fixed runtime capability,
-   active schema and successful migration history through V19 on each new
+   active schema and successful migration history through V22 on each new
    physical connection and force a first connection before readiness.
    This includes ingestion's private enrollment pool. Only the owner can
    read the migration history. The runtime check returns no migration data.
@@ -58,7 +58,7 @@
 | `auditflow_ingestion` | Resolve a presented source credential. For the source it proves, read and extend coverage and record what was accepted |
 | `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications, record processing progress, attribute damaged records to whoever they were accepted from, note for everybody what nobody can assign, settle accepted events or mark them lost, record set-aside events and run retention batches |
 | `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references, publication receipts, coverage and set-aside records |
-| `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, record set-aside events, read limited event fields |
+| `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, take the turns of customers, record set-aside events, read limited event fields |
 | `auditflow_guest` | Isolated synthetic snapshot only, pinned customer, no platform functions or rule changes |
 
 The gateway enters `auditflow_tenant` for the lifetime of a customer
@@ -155,6 +155,22 @@ historical reference is backfilled. Compare previous receipts, references
 and counts before restarting. Include the new receipts in backups and
 retention planning. Follow [upload recovery](PUBLICATION.md#interruptions)
 for any occupied key without proof.
+
+## Alert turns upgrade
+
+V22 adds `alert_turns`, which lets the instances of the alerting service
+[take turns between customers](DELIVERY.md#fairness-between-customers), and the column
+`alert_history.failures` with the reason for each repeated attempt. A trigger adds the
+row of a customer with its first pending alert. Only the owner and
+`auditflow_alerting` can read the table. It holds customer and alert IDs, times
+and whether the last receiver was slow.
+
+Stop alerting during the upgrade. An older instance ignores the turns, so beside a new one
+a customer could have two alerts on their way. Each alert still has only one sender.
+The migration locks `alert_history` against writing while it builds an index of the alerts that
+are waiting. It reads the table once for that. Customers can read their alerts except for a
+moment at the end. Pending alerts stay as they are and get their turn. Their earlier
+attempts are marked `not recorded`.
 
 ## Coverage and recovery records
 

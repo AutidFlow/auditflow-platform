@@ -31,11 +31,12 @@ import java.util.stream.Stream;
  * the queue of those somebody still has to be told about.
  *
  * <p>The thread that reads Kafka only {@linkplain #record records}. A
- * sender {@linkplain #claim claims} an alert. Each bounded channel attempt
- * holds a lock on just that alert through approval, send and checkpoint.
- * Claimants skip locked rows even if the lease expires. A dead sender's
- * row becomes due once its connection is gone and its lease has expired.
- * A crash between external acceptance and commit can still cause a duplicate.
+ * sender {@linkplain #claim claims} an alert, and with it the turn of its
+ * customer: one row for each customer in alert_turns, for all replicas. Each
+ * bounded channel attempt holds a lock on both rows through approval, send and
+ * checkpoint. Claimants skip a locked turn even if the lease expires. A dead
+ * sender's customer has its turn again once the connection is gone and the lease
+ * has expired. A crash between external acceptance and commit can still cause a duplicate.
  *
  * <p>All times are the database's, so replicas need not agree on the clock.
  */
@@ -113,13 +114,25 @@ public class AlertOutbox {
 
     /**
      * Fair by construction: each customer has one alert in the draw, its
-     * oldest, and the draw is random. A customer with a thousand alerts due
-     * gets no more turns than one with a single alert, and no order among
-     * customers can be last every time.
+     * oldest, and whoever has waited longest since its last turn is first. A
+     * customer with a thousand alerts due gets no more turns than one with a
+     * single alert.
      *
-     * <p>"Due" is asked twice. Between reading a row and locking it another
-     * replica can have claimed it, and Postgres re-checks only the
-     * conditions of the query that takes the lock.
+     * <p>"waiting" jumps from customer to customer in the index of waiting
+     * alerts, with one look for each. To pick the oldest ones from all that
+     * wait costs more the more there are. Postgres even did that once for each
+     * waiting alert, because its statistics were from before the backlog, and
+     * took 150 ms to find the next of 2,000. The index is only for statements that say
+     * customer_id <> '', as V22 explains.
+     *
+     * <p>If another replica had the turn between our reading and locking it,
+     * free_at is after our now(). Postgres checks that again on the locked row.
+     * Nobody claims or settles without the turn, so the oldest alert still is.
+     *
+     * <p>Customers whose last attempt was slow come first, but only up to their
+     * share. All other places are for the rest.
+     *
+     * <p>An earlier attempt that left no reason was cut off, and says so now.
      *
      * <p>Suppressed alerts are counted from the last one that anybody was
      * told about, because one that nobody got did not say how many there
@@ -127,27 +140,45 @@ public class AlertOutbox {
      * claim count the month, while all the other customers wait.
      */
     static final String CLAIM = """
-            WITH oldest AS (
-                SELECT DISTINCT ON (customer_id) alert_id
-                FROM alert_history
-                WHERE delivery = 'PENDING' AND evidence_sha256 IS NOT NULL
-                  AND next_attempt_at <= now() AND customer_id <> ALL (?)
-                ORDER BY customer_id, next_attempt_at
-            ), drawn AS (
-                SELECT alert_id
-                FROM alert_history
-                WHERE alert_id IN (SELECT alert_id FROM oldest)
-                  AND delivery = 'PENDING' AND next_attempt_at <= now()
-                ORDER BY random()
-                LIMIT ?
-                FOR UPDATE SKIP LOCKED
+            WITH RECURSIVE waiting AS (
+                (SELECT customer_id, next_attempt_at FROM alert_history
+                 WHERE delivery = 'PENDING' AND evidence_sha256 IS NOT NULL AND customer_id <> ''
+                 ORDER BY customer_id, next_attempt_at LIMIT 1)
+                UNION ALL
+                SELECT following.* FROM waiting w CROSS JOIN LATERAL (
+                    SELECT h.customer_id, h.next_attempt_at FROM alert_history h
+                    WHERE h.delivery = 'PENDING' AND h.evidence_sha256 IS NOT NULL AND h.customer_id <> ''
+                      AND h.customer_id > w.customer_id
+                    ORDER BY h.customer_id, h.next_attempt_at LIMIT 1) following
+            ), slow AS (
+                SELECT t.customer_id FROM waiting w JOIN alert_turns t ON t.customer_id = w.customer_id
+                WHERE w.next_attempt_at <= now() AND t.free_at <= now() AND t.slow
+                ORDER BY t.free_at LIMIT ? FOR UPDATE OF t SKIP LOCKED
+            ), quick AS (
+                SELECT t.customer_id FROM waiting w JOIN alert_turns t ON t.customer_id = w.customer_id
+                WHERE w.next_attempt_at <= now() AND t.free_at <= now() AND NOT t.slow
+                ORDER BY t.free_at LIMIT ? - (SELECT count(*) FROM slow) FOR UPDATE OF t SKIP LOCKED
+            ), drawn AS MATERIALIZED (
+                SELECT oldest.alert_id, d.customer_id
+                FROM (SELECT customer_id FROM slow UNION ALL SELECT customer_id FROM quick) d CROSS JOIN LATERAL (
+                    SELECT h.alert_id FROM alert_history h
+                    WHERE h.delivery = 'PENDING' AND h.evidence_sha256 IS NOT NULL AND h.customer_id <> ''
+                      AND h.customer_id = d.customer_id AND h.next_attempt_at <= now()
+                    ORDER BY h.next_attempt_at LIMIT 1) oldest
             ), claimed AS (
-                UPDATE alert_history
-                SET attempts = attempts + 1, next_attempt_at = now() + ? * interval '1 millisecond'
-                WHERE alert_id IN (SELECT alert_id FROM drawn)
-                RETURNING *, triggered_at - ? * interval '1 millisecond' AS counted_from
+                UPDATE alert_history h
+                SET attempts = attempts + 1, next_attempt_at = now() + ? * interval '1 millisecond',
+                    failures = CASE WHEN attempts > 0 AND failures[attempts] IS NULL
+                                    THEN failures || 'interrupted'::text ELSE failures END
+                FROM drawn d
+                WHERE h.alert_id = d.alert_id AND h.delivery = 'PENDING' AND h.next_attempt_at <= now()
+                RETURNING h.*, h.triggered_at - ? * interval '1 millisecond' AS counted_from
+            ), taken AS (
+                UPDATE alert_turns t SET alert_id = c.alert_id, free_at = c.next_attempt_at
+                FROM claimed c WHERE t.customer_id = c.customer_id
+                RETURNING t.customer_id, t.slow
             )
-            SELECT c.alert_id, c.customer_id, c.rule_name, c.channels, c.notified_channels, c.attempts,
+            SELECT c.alert_id, c.customer_id, c.rule_name, c.channels, c.notified_channels, c.attempts, turn.slow,
                    e.event_type, e.action, e.risk_level, coalesce(e.occurred_at, c.triggered_at) AS occurred_at,
                    (SELECT count(*) FROM alert_history s
                     WHERE s.customer_id = c.customer_id AND s.rule_id = c.rule_id AND s.delivery = 'SUPPRESSED'
@@ -158,7 +189,7 @@ public class AlertOutbox {
                                                AND t.delivered_at IS NOT NULL
                                                AND t.triggered_at < c.triggered_at
                                                AND t.triggered_at >= c.counted_from)) AS suppressed
-            FROM claimed c
+            FROM claimed c JOIN taken turn ON turn.customer_id = c.customer_id
             LEFT JOIN audit_events e ON e.customer_id = c.customer_id AND e.event_id = c.event_id
                 AND c.evidence_key = alert_evidence_key(e.customer_id, e.event_id, c.evidence_sha256, false)
             """;
@@ -176,13 +207,43 @@ public class AlertOutbox {
             WHERE alert_id = ? AND customer_id = ? AND delivery = 'PENDING' AND attempts = ?
             """;
 
+    /**
+     * The turn first and then the alert, in the order of CLAIM, or the two
+     * could wait for each other. If the turn has gone to another alert, this
+     * one must not be sent beside it.
+     *
+     * <p>A sender that lost its machine or stands still must not keep the turn.
+     * Between two statements it waits for one channel at most, which has less
+     * time than this.
+     */
+    private static final String HOLD = """
+            WITH turn AS MATERIALIZED (
+                SELECT customer_id FROM alert_turns WHERE customer_id = ? AND alert_id = ? FOR UPDATE
+            )
+            SELECT h.alert_id FROM turn JOIN alert_history h ON h.customer_id = turn.customer_id
+            WHERE h.alert_id = ? AND h.delivery = 'PENDING' AND h.attempts = ?
+            FOR UPDATE OF h
+            """;
+    private static final String LIMITS =
+            "SET LOCAL statement_timeout = '2s'; SET LOCAL idle_in_transaction_session_timeout = '10s'";
+
+    /**
+     * What the rest of the customer's alerts have to know about an attempt.
+     *
+     * @param failure why it did not end the matter, for the record; null if it did
+     * @param pause   how long the receiver has asked us to wait
+     * @param slow    whether it kept its sender waiting
+     */
+    public record Attempt(String failure, Duration pause, boolean slow) {
+    }
+
     private static final RowMapper<Alert> ALERT = (rs, i) -> new Alert(
             rs.getString("alert_id"), rs.getString("customer_id"), rs.getString("rule_name"),
             AlertRuleRows.splitChannels(rs.getString("channels")),
             AlertRuleRows.splitChannels(rs.getString("notified_channels")),
             rs.getInt("attempts"),
             rs.getString("event_type"), rs.getString("action"), rs.getString("risk_level"),
-            rs.getTimestamp("occurred_at").toInstant(), rs.getLong("suppressed"));
+            rs.getTimestamp("occurred_at").toInstant(), rs.getLong("suppressed"), rs.getBoolean("slow"));
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
@@ -242,13 +303,13 @@ public class AlertOutbox {
     }
 
     /**
-     * Takes up to {@code max} due alerts, at most one per customer, for the
-     * length of the lease: until then nobody else is given them.
+     * Takes up to {@code max} due alerts for the length of the lease. Until it
+     * ends or the alert is settled, nobody is given another one of the same customer.
      *
-     * @param except customers to pass over
+     * @param slow how many of them may be of customers whose last attempt was slow
      */
-    public List<Alert> claim(int max, Duration lease, Collection<String> except) {
-        return jdbc.query(CLAIM, ALERT, varchars(except.stream()), max, lease.toMillis(),
+    public List<Alert> claim(int max, int slow, Duration lease) {
+        return jdbc.query(CLAIM, ALERT, Math.min(slow, max), max, lease.toMillis(),
                 cooldown.multipliedBy(COOLDOWNS_COUNTED).toMillis());
     }
 
@@ -260,25 +321,49 @@ public class AlertOutbox {
     public <T> Optional<T> whileClaimed(Alert alert, Supplier<T> attempt) {
         return transaction.execute(status -> {
             // Applies to the approval lookup on this same connection, including lock waits.
-            jdbc.execute("SET LOCAL statement_timeout = '2s'");
-            List<String> held = jdbc.queryForList("""
-                    SELECT alert_id FROM alert_history
-                    WHERE alert_id = ? AND customer_id = ? AND delivery = 'PENDING' AND attempts = ?
-                    FOR UPDATE
-                    """, String.class, alert.alertId(), alert.customerId(), alert.attempt());
+            jdbc.execute(LIMITS);
+            List<String> held = jdbc.queryForList(HOLD, String.class,
+                    alert.customerId(), alert.alertId(), alert.alertId(), alert.attempt());
             return held.isEmpty() ? Optional.empty() : Optional.of(attempt.get());
         });
     }
 
+    /** Within {@link #whileClaimed}: a channel has taken the alert, and the others get a fresh lease. */
+    public void checkpoint(Alert alert, Collection<String> notified, Duration lease) {
+        write(alert, notified, lease);
+        pause(alert, lease);
+    }
+
+    /** Within {@link #whileClaimed}: the receiver asked us to wait. That holds even if we do not get to settle. */
+    public void pause(Alert alert, Duration pause) {
+        jdbc.update("UPDATE alert_turns SET free_at = greatest(free_at, clock_timestamp() + ? * interval '1 millisecond') "
+                + "WHERE customer_id = ?", pause.toMillis(), alert.customerId());
+    }
+
     /**
-     * Ends a claim. The alert is SENT once every channel its rule named has
-     * taken it, and otherwise due again or given up on.
+     * Ends a claim and the turn. The alert is SENT once every channel its rule
+     * named has taken it, and otherwise due again or given up on.
      *
      * @param notified the channels that took it this time
      * @param retryIn  when to try the others again; null to give up on them
-     * @return false when the lease had run out and the alert was claimed again, which leaves it to that claim
+     * @return false when the lease had run out and another claim was made, which decides now
      */
-    public boolean settle(Alert alert, Collection<String> notified, Duration retryIn) {
+    public boolean settle(Alert alert, Collection<String> notified, Duration retryIn, Attempt attempt) {
+        return whileClaimed(alert, () -> {
+            if (attempt.failure() != null) {
+                jdbc.update("UPDATE alert_history SET failures[attempts] = ? WHERE alert_id = ? AND customer_id = ?",
+                        attempt.failure(), alert.alertId(), alert.customerId());
+            }
+            write(alert, notified, retryIn);
+            return jdbc.update("""
+                    UPDATE alert_turns SET alert_id = NULL, slow = ?,
+                        free_at = clock_timestamp() + ? * interval '1 millisecond'
+                    WHERE customer_id = ?
+                    """, attempt.slow(), attempt.pause().toMillis(), alert.customerId());
+        }).isPresent();
+    }
+
+    private void write(Alert alert, Collection<String> notified, Duration retryIn) {
         Set<String> told = new LinkedHashSet<>(alert.notified());
         told.addAll(notified);
         String delivery;
@@ -290,15 +375,16 @@ public class AlertOutbox {
             delivery = told.isEmpty() ? "FAILED" : "PARTIAL";
         }
         String channels = String.join(",", told);
-        return jdbc.update(SETTLE, delivery, channels, !notified.isEmpty(), channels,
+        jdbc.update(SETTLE, delivery, channels, !notified.isEmpty(), channels,
                 delivery.equals("PENDING") ? retryIn.toMillis() : null, alert.alertId(), alert.customerId(),
-                alert.attempt()) == 1;
+                alert.attempt());
     }
 
     /** How many alerts are waiting to be sent, now or later. */
     public long pending() {
         return jdbc.queryForObject("""
-                SELECT count(*) FROM alert_history WHERE delivery = 'PENDING' AND evidence_sha256 IS NOT NULL
+                SELECT count(*) FROM alert_history
+                WHERE delivery = 'PENDING' AND evidence_sha256 IS NOT NULL AND customer_id <> ''
                 """, Long.class);
     }
 
