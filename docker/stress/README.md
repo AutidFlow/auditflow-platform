@@ -214,7 +214,8 @@ The other files are the samples behind the result.
   stack only. The default time in a row is the start of its transaction and
   would hide the storage time. Look-ups through the gateway follow a few
   batches from missing to found and must [agree with the commit times](#check-the-commit-times),
-  or the run is unfit.
+  or the run is unfit. An event can become visible later than its commit time, so the
+  summary also shows the 95% at the latest. That can decide the verdict.
   If the gateway answers with errors or so slowly that a visible event is not
   found within 2 seconds, the limits count as missed.
 - Times start at the first attempt, so they include refusals and pauses
@@ -318,6 +319,17 @@ A look-up during such a pause is right not to find the event, and
 - All three allow 25 ms, plus what the two comparisons of the clocks leave open. The engine corrects its
   time of day by a few milliseconds, and a session can need a moment to go on after its commit.
 - The 2 seconds for a slow gateway count from the proof and not from the commit time.
+
+The limit for search takes the hidden time into account. An event was visible at the
+latest at its first proof, or 5 seconds after its commit if that is earlier, and not before
+the last look-up that missed it. In the file, `atMost` and `atLeast` under `searchable` have
+the percentiles of these two times from the first attempt.
+
+- If the 95% is over `SEARCH_LIMIT_MS` by the commit times or by `atLeast`, the limit was missed.
+- If only `atMost` is over it, the records cannot decide. The run is then unfit,
+  unless it missed another limit for certain.
+- In 38 runs of December 2026 `atMost` was at most 0.8 seconds over the 95% by the commit
+  times. This matters only for a run close to the limit.
 
 `lookups` in the file has the longest time that an event stayed hidden under `hidden`,
 and each contradiction with its reason and times under `contradictions`.

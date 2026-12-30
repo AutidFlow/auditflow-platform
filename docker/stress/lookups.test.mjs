@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {checkLookups} from './lookups.mjs';
+import {addVisibility, checkLookups} from './lookups.mjs';
 
 // Two customers with one batch every second. Each commit is at 1000 ms, 2000 ms and so on,
 // and the platform published each batch 80 ms later. A test adds the pause of PostgreSQL.
@@ -84,6 +84,17 @@ test('an event that is visible before its commit is found', () => {
   assert.equal(kind(check(lookup(1850, 1960), undefined, 30)), 'confirmed');
   const never = check(lookup(null, 1960), batches => { batches.find(b => b.customer === 'load-01' && b.first === 100).groups[0].stored = null; });
   assert.deepEqual([kind(never), never.contradictions[0].reason], ['contradicted', 'found without a commit']);
+});
+
+test('each event has a time before which nobody could find it and one by which it could be found', () => {
+  const limits = (batches, lookups) => { addVisibility(lookups, batches); return batches.map(b => b.groups.map(g => [g.notBefore, g.by])); };
+  // The look-up asked for the last event, so it says nothing about the first transaction of the batch.
+  const parts = () => [{customer: 'load-01', first: 100, groups: [{stored: 1000, published: 9000, count: 50}, {stored: 2000, published: 3000, count: 50}]}];
+  assert.deepEqual(limits(parts(), [lookup(2700, 2800)]), [[[1000, 2000], [2700, 3000]]]);
+  assert.deepEqual(limits(parts(), [lookup(1500, 2100), lookup(null, 2100)]), [[[1000, 2000], [2000, 3000]]]);
+  // A miss after the proof is a contradiction. It does not move the times.
+  assert.deepEqual(limits(parts(), [lookup(8000, 8100)]), [[[1000, 2000], [3000, 3000]]]);
+  assert.deepEqual(limits([batch('load-01', 100, 2000, null)], []), [[[2000, 7000]]]);
 });
 
 test('a pause of PostgreSQL is not a slow answer of the gateway, but a slow answer after it is', () => {

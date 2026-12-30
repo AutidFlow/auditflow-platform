@@ -5,7 +5,7 @@ import {ALERT_QUEUES, EVENT_QUEUES, atStart, drained, peaks} from './backlog.mjs
 import {scoreDelivery} from './delivered.mjs';
 import {claiming} from './claiming.mjs';
 import {diskUse} from './disk.mjs';
-import {checkLookups, LOOKUP_LIMIT_MS} from './lookups.mjs';
+import {addVisibility, checkLookups, LOOKUP_LIMIT_MS} from './lookups.mjs';
 import {clockError, highest, plus, round, sum, waiting} from './percentiles.mjs';
 import {publication, WORKERS_PER_COPY} from './publication.mjs';
 import {FIRST_MINUTE_MS} from './schedule.mjs';
@@ -56,7 +56,7 @@ export function join(batches, stored, aside, toLoader) {
   return [...joined.values()].map(b => {
     const missing = b.count - sum(b.groups.map(g => g.count));
     if (missing < 0) throw Error('The database holds an event twice');
-    if (missing) b.groups.push({stored: null, published: null, count: missing});
+    if (missing) b.groups.push({stored: null, notBefore: null, by: null, published: null, count: missing});
     return b;
   });
 }
@@ -80,12 +80,13 @@ function unfinishedStages(batches) {
 
 function measure(batches) {
   const accept = from => batches.map(b => [plus(b.accepted, b[from]), b.count]);
-  const search = from => batches.flatMap(b => b.groups.map(g => [plus(g.stored, b[from]), g.count]));
+  const search = (from, time = 'stored') => batches.flatMap(b => b.groups.map(g => [plus(g[time], b[from]), g.count]));
   const both = values => ({fromFirstAttempt: waiting(values('attempted')), fromSchedule: waiting(values('due'))});
   return {
     events: sum(batches.map(b => b.count)),
     accepted: both(accept),
-    searchable: both(search),
+    // By the commit times, which can be too early. The other two are its limits, from the first attempt.
+    searchable: {...both(search), atLeast: waiting(search('attempted', 'notBefore')), atMost: waiting(search('attempted', 'by'))},
     // How long after its scheduled time a batch was first sent.
     firstSent: waiting(batches.map(b => [plus(b.attempted, b.due), b.count])),
     storedToPublished: waiting(batches.flatMap(b => b.groups.map(g => [plus(g.published, g.stored), g.count])))
@@ -212,6 +213,7 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const offset = (clocks.before.offsetMs + clocks.after.offsetMs) / 2;
   const toLoader = ms => ms - offset - run.startedAtMs;
   const joined = join(run.batches, stored, aside, toLoader);
+  addVisibility(lookups, joined);
   const roster = [...new Set(joined.map(b => b.customer))];
   const volume = Object.fromEntries(roster.map(c => [c, sum(joined.filter(b => b.customer === c).map(b => b.count))]));
 
@@ -243,13 +245,20 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const emptyAfterMs = published.includes(null) || unfinished.total || delivery?.waiting ? null
     : Math.max(0, round(highest([...published, ...delivery?.finished ?? []]) - run.endMs));
 
-  const missed = [];
+  const missed = [], undecided = [];
   for (const [customer, result] of Object.entries(customers)) {
     for (const [name, limit, text] of [['accepted', limits.acceptMs, 'accepted'], ['searchable', limits.searchMs, 'searchable']]) {
       const p95 = result.steady?.[name].fromFirstAttempt.p95;
       if (p95 === null || p95 > limit) {
         missed.push(`${customer}: 95% ${text} ${p95 === null ? 'never' : `within ${p95} ms`}, limit ${limit} ms`);
       }
+    }
+    // The commit times can hide a miss. Look-ups can prove it, and a late proof leaves it open.
+    const {fromFirstAttempt: {p95: committed}, atLeast, atMost} = result.steady?.searchable ?? {fromFirstAttempt: {}};
+    if (committed !== null && committed <= limits.searchMs) {
+      const but = `${customer}: 95% searchable within ${committed} ms by the commit times, but`;
+      if (atLeast.p95 > limits.searchMs) missed.push(`${but} look-ups show at least ${atLeast.p95} ms, limit ${limits.searchMs} ms`);
+      else if (atMost.p95 > limits.searchMs) undecided.push(`${but} only within ${atMost.p95} ms for certain, limit ${limits.searchMs} ms`);
     }
     // A batch that waits behind another one has no first attempt yet. Without
     // this limit a customer that cannot keep up with the schedule would pass.
@@ -312,6 +321,8 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   if (!checked.confirmed && scored.some(b => b.groups.some(g => g.stored !== null))) unfit.push('No gateway look-up confirmed a commit time');
   const unsampled = longestGap(series.map(q => q.atMs), 0, run.endMs);
   if (!series.length || unsampled > QUEUE_GAP_MS) unfit.push(`Waiting events were not sampled for ${round(unsampled / 1000)} s`);
+  // A limit that was missed for certain decides the run without them.
+  if (!missed.length) unfit.push(...undecided);
   // Whatever it measured, such a run says nothing about normal operation.
   if (settings.pause && !missed.length) unfit.push('A stage was paused on purpose');
 

@@ -126,6 +126,53 @@ test('a commit that PostgreSQL shows late does not make a run unfit, but an even
   assert.equal(wrong.lookups.contradictions[0].finishedByMs, 2500);
 });
 
+// One batch for each customer, sent at 1000 ms. The times count from there, and
+// each customer has one look-up. Nothing but the publication proves a commit.
+const paused = (committed, published, lastMissing) => fixture(input => {
+  input.run.batches = input.run.batches.filter(b => b.first === 0);
+  input.stored = input.stored.filter(([, first]) => first === 0)
+    .map(([customer, first, , , count]) => [customer, first, START + 1040 + committed, START + 1040 + published, count]);
+  input.samples[0].customers = {};
+  input.lookups = input.run.batches.map(({customer, first}) => ({customer, first, started: 1110, errors: {},
+    lastMissing: 1000 + lastMissing, found: 1100 + lastMissing, ended: 1100 + lastMissing}));
+});
+
+test('events that look-ups still missed at the limit cannot pass, whatever their commit time says', () => {
+  for (const [committed, published, lastMissing] of [[9500, 13500, 13400], [7000, 11000, 10900]]) {
+    const r = paused(committed, published, lastMissing);
+    assert.deepEqual([r.verdict, r.unfit, r.lookups.confirmed], ['missed', [], 2]);
+    const {fromFirstAttempt, atLeast, atMost} = r.customers['load-01'].steady.searchable;
+    assert.deepEqual([fromFirstAttempt.p95, atLeast.p95, atMost.p95], [committed, lastMissing, published]);
+    assert.equal(r.missed[0], `load-01: 95% searchable within ${committed} ms by the commit times, but look-ups show at least ${lastMissing} ms, limit 10000 ms`);
+  }
+});
+
+test('a run is unfit if its records cannot decide whether events were searchable in time', () => {
+  // Every look-up ended before the limit, but the first proof comes after it.
+  const r = paused(9500, 13500, 9700);
+  assert.deepEqual([r.verdict, r.missed], ['unfit', []]);
+  assert.equal(r.unfit[0], 'load-01: 95% searchable within 9500 ms by the commit times, but only within 13500 ms for certain, limit 10000 ms');
+  assert.equal(r.unfit.length, 2);
+  assert.equal(paused(9500, 9900, 9700).verdict, 'pass');
+  // Without a proof an event counts as visible 5 s after its commit, because a look-up that misses it later is a contradiction.
+  assert.equal(paused(4000, 14000, 4200).verdict, 'pass');
+  assert.equal(paused(6000, 14000, 6200).verdict, 'unfit');
+});
+
+test('a limit that was missed for certain stays missed if another customer cannot be decided', () => {
+  const r = fixture(({run, stored, lookups}) => {
+    for (const b of run.batches.filter(b => b.customer === 'load-02')) b.accepted = b.attempted + 2500;
+    // One commit at 10500 ms for all events of load-01, published at 14500.
+    for (const row of stored.filter(([customer]) => customer === 'load-01')) [row[2], row[3]] = [START + 10540, START + 14540];
+    // The only later commit is published then too, so nothing proves it sooner.
+    stored.at(-1)[3] = START + 14540;
+    Object.assign(lookups[0], {lastMissing: 10450, found: 10600, ended: 10600});
+  });
+  assert.equal(r.customers['load-01'].steady.searchable.atMost.p95, 13500);
+  assert.deepEqual([r.verdict, r.unfit], ['missed', []]);
+  assert.deepEqual(r.missed, ['load-02: 95% accepted within 2500 ms, limit 2000 ms']);
+});
+
 test('unfinished events are listed by customer and stage and count as misses', () => {
   const r = fixture(input => {
     const [a, b] = ['load-01', 'load-02'].map(c => input.run.batches.filter(x => x.customer === c));

@@ -41,13 +41,13 @@ const TITLES = {
 const PHASES = Object.keys(TITLES).filter(p => result.all[p] && !(p === 'warmup' && s.warmupSeconds === 60));
 for (const phase of PHASES) {
   console.log(`\n${TITLES[phase]}. Seconds at p50 / p95 / p99 of events.`);
-  console.log('customer    events  accepted, first attempt  accepted, schedule       searchable, first attempt  searchable, schedule');
+  console.log('customer    events  accepted, first attempt  accepted, schedule       searchable, first attempt  searchable, schedule      p95 at the latest');
   const lines = phase === 'steady' ? Object.entries(result.customers)
     : ['worst', 'smallest', 'largest'].map(role => [result[role], result.customers[result[role]]]);
   for (const [customer, c] of [...new Map(lines), ['all', result.all]]) {
     const m = c[phase];
     if (m) console.log(customer.padEnd(9), String(m.events).padStart(8), '', three(m.accepted.fromFirstAttempt),
-      three(m.accepted.fromSchedule), three(m.searchable.fromFirstAttempt).padEnd(26), three(m.searchable.fromSchedule));
+      three(m.accepted.fromSchedule), three(m.searchable.fromFirstAttempt).padEnd(26), three(m.searchable.fromSchedule), '', seconds(m.searchable.atMost.p95));
   }
 }
 if (result.firstMinuteScored) console.log('\nThe scored time includes part of the first minute on an empty database.');

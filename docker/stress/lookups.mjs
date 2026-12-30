@@ -39,15 +39,41 @@ function finishedBy(joined) {
   return proofs;
 }
 
-export function checkLookups(lookups, joined, clockErrorMs) {
+const batchFinder = joined => {
   const byBatch = new Map(joined.map(b => [b.customer + ' ' + b.first, b]));
+  return l => byBatch.get(l.customer + ' ' + l.first);
+};
+
+// Adds to each stored group of events between which times a search first found it.
+// `notBefore` is its commit time, or the last moment at which a look-up missed it.
+// `by` is the first proof, or 5 s after the commit, because a look-up that misses
+// the event after that contradicts the commit time.
+export function addVisibility(lookups, joined) {
+  const finished = finishedBy(joined);
+  for (const g of joined.flatMap(b => b.groups).filter(g => g.stored !== null)) {
+    g.notBefore = g.stored;
+    g.by = Math.min(finished.get(g.stored), g.stored + HIDDEN_LIMIT_MS);
+  }
+  const batchOf = batchFinder(joined);
+  for (const l of lookups.filter(l => l.lastMissing !== null)) {
+    const {groups} = batchOf(l);
+    if (groups.some(g => g.stored === null)) continue;
+    // The look-up asks for the last event of the batch and says nothing about the parts before.
+    const last = highest(groups.map(g => g.stored));
+    // A miss after `by` makes the run unfit and says nothing about the time to search.
+    for (const g of groups.filter(g => g.stored === last)) g.notBefore = Math.max(g.notBefore, Math.min(l.lastMissing, g.by));
+  }
+}
+
+export function checkLookups(lookups, joined, clockErrorMs) {
+  const batchOf = batchFinder(joined);
   const finished = finishedBy(joined);
   const tolerance = TOLERANCE_MS + clockErrorMs;
   let confirmed = 0, tooSlow = 0, late = 0, unseen = 0;
   const behindCommit = [], hidden = [], contradictions = [];
   const errors = {};
   for (const l of lookups) {
-    const stored = byBatch.get(l.customer + ' ' + l.first).groups.map(g => g.stored);
+    const stored = batchOf(l).groups.map(g => g.stored);
     // The look-up asks for the last event of the batch, which commits last.
     const commit = stored.includes(null) ? null : highest(stored);
     const proof = commit === null ? null : finished.get(commit);
