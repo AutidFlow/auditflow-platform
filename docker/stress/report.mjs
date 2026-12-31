@@ -74,7 +74,7 @@ const refused = {};
 for (const c of Object.values(result.customers)) for (const [k, n] of Object.entries(c.refusals)) refused[k] = (refused[k] ?? 0) + n;
 console.log('Refused attempts', JSON.stringify(refused));
 const [refusedMost, {longestRefusals}] = Object.entries(result.customers).reduce((a, b) => b[1].longestRefusals > a[1].longestRefusals ? b : a);
-if (longestRefusals) console.log(`Longest run of refusals: one batch of ${refusedMost} was refused ${longestRefusals} times in a row.`);
+if (longestRefusals) console.log(`Longest run of refusals: ${longestRefusals} for one batch of ${refusedMost}`);
 const {repeated, unexplained} = result.unanswered;
 if (repeated.length || unexplained) {
   console.log(`Attempts without an answer: ${repeated.reduce((n, [, , , times]) => n + times, 0)} at a copy that was lost, ${unexplained} others.`);
