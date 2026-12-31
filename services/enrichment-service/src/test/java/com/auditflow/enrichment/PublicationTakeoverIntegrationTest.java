@@ -10,6 +10,7 @@ import org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.kafka.clients.producer.KafkaProducer;
 import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.GroupState;
 import org.apache.kafka.common.TopicPartition;
 import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
@@ -33,6 +34,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutionException;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -86,6 +88,9 @@ class PublicationTakeoverIntegrationTest {
             await().atMost(Duration.ofSeconds(90)).until(() -> owner.queryForObject("""
                     SELECT count(DISTINCT application_name) FROM pg_stat_activity WHERE application_name LIKE 'copy-%'
                     """, Integer.class) == 2);
+            // Copies that still share out the partitions are not steady operation. A killed consumer that has already joined
+            // that round stays a member until it ends, and only then does Kafka begin to wait for its session.
+            await().ignoreExceptionsInstanceOf(ExecutionException.class).atMost(Duration.ofSeconds(60)).until(PublicationTakeoverIntegrationTest::shared);
             // Both have the same IDs, and partitions of their own
             for (int first = 0; first < EVENTS; first += 50) {
                 send(0, "interrupted", first);
@@ -162,6 +167,15 @@ class PublicationTakeoverIntegrationTest {
                 "--audit.storage.s3.endpoint=" + S3.endpoint(), "--audit.retention.enabled=false",
                 "--logging.level.org.apache.kafka=warn")
                 .redirectErrorStream(true).redirectOutput(Files.createTempFile(name, ".log").toFile()).start();
+    }
+
+    /** Both consumers of both copies have joined, and every partition of the raw topic has one of them. */
+    private static boolean shared() throws Exception {
+        try (Admin admin = Admin.create(Map.<String, Object>of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            var group = admin.describeConsumerGroups(List.of("enrichment-service")).all().get().get("enrichment-service");
+            return group.groupState() == GroupState.STABLE && group.members().size() == 4
+                    && group.members().stream().mapToInt(member -> member.assignment().topicPartitions().size()).sum() == 6;
+        }
     }
 
     private static int settled(JdbcTemplate owner, String customer) {
