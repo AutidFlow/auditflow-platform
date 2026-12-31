@@ -129,6 +129,8 @@ if (process.argv[2] === 'tokens') {
       result.exportedEvents += report.end();
       result.exports++;
       result.longestExportMs = Math.max(result.longestExportMs, Date.now() - start);
+      // Early in the load a report is tiny. Nobody asks for the next one at once, and the gateway limits an address.
+      await sleep(Math.max(0, start + 1000 - Date.now()));
     }
   }
 
