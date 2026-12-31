@@ -157,6 +157,11 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `CLOCK_LIMIT_MS`, `OWN_DELAY_LIMIT_MS`, `OTHER_CPU_LIMIT_PERCENT` | 250, 250, 10 | When a run is unfit to score |
 | `INTAKE_COPIES` | 1 | Copies of the ingestion service, 1 to 3 |
 | `ENRICHMENT_COPIES`, `GATEWAY_COPIES`, `ALERTING_COPIES` | 1, 1, 1 | Copies of these services, 1 or 2 each. See [below](#run-several-copies). |
+| `LOSE`, `LOST_SECONDS` | none, 30 | Copies that are lost on purpose and for how long, see [below](#lose-a-copy) |
+| `LOSS_RULE` | strict | Which limits hold while a copy is lost: `strict` or `relaxed`, see [below](#lose-a-copy) |
+| `DATABASE_MEMORY_MB` | 384 | Memory of the database container, 384 or 1536. See [what it changes](../../docs/DATABASE.md#memory). |
+| `CUSTOMER_RATE_LIMIT`, `CUSTOMER_BURST` | 6000, 20000 | Events per second that intake allows one customer, and how many at once |
+| `QUALIFICATION` | 0 | 1 also judges the burst, the first alerts and repeated attempts, see [below](#qualify-a-build) |
 | `LIVE_READER` | warmup | When the live reader runs: `off`, `warmup` or `scored`. It takes the whole warm-up or the whole scored time. |
 | `AUDITORS` | 0 | 1 lets [auditors](auditors.mjs) work during the load, see [below](#let-auditors-work-during-the-load) |
 | `DIAGNOSE` | 0 | 1 explains [the publication queue](#explain-the-publication-queue) and [the delivery of alerts](#explain-the-delivery-of-alerts). This costs time. |
@@ -170,6 +175,10 @@ The warm-up must be long enough for the smallest customer to send its first
 reader also needs time to find its first events, 10 seconds with 16 customers and
 15 with 100. The runner refuses a shorter phase for it. A larger `RATE`
 needs a larger `BATCH`, because all senders share the request limit of one address.
+
+The verdict depends on `LOSS_RULE`, `DATABASE_MEMORY_MB`, the limits for one customer and
+`QUALIFICATION`. The summary, `result.json` under `rules` and the table of a series
+always name all of them. Quote them together with a verdict.
 
 A backlog from the first minute can last longer than the default warm-up. The scored
 time then begins with it. The result [says so for each customer](#read-the-result).
@@ -190,7 +199,8 @@ Every run of `run.sh` uses the [throughput overlay](../throughput.yml), also wit
 | Records that one consumer takes at once | 500 | 1,000 |
 
 All partitions together still allow 48,000 waiting records, and a customer's burst stays
-at 20,000 events. Enriched topics keep six partitions. The local
+at 20,000 events. A measured run can set a customer's sustained events with `CUSTOMER_RATE_LIMIT` and
+the burst with `CUSTOMER_BURST`. Enriched topics keep six partitions. The local
 `docker-compose.yml` alone sets six consumers. With the default rate for one customer, a share
 of 40% would already exceed that customer's own limit at a total above 5,000 events per second.
 
@@ -273,7 +283,8 @@ The other files are the samples behind the result.
 The same isolation, evidence and reconciliation checks as in the default run
 follow. They stay exact. If a request fails after Kafka took its events, the
 loader sends them again and the count of raw records no longer matches. Such
-a run writes its result and then exits with 1. So does a run in which intake
+a run writes its result and then exits with 1, unless the request went to a copy that was
+[lost on purpose](#lose-a-copy). So does a run in which intake
 answered a valid batch with anything other than success, 429 or 503, even if
 a later attempt succeeded.
 
@@ -297,7 +308,7 @@ The calculations are tested without the stack in [schedule.test.mjs](schedule.te
 [clock.test.mjs](clock.test.mjs), [drift.test.mjs](drift.test.mjs), [lookups.test.mjs](lookups.test.mjs),
 [backlog.test.mjs](backlog.test.mjs), [disk.test.mjs](disk.test.mjs), [delivery.test.mjs](delivery.test.mjs),
 [delivered.test.mjs](delivered.test.mjs), [receiver.test.mjs](receiver.test.mjs),
-[copies.test.mjs](copies.test.mjs), [publication.test.mjs](publication.test.mjs), [claiming.test.mjs](claiming.test.mjs) and
+[copies.test.mjs](copies.test.mjs), [losses.test.mjs](losses.test.mjs), [judge.test.mjs](judge.test.mjs), [publication.test.mjs](publication.test.mjs), [claiming.test.mjs](claiming.test.mjs) and
 [compare.test.mjs](compare.test.mjs).
 Every run of `run.sh` starts with them, and with one of them as a separate client of the pair checks.
 So do those of the [collector run](#measure-the-enrolled-mysql-collector).
@@ -352,6 +363,11 @@ How often look-ups were refused is only reported. That depends on how many are u
 Such a run can miss the limit for the start of sending, because
 [the database has little memory](../../docs/DATABASE.md#memory) here. Repeat it before you compare two builds.
 
+With more than one gateway each request goes to the next copy. If one of them is [lost](#lose-a-copy), the auditors
+ask the other one again. `broken` in the file counts the requests without an answer. Any that a lost copy does not
+explain fails the run. A searcher then waits twice as long between requests, because
+one gateway alone allows an address 20 requests per second.
+
 ### Run several copies
 
 ```bash
@@ -381,6 +397,49 @@ with one of them. The loader therefore calls each copy by the name of its contai
   of the gateway share the limits for reports, previews and look-ups. The
   limit of 48,000 waiting raw records is the same for any number of copies.
   A run that exceeds it writes its result and then exits with 1.
+
+### Lose a copy
+
+```bash
+RATE=1000 INTAKE_COPIES=3 ENRICHMENT_COPIES=2 LOSE="intake=2@70 enrichment=1@160" MEASURE_SECONDS=200 bash docker/stress/run.sh --measured
+```
+
+`LOSE` names a service, one of its copies and a second of the load. The services are `intake`,
+`enrichment`, `alerting` and `gateway`. The runner ends the copy with `docker kill`, as a
+crash would, and starts it again after `LOST_SECONDS`. The service needs a second copy.
+From the loss until a minute after the return has to be scored time, and
+the next loss comes after that. The engine says when the copy ended and started.
+
+- **The loader is the load balancer.** It asks each copy of intake or of the gateway for its health every second.
+  After two failures in a row, of a check or of a request, the copy gets nothing more. After two good
+  checks in a row it gets its share again. The summary says when both happened. This is so only for a
+  service that loses a copy. Otherwise every copy keeps its share, so that a failure stays visible.
+- **The time of a loss** is the minute after it. The events and alerts that were due in it, or
+  were still under way when the copy went, are judged by themselves for each customer. In a long run the
+  95% of the whole steady load would hide them.
+- **`LOSS_RULE=strict`** is the default. All limits hold during a loss too, and in the steady load with it.
+- **`LOSS_RULE=relaxed`** allows 30 seconds for search and for the start of sending during that minute.
+  The limits for acceptance, 2 seconds, and for alerts, 30 seconds, stay the same.
+  The rest of the steady load is judged without that time and keeps all limits.
+- **Nothing may be lost** with either rule. All events and alerts have to arrive, and the final checks stay
+  exact except for what a loss explains:
+
+| Lost copy | What may have happened twice | Bound |
+| --- | --- | --- |
+| Intake | A batch is in the raw topic twice, and its events were read again | Only batches whose request to that copy got no answer |
+| Enrichment | A publication was claimed again and is in the enriched topic twice | Two for each loss, claimed before it and acknowledged after it. The [order of the whole topic](order.awk) is checked then. |
+| Enrichment | Events were uploaded or read again | Only what was under way in the 15 seconds before, with the same content |
+| Alerting | An alert was attempted again | Each further attempt has a recorded reason. This is checked in every run with delivery. |
+| Gateway | A look-up or a request of an auditor got no answer | Only at the lost copy. A look-up counts as `interrupted`. |
+
+- A run is unfit if a loss did not go as planned, if the loader went on sending to a lost copy, or if a
+  copy of intake or of the gateway did no work after its return. The final checks see that every copy of
+  enrichment and alerting has partitions again. The shares of the copies of intake are compared only outside the losses.
+- A copy that the balancer takes out of service without a loss gets a note. It was too slow for two checks.
+- How often a sender may be refused during a loss has not been agreed. The attempts are only reported.
+
+`losses.txt` has the times of the engine. In `result.json` they are under `losses`, and `judged` has the slowest customer
+of each part of the run. `bash docker/stress/order.test.sh` checks the check of the order without Docker.
 
 ### Switch the live reader off
 
@@ -475,6 +534,41 @@ A configuration whose runs used different settings gets no figures, and the exit
 Two configurations with the same settings are pointed out.
 
 `bash docker/stress/series.test.sh` checks without Docker which lists are refused.
+
+### Qualify a build
+
+[qualification.list](qualification.list) has all runs for the agreed load: 5,000 events per second in total and
+2,000 from the largest customer, three copies of intake and two of each other service.
+
+| Configuration | What it adds | Minutes for one run |
+| --- | --- | ---: |
+| `agreed` | A burst of 10,000 per second for 30 seconds, and auditors at work | 10 |
+| `complete` | The same, with the loss of a copy of each service | 20 |
+| `customers-100` | 100 customers, without auditors | 13 |
+| `headroom` | 6,500 events per second, without auditors | 9 |
+| `hanging` | 40 customers. 20 receivers never answer and one is slow. Without auditors. | 15 |
+
+```bash
+LOSS_RULE=strict DATABASE_MEMORY_MB=384 REPEATS=3 bash docker/stress/series.sh docker/stress/qualification.list target/stress/qualification
+```
+
+These times are estimates from shorter and slower runs. Three repeats take about three and a half hours. Close other programs,
+and keep the PC awake. Every run builds the checkout as it is then, so do not change it before the series ends. Two rules are not in the list,
+because they decide what a pass means: the limits [during a loss](#lose-a-copy) and the
+[memory of the database](../../docs/DATABASE.md#memory). Without them the runs use the strict rule and 384 MB.
+Take another folder for other rules. A build is qualified only for the rules that the table names, and
+only if every run of every configuration has met its limits.
+
+The runs use `QUALIFICATION=1`. It adds limits that a run otherwise only reports:
+
+- **The burst and the time after it** have the same limits as the steady load. Until its queue is empty, the largest
+  customer may be 30 seconds behind the schedule.
+- **The first alerts** of the new deployment, those of the warm-up and of the first minute, have the limit for alerts.
+- **Repeated attempts** count from two minutes after the start, apart from losses. In steady load a customer may need 1% more
+  attempts than it has batches, in the burst and after it 5%. No batch may be accepted later than 10 seconds after its first
+  attempt. These are working values, and a miss says so. A small customer has few batches, so a single refusal can be more than 1%.
+
+Acceptance, search and the start of sending in the first minutes are reported and not judged.
 
 ## Measure alert delivery
 

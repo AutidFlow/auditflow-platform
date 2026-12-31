@@ -65,11 +65,12 @@ export function visibility(lookups, joined) {
   return {notBefore: g => missed.get(g) ?? g.stored, by};
 }
 
-export function checkLookups(lookups, joined, clockErrorMs) {
+// `brokenOff` tells whether a look-up asked a copy of the gateway that was lost on purpose.
+export function checkLookups(lookups, joined, clockErrorMs, brokenOff = () => false) {
   const batchOf = batchFinder(joined);
   const finished = finishedBy(joined);
   const tolerance = TOLERANCE_MS + clockErrorMs;
-  let confirmed = 0, tooSlow = 0, late = 0, unseen = 0;
+  let confirmed = 0, tooSlow = 0, interrupted = 0, late = 0, unseen = 0;
   const behindCommit = [], hidden = [], contradictions = [];
   const errors = {};
   for (const l of lookups) {
@@ -93,13 +94,16 @@ export function checkLookups(lookups, joined, clockErrorMs) {
         finishedByMs: proof === Infinity ? null : round(proof), lastMissingMs: round(l.lastMissing), foundMs: round(l.found)});
     }
     // The gateway did not find a visible event although the look-up kept asking.
-    else if (commit !== null && (l.found ?? l.ended) > Math.max(visibleBy, l.started) + LOOKUP_LIMIT_MS) tooSlow++;
+    else if (commit !== null && (l.found ?? l.ended) > Math.max(visibleBy, l.started) + LOOKUP_LIMIT_MS) {
+      if (brokenOff(l)) interrupted++;
+      else tooSlow++;
+    }
     else if (l.found === null) unseen++;
     // Without an earlier answer that lacked the event, this shows only that the commit was not later.
     else if (l.lastMissing === null) late++;
     else confirmed++;
   }
   const most = list => list.length ? round(highest(list)) : null;
-  return {confirmed, contradicted: contradictions.length, tooSlow, late, unseen, errors, maxMsAfterCommit: most(behindCommit),
+  return {confirmed, contradicted: contradictions.length, tooSlow, interrupted, late, unseen, errors, maxMsAfterCommit: most(behindCommit),
     hidden: {lookups: hidden.length, maxMs: most(hidden)}, contradictions};
 }

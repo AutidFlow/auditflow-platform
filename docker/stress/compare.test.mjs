@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {compare, figures, spread} from './compare.mjs';
+import {compare, describe, figures, spread} from './compare.mjs';
 
 const phase = (accepted, searchable) => ({steady: {accepted: {fromFirstAttempt: {p95: accepted}},
   searchable: {fromFirstAttempt: {p95: searchable}}, storedToPublished: {p95: 700}}});
@@ -13,7 +13,7 @@ const result = (search, change = {}) => ({
 const run = (name, n, exit, r) => ({name, n, exit, result: r});
 
 test('a run is reduced to the figures of its slowest customer', () => {
-  assert.deepEqual(figures(result(800)), {accepted: 90, searchable: 800, published: 700, delivered: undefined,
+  assert.deepEqual(figures(result(800)), {started: undefined, lostStarted: undefined, lostSearchable: undefined, lostDelivered: undefined, accepted: 90, searchable: 800, published: 700, delivered: undefined,
     waiting: 900, oldest: 6000, drained: undefined, empty: 500, unfinished: 0, refused: 2, database: 120});
   // Faulty receivers are not judged.
   const delivery = {customers: {'load-01': {receiver: 'healthy', steady: {delivered: {fromFirstAttempt: {p95: 640}}}},
@@ -68,4 +68,18 @@ test('a configuration without a scored run has no figures', () => {
   const {rows} = compare([run('base', 1, 1, null)]);
   assert.equal(rows[0].scored, 0);
   assert.equal(rows[0].figures.searchable, null);
+});
+
+test('the table names the rules of each configuration', () => {
+  const rules = {loss: 'relaxed', databaseMemoryMb: 1536, customerEventsPerSecond: 3000, customerBurst: 60000, qualification: true};
+  const {rows} = compare([run('new', 1, 0, result(10, {rules})), run('old', 1, 0, result(10)), run('none', 1, 1, null)]);
+  assert.deepEqual(rows.map(r => r.rules), ['loss relaxed, database 1536 MB, customer 3000/s and 60000 at once, all agreed limits', 'unknown', 'unknown']);
+  assert.equal(describe({...rules, loss: 'strict', qualification: false}), 'loss strict, database 1536 MB, customer 3000/s and 60000 at once, limits of the steady load only');
+});
+
+test('the slowest part of a run that lost a copy is a figure of its own', () => {
+  const part = (searchable, firstSent, delivered) => ({name: ', while copy 1 of intake was lost', worst: {searchable: {p95: searchable}, firstSent: {p95: firstSent}, delivered: {p95: delivered}}});
+  const f = figures(result(800, {losses: [{}, {}], judged: [{name: '', worst: {firstSent: {p95: 40}}}, part(9000, 1500, 12000), part(12000, null, 11000)]}));
+  assert.deepEqual([f.started, f.lostSearchable, f.lostStarted, f.lostDelivered], [40, 12000, Infinity, 12000]);
+  assert.equal(figures(result(800)).lostSearchable, undefined);
 });

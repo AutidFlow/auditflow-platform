@@ -19,6 +19,8 @@ enrichment_copies=${ENRICHMENT_COPIES:-1} alerting_copies=${ALERTING_COPIES:-1} 
 containers_expected=$((containers_expected + ${INTAKE_COPIES:-1} + enrichment_copies + alerting_copies + gateway_copies - 4))
 auditors=${AUDITORS:-0}
 [[ "$auditors" =~ ^[01]$ ]] || { echo "AUDITORS must be 0 or 1" >&2; exit 2; }
+[[ "${DATABASE_MEMORY_MB:-384}" =~ ^(384|1536)$ ]] || { echo "DATABASE_MEMORY_MB must be 384 or 1536" >&2; exit 2; }
+lose=${LOSE:-}
 if (( diagnose )); then files+=(-f docker/stress/diagnosis.yml); fi
 if (( delivery )); then source docker/stress/delivery.sh; fi
 
@@ -82,6 +84,42 @@ work_of_auditors() {
   loader auditors.mjs tokens | separate_reader "${project}_default" auditors.mjs run "$seconds"
 }
 
+# Ends copies at once, as a crash does, and starts them again after a while. The
+# engine knows when a copy ended and started, so the result does not depend on this shell.
+lose_copies() {
+  local plan service copy at away container killed started healthy
+  plan=$(planned 's.losses.planned.map(l => [l.service, l.copy, l.atSeconds, s.losses.lostSeconds].join(" ")).join("\n")')
+  # The commands below would read the rest of the plan from standard input.
+  while read -r -u 3 service copy at away; do
+    [[ -n "$service" ]] || continue
+    case $service in
+      intake) container=ingestion ;;
+      gateway) container=api-gateway ;;
+      *) container=$service ;;
+    esac
+    container="$project-$container-service-$copy"
+    until_load "$at"
+    docker kill "$container" >/dev/null
+    docker wait "$container" >/dev/null
+    killed=$(docker inspect --format '{{.State.FinishedAt}}' "$container")
+    echo "Lost copy $copy of $service on purpose."
+    sleep "$away"
+    docker start "$container" >/dev/null
+    started=$(docker inspect --format '{{.State.StartedAt}}' "$container")
+    healthy=
+    for i in $(seq 1 120); do
+      if [[ "$(docker inspect --format '{{.State.Health.Status}}' "$container")" = healthy ]]; then
+        healthy=$(loader -e 'console.log(new Date().toISOString())')
+        break
+      fi
+      sleep 1
+    done
+    echo "{\"service\":\"$service\",\"copy\":$copy,\"killedAt\":\"$killed\",\"startedAt\":\"$started\",\"healthyAt\":\"$healthy\"}" >> "$results/losses.txt"
+    [[ -n "$healthy" ]] || { echo "Copy $copy of $service did not become healthy again" >&2; return 1; }
+    echo "Copy $copy of $service is back."
+  done 3<<<"$plan"
+}
+
 # The product never does this itself. It shows what fresh statistics would change.
 refresh_statistics() {
   local at tables time="SELECT extract(epoch FROM clock_timestamp()) * 1000"
@@ -123,6 +161,10 @@ pause_stage() {
 }
 
 start_measurement() {
+  local memory
+  # The result names the memory of the database, so it has to be the real one.
+  memory=$(docker inspect --format '{{.HostConfig.Memory}}' "$(compose ps -q postgres)")
+  (( memory == ${DATABASE_MEMORY_MB:-384} * 1048576 )) || { echo "The database has $memory bytes of memory instead of ${DATABASE_MEMORY_MB:-384} MB" >&2; exit 1; }
   check_clock loader before
   if (( delivery )); then
     watch_clock receivers 2> "$results/receiver-clock.err" &
@@ -152,6 +194,12 @@ start_measurement() {
   if (( auditors )); then
     work_of_auditors > "$results/auditors.json" &
     auditors_job=$!
+  fi
+  : > "$results/losses.txt"
+  losses_job=
+  if [[ -n "$lose" ]]; then
+    lose_copies &
+    losses_job=$!
   fi
   pause_job=
   if [[ -n "${PAUSE_STAGE:-}" ]]; then
@@ -192,6 +240,8 @@ finish_measurement() {
     wait "$pause_job"
   fi
   if [[ -n "$analyze_job" ]]; then wait "$analyze_job" || true; fi
+  # A loss that failed is missing in the file, and the score says so.
+  if [[ -n "$losses_job" ]]; then wait "$losses_job" || true; fi
   if [[ -n "$auditors_job" ]]; then
     wait "$auditors_job" || { echo "A check of the auditors failed. See $results/auditors.json" >&2; exit 1; }
     echo "Auditors at work: $(cat "$results/auditors.json")"
@@ -202,12 +252,39 @@ finish_measurement() {
     compose exec -T postgres sh -c 'cat "$PGDATA"/log/*.json' | loader publication.mjs > "$results/plans.txt"
     for file in diagnosis plans; do into_loader "$file.txt" < "$results/$file.txt"; done
   fi
-  for file in stages queues stats analyzed; do into_loader "$file.txt" < "$results/$file.txt"; done
+  for file in stages queues stats analyzed losses; do into_loader "$file.txt" < "$results/$file.txt"; done
   loader report.mjs || verdict=$?
   loader -e 'process.stdout.write(require("fs").readFileSync("/tmp/result.json"))' > "$results/result.json"
   loader -e 'process.stdout.write(JSON.stringify(require("/tmp/run.json").batches))' > "$results/batches.json"
   echo "Full result in $results/result.json"
   [[ "$verdict" =~ ^[034]$ ]] || { echo "The run could not be scored, or an alert reached the wrong place" >&2; exit 1; }
+}
+
+# What the final checks may find twice, only because of a copy that was lost on purpose, and never more than that:
+# batches whose sender got no answer from a lost copy of intake, and what a lost copy of enrichment had under way.
+allow_for_losses() {
+  local repeated lost_enrichment
+  read -r uncertain repeated lost_enrichment < <(loader -e '
+    const {unanswered} = require("/tmp/result.json");
+    const killed = require("fs").readFileSync("/tmp/losses.txt", "utf8").split("\n").filter(Boolean).map(l => JSON.parse(l)).filter(l => l.service === "enrichment").map(l => l.killedAt);
+    console.log(unanswered.repeated.reduce((n, [, , count, times]) => n + count * times, 0), JSON.stringify(unanswered.repeated), JSON.stringify(killed))')
+  verify_options+=(-v repeated="$repeated" -v lost_enrichment="$lost_enrichment")
+  if [[ "$lost_enrichment" != '[]' ]]; then
+    read -r taken_over taken_over_events < <(db -qtA -F ' ' -c "SELECT count(*), coalesce(sum(cardinality(event_ids)), 0) FROM event_publications WHERE attempts > 1")
+    echo "Another copy took over $taken_over publications with $taken_over_events events."
+  fi
+}
+
+# A batch that was taken over can be in the topic twice. Then the number of records proves less than their order.
+check_order() {
+  local records unique repeated back rest
+  compose exec -T kafka sh -c 'cat > /tmp/order.awk' < docker/stress/order.awk
+  read -r records unique repeated back rest < <(compose exec -T -e KAFKA_HEAP_OPTS=-Xmx96m kafka sh -c "
+    /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:19092 --topic audit-events-enriched --from-beginning \
+      --max-messages $1 --timeout-ms 30000 2>/dev/null | awk -f /tmp/order.awk")
+  echo "Enriched topic: $records records, $unique events in order, $repeated repeated in $back steps back, $rest gaps and unknown events."
+  [[ "$records" = "$1" && "$unique" = "$published" && "$rest" = '0 0' ]] && (( repeated <= taken_over_events && back <= taken_over )) ||
+    { echo "The order of the enriched topic is wrong" >&2; exit 1; }
 }
 
 # Tells the exit code of a verdict from the same code of a tool that failed.

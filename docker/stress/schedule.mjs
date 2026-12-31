@@ -1,6 +1,7 @@
 // The fixed arrival schedule of a measured run. It depends on the settings
 // only, never on an answer of the platform. No I/O, so tests need no stack.
 import {pathToFileURL} from 'node:url';
+import {loses, plannedLosses} from './losses.mjs';
 
 const REPLAYED = 500;
 // Every sender shares the loader's address, which may make 200 requests/s.
@@ -27,6 +28,15 @@ function number(env, name, fallback, min, max) {
   const given = env[name] === undefined || env[name] === '' ? fallback : env[name];
   const value = Number(given);
   if (!Number.isSafeInteger(value) || value < min || value > max) throw Error(`${name} must be ${min}..${max}`);
+  return value;
+}
+
+// Rules that decide what a result means. Every result names them. The first of each is the default.
+const LOSS_RULES = ['strict', 'relaxed'];
+const DATABASE_MEMORY_MB = [384, 1536];
+function oneOf(env, name, allowed) {
+  const value = allowed.find(a => String(a) === (env[name] || String(allowed[0])));
+  if (value === undefined) throw Error(`${name} must be ${allowed.join(' or ')}`);
   return value;
 }
 
@@ -75,6 +85,15 @@ export function settings(env) {
       gateway: number(env, 'GATEWAY_COPIES', 1, 1, 2)
     },
     diagnose: number(env, 'DIAGNOSE', 0, 0, 1) === 1,
+    rules: {
+      loss: oneOf(env, 'LOSS_RULE', LOSS_RULES),
+      databaseMemoryMb: oneOf(env, 'DATABASE_MEMORY_MB', DATABASE_MEMORY_MB),
+      // What intake allows one customer. The overlay for throughput has the same defaults.
+      customerEventsPerSecond: number(env, 'CUSTOMER_RATE_LIMIT', 6000, 1, 50000),
+      customerBurst: number(env, 'CUSTOMER_BURST', 20000, 1, 1000000),
+      // Also judges what was agreed for a burst, for the first alerts and for repeated attempts.
+      qualification: number(env, 'QUALIFICATION', 0, 0, 1) === 1
+    },
     limits: {
       acceptMs: number(env, 'ACCEPT_LIMIT_MS', 2000, 1, 3600000),
       scheduleMs: number(env, 'SCHEDULE_LIMIT_MS', 2000, 1, 3600000),
@@ -105,6 +124,10 @@ export function settings(env) {
   if (!['off', 'warmup', 'scored'].includes(during)) throw Error('LIVE_READER must be off, warmup or scored');
   s.reader = during === 'off' ? null : during === 'warmup' ? {during, atSeconds: 0, seconds: s.warmupSeconds}
     : {during, atSeconds: s.warmupSeconds, seconds: s.steadySeconds};
+  const lostSeconds = number(env, 'LOST_SECONDS', 30, 5, 60);
+  s.losses = {lostSeconds, planned: plannedLosses(env.LOSE ?? '', {copies: s.copies, lostSeconds,
+    fromSeconds: s.warmupSeconds, toSeconds: s.warmupSeconds + s.steadySeconds})};
+  if (during === 'scored' && loses('gateway', env.LOSE)) throw Error('LIVE_READER cannot be scored while a copy of the gateway is lost');
   s.analyze = null;
   if (env.ANALYZE_AT) {
     const tables = env.ANALYZE_TABLES ? env.ANALYZE_TABLES.split(',') : ANALYZED;

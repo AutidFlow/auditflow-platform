@@ -1,7 +1,9 @@
 // Scores a measured run inside the loader and prints a summary. The full
 // result stays in /tmp/result.json until the runner copies it.
 import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+import {describe} from './compare.mjs';
 import {reliable} from './delivery.mjs';
+import {lossName} from './losses.mjs';
 import {settings} from './schedule.mjs';
 import {exitCode, score} from './score.mjs';
 
@@ -23,7 +25,7 @@ const result = {
   revision: process.env.REVISION, takenAt: new Date(run.startedAtMs).toISOString(), settings: s,
   ...score({settings: s, run, stored, aside, samples: rows('queues.txt'), stats: read('stats.txt'), project: process.env.PROJECT,
     clocks: {before: JSON.parse(read('clock-before.json')), after: JSON.parse(read('clock-after.json'))},
-    machine: run.machine, lookups: run.lookups, ...deliveries,
+    machine: run.machine, lookups: run.lookups, losses: rows('losses.txt'), ...deliveries,
     // The reader leaves its file only when all its checks passed.
     reader: optional('reader.json') ? JSON.parse(read('reader.json')) : null, analyzed: rows('analyzed.txt'),
     ...s.diagnose && {diagnosis: {samples: rows('diagnosis.txt'), records: rows('plans.txt')}}})
@@ -34,9 +36,12 @@ const seconds = ms => ms === null ? 'never' : (ms / 1000).toFixed(2);
 const three = w => [w.p50, w.p95, w.p99].map(seconds).join(' / ').padEnd(24);
 const TITLES = {
   firstMinute: result.firstMinuteScored ? 'First minute on an empty database, partly scored' : 'First minute on an empty database, not scored',
-  warmup: 'Whole warm-up, not scored', steady: 'Steady load, scored', burst: 'Burst, not scored',
-  afterBurst: 'Steady load after the burst, not scored'
+  warmup: 'Whole warm-up, not scored', steady: 'Steady load, scored',
+  // A qualification judges both, with limits of their own.
+  burst: s.rules.qualification ? 'Burst, scored' : 'Burst, not scored',
+  afterBurst: 'Steady load after the burst, ' + (s.rules.qualification ? 'scored' : 'not scored')
 };
+console.log(`\nRules of this run: ${describe(result.rules)}.`);
 // With the default the warm-up is the first minute.
 const PHASES = Object.keys(TITLES).filter(p => result.all[p] && !(p === 'warmup' && s.warmupSeconds === 60));
 for (const phase of PHASES) {
@@ -67,6 +72,28 @@ for (const [customer, c] of Object.entries(result.customers)) {
 const refused = {};
 for (const c of Object.values(result.customers)) for (const [k, n] of Object.entries(c.refusals)) refused[k] = (refused[k] ?? 0) + n;
 console.log('Refused attempts', JSON.stringify(refused));
+const {repeated, unexplained} = result.unanswered;
+if (repeated.length || unexplained) {
+  console.log(`Attempts without an answer: ${repeated.reduce((n, [, , , times]) => n + times, 0)} at a copy that was lost, ${unexplained} others.`);
+}
+const again = Object.entries(result.retries.customers).flatMap(([customer, own]) => Object.entries(own).map(([part, r]) => ({customer, part, ...r})));
+if (again.length) {
+  const most = again.reduce((a, b) => b.repeatedPercent > a.repeatedPercent ? b : a), slowest = again.reduce((a, b) => b.slowestMs > a.slowestMs ? b : a);
+  console.log(`More attempts after ${seconds(result.retries.fromMs)} s, apart from losses: at most ${most.repeatedPercent}%, ${most.customer} in ${most.part}. ` +
+    `Slowest acceptance ${seconds(slowest.slowestMs)} s, ${slowest.customer} in ${slowest.part}.`);
+}
+for (const l of result.losses) {
+  const when = ms => ms === null ? 'never' : `after ${seconds(ms)} s`;
+  console.log(`Lost ${lossName(l)} ${when(l.fromMs)}, started again ${when(l.startedMs)}, healthy ${when(l.healthyMs)}.` +
+    (['intake', 'gateway'].includes(l.service) ? ` The loader stopped sending to it ${when(l.outMs)} and began again ${when(l.backMs)}.` : ''));
+}
+if (result.judged.length > 1) {
+  console.log('Judged parts of the run, with the slowest customer for each 95%.');
+  for (const {name, worst} of result.judged) {
+    console.log(`  ${name ? name.slice(2) : s.rules.loss === 'relaxed' && result.losses.length ? 'steady load apart from losses' : 'steady load'}: ` +
+      Object.entries(worst).map(([figure, {customer, p95}]) => `${{firstSent: 'first sent', delivered: 'alerts'}[figure] ?? figure} ${seconds(p95)} s (${customer})`).join(', '));
+  }
+}
 const d = result.delivery;
 if (d) {
   for (const phase of PHASES) {

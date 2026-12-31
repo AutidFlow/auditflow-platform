@@ -416,3 +416,116 @@ test('refreshed statistics are part of the result', () => {
   assert.deepEqual(fixture().notes, []);
   assert.match(fixture(undefined, {DIAGNOSE: '1'}).notes.join(), /diagnosis/);
 });
+
+// Two customers with one batch every two seconds for 200 s. Copy 2 of three is lost after 70 s, and
+// the balancer sends nothing to it from 71.5 to 118 s. Everything is as quick as in the other fixture.
+const LOSS = {service: 'intake', copy: 2};
+const iso = ms => new Date(START + ms).toISOString();
+function withLoss(change = () => {}, env = {}) {
+  return fixture(input => {
+    const {run, stored} = input;
+    run.batches.length = stored.length = 0;
+    run.endMs = 201000;
+    for (const customer of ['load-01', 'load-02']) {
+      for (let i = 0; i < 100; i++) {
+        const due = 1000 + i * 2000, away = due >= 71500 && due < 118000;
+        const copy = i % 3 === 1 && away ? 2 : i % 3, only = [0, 1, 2].map(c => c === copy ? 1 : 0);
+        run.batches.push({customer, kind: 'ordinary', first: i * 100, count: 100, phase: 'steady', due, attempted: due, accepted: due + 100,
+          attempts: 1, refusals: {}, ownDelay: 1, copy, tried: only, answered: only, unanswered: [], acceptedBy: copy});
+        stored.push([customer, i * 100, START + due + 1040, START + due + 1540, 100]);
+      }
+    }
+    run.service = {intake: [{copy: 1, inService: false, at: 71500}, {copy: 1, inService: true, at: 118000}], gateway: []};
+    input.losses = [{...LOSS, killedAt: iso(70000), startedAt: iso(100000), healthyAt: iso(117000)}];
+    input.samples = Array.from({length: 100}, (_, i) => ({at: START + i * 2000 + 40, customers: {}}));
+    input.stats = Array.from({length: 40}, (_, i) => `${START / 1000 + i * 5}\tp-postgres-1\t50.0%\t100MiB / 384MiB\n`).join('');
+    input.machine.samples = Array.from({length: 40}, (_, i) => ({at: i * 5000, busy: 50, stolen: 0}));
+    change(input);
+  }, {INTAKE_COPIES: '3', MEASURE_SECONDS: '200', LOSE: 'intake=2@70', ...env});
+}
+// The events of one customer that are due from one time to another become searchable this late.
+const slow = (customer, from, to, ms) => ({stored}) => {
+  for (const row of stored) {
+    const due = 1000 + row[1] / 100 * 2000;
+    if (row[0] === customer && due >= from && due < to) [row[2], row[3]] = [START + due + ms + 40, START + due + ms + 540];
+  }
+};
+
+test('a run with a lost copy names its rules and what happened to the copy', () => {
+  const r = withLoss();
+  assert.deepEqual([r.verdict, r.missed, r.unfit], ['pass', [], []]);
+  assert.deepEqual(r.rules, {loss: 'strict', databaseMemoryMb: 384, customerEventsPerSecond: 6000, customerBurst: 20000, qualification: false});
+  assert.deepEqual(r.losses, [{...LOSS, fromMs: 70000, toMs: 130000, startedMs: 100000, healthyMs: 117000, outMs: 71500, backMs: 118000}]);
+  assert.deepEqual(r.judged.map(j => j.name), ['', ', while copy 2 of intake was lost']);
+  assert.deepEqual(r.judged[1].worst.searchable, {customer: 'load-01', p95: 1000});
+});
+
+test('a delay during a loss counts, although the whole steady load hides it', () => {
+  // Four of a hundred batches, but four of the thirty during the loss.
+  const late = slow('load-02', 71000, 79000, 12000);
+  const strict = withLoss(late);
+  assert.equal(strict.customers['load-02'].steady.searchable.fromFirstAttempt.p95, 1000);
+  assert.deepEqual(strict.missed, ['load-02, while copy 2 of intake was lost: 95% searchable within 12000 ms, limit 10000 ms']);
+  const relaxed = withLoss(late, {LOSS_RULE: 'relaxed'});
+  assert.deepEqual([relaxed.verdict, relaxed.rules.loss], ['pass', 'relaxed']);
+  assert.match(withLoss(slow('load-02', 71000, 79000, 31000), {LOSS_RULE: 'relaxed'}).missed.join(), /lost: 95% searchable within 31000 ms, limit 30000 ms/);
+});
+
+test('the relaxed rule changes nothing for acceptance and nothing outside the loss', () => {
+  const env = {LOSS_RULE: 'relaxed'};
+  const accept = withLoss(({run}) => { for (const b of run.batches) if (b.due > 71000 && b.due < 79000) b.accepted = b.attempted + 2500; }, env);
+  assert.match(accept.missed.join(), /lost: 95% accepted within 2500 ms, limit 2000 ms/);
+  assert.deepEqual(withLoss(slow('load-01', 140000, 160000, 12000), env).missed, ['load-01: 95% searchable within 12000 ms, limit 10000 ms']);
+});
+
+test('a loss that was not carried out or a copy that did not work again makes the run unfit', () => {
+  const unfit = change => withLoss(change).unfit.join();
+  assert.match(unfit(input => { input.losses = []; }), /Copy 2 of intake was not lost as planned/);
+  assert.match(unfit(({run}) => { run.service.intake = []; }), /The loader went on sending to copy 2 of intake/);
+  assert.match(unfit(({run}) => { run.service.intake.pop(); }), /Copy 2 of intake did no work after its loss/);
+  assert.match(unfit(({run}) => {
+    for (const b of run.batches) if (b.due > 118000 && b.copy === 1) Object.assign(b, {copy: 0, tried: [1, 0, 0], answered: [1, 0, 0], acceptedBy: 0});
+  }), /Copy 2 of intake did no work after its loss/);
+  // Before and after the loss the shares have to be equal as always.
+  assert.match(unfit(({run}) => {
+    for (const b of run.batches) if (b.due < 70000 && b.copy === 2) Object.assign(b, {copy: 0, tried: [1, 0, 0], answered: [1, 0, 0], acceptedBy: 0});
+  }), /Copy 1 of intake got/);
+});
+
+test('a copy that leaves without being lost is noted', () => {
+  const r = withLoss(({run}) => run.service.intake.push({copy: 0, inService: false, at: 150000}, {copy: 0, inService: true, at: 152000}));
+  assert.deepEqual(r.notes, ['Copy 1 of intake was taken out of service after 150 s, although it was not lost.']);
+});
+
+test('the result lists the batches that Kafka can have twice', () => {
+  const r = withLoss(({run}) => {
+    const b = run.batches.find(b => b.customer === 'load-01' && b.first === 3500);
+    Object.assign(b, {tried: [0, 1, 1], answered: [0, 0, 1], attempts: 2, unanswered: [[71000, 71200, 1]], refusals: {connection: 1}});
+  });
+  assert.deepEqual(r.unanswered, {repeated: [['load-01', 3500, 100, 1]], unexplained: 0});
+});
+
+test('a look-up that a lost copy of the gateway broke off is not slow', () => {
+  const gateway = change => fixture(input => {
+    input.run.lookupsByGateway = [5, 5];
+    input.reader.byGateway = [10, 10];
+    input.settings.losses.planned = [{service: 'gateway', copy: 2, atSeconds: 2}];
+    input.losses = [{service: 'gateway', copy: 2, killedAt: iso(2000), startedAt: iso(32000), healthyAt: iso(40000)}];
+    input.run.service = {intake: [], gateway: [{copy: 1, inService: false, at: 3000}, {copy: 1, inService: true, at: 41000}]};
+    input.lookups.push({customer: 'load-01', first: 0, started: 1110, lastMissing: 1900, found: 9000, ended: 9000, errors: {timeout: 1},
+      asked: [[1950, 8900, 'timeout', 1], [8950, 9000, 200, 0]]}, {customer: 'load-01', first: 900, started: 41100, lastMissing: null, found: 41200, ended: 41200, errors: {}, asked: [[41100, 41200, 200, 1]]});
+    change?.(input);
+  }, {GATEWAY_COPIES: '2'});
+  const r = gateway();
+  assert.deepEqual([r.lookups.interrupted, r.lookups.tooSlow, r.missed, r.unfit], [1, 0, [], []]);
+  assert.match(gateway(({lookups}) => { lookups.pop(); }).unfit.join(), /Copy 2 of the gateway did no work after its loss/);
+  assert.equal(gateway(({lookups}) => { lookups[1].asked[0][3] = 0; }).lookups.tooSlow, 1);
+});
+
+test('only a qualification judges the burst', () => {
+  const late = ({run}) => { for (const b of run.batches) if (b.phase === 'burst' && b.customer === 'load-02') b.accepted = b.attempted + 2500; };
+  assert.equal(withBurst(late).verdict, 'pass');
+  const judged = withBurst(input => { input.settings.rules.qualification = true; late(input); });
+  assert.deepEqual(judged.missed, ['load-02, in the burst: 95% accepted within 2500 ms, limit 2000 ms']);
+  assert.equal(judged.rules.qualification, true);
+});

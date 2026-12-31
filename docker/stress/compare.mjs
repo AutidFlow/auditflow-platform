@@ -9,8 +9,10 @@ const seconds = ms => ms === Infinity ? 'never' : (ms / 1000).toFixed(2);
 const plain = n => String(Math.round(n));
 // Each figure is the one of the slowest customer, or of the whole run.
 const COLUMNS = [
-  ['accepted', 'accepted p95 s', seconds], ['searchable', 'searchable p95 s', seconds],
+  ['started', 'first sent p95 s', seconds], ['accepted', 'accepted p95 s', seconds], ['searchable', 'searchable p95 s', seconds],
   ['published', 'stored to published p95 s', seconds], ['delivered', 'alert p95 s', seconds],
+  ['lostStarted', 'first sent p95 s, copy lost', seconds], ['lostSearchable', 'searchable p95 s, copy lost', seconds],
+  ['lostDelivered', 'alert p95 s, copy lost', seconds],
   ['waiting', 'most unpublished', plain], ['oldest', 'oldest unpublished s', seconds],
   ['drained', 'burst drained after s', seconds], ['empty', 'empty after s', seconds], ['unfinished', 'unfinished', plain], ['refused', 'refused', plain],
   ['database', 'PostgreSQL CPU %', plain]
@@ -18,12 +20,22 @@ const COLUMNS = [
 
 const never = ms => ms ?? Infinity;
 
+// The rules that decide what a result means. They stand beside every figure and every verdict.
+export const describe = rules => rules ? `loss ${rules.loss}, database ${rules.databaseMemoryMb} MB, ` +
+  `customer ${rules.customerEventsPerSecond}/s and ${rules.customerBurst} at once, ${rules.qualification ? 'all agreed limits' : 'limits of the steady load only'}` : 'unknown';
+
 export function figures(r) {
   const customers = Object.values(r.customers);
   const slowest = (list, of) => list.length ? highest(list.map(c => never(of(c.steady)))) : undefined;
   const steady = customers.filter(c => c.steady);
   const healthy = Object.values(r.delivery?.customers ?? {}).filter(c => c.receiver === 'healthy' && c.steady);
+  const started = r.judged?.[0]?.worst.firstSent;
+  // The judged parts of the time in which a copy was lost, by their name.
+  const lost = (r.judged ?? []).filter(j => j.name.endsWith(' was lost'));
+  const slowestLoss = figure => lost.some(j => j.worst[figure]) ? highest(lost.filter(j => j.worst[figure]).map(j => never(j.worst[figure].p95))) : undefined;
   return {
+    started: started && never(started.p95),
+    lostStarted: slowestLoss('firstSent'), lostSearchable: slowestLoss('searchable'), lostDelivered: slowestLoss('delivered'),
     accepted: slowest(steady, m => m.accepted.fromFirstAttempt.p95), searchable: slowest(steady, m => m.searchable.fromFirstAttempt.p95),
     published: slowest(steady, m => m.storedToPublished.p95), delivered: slowest(healthy, m => m.delivered.fromFirstAttempt.p95),
     waiting: highest(r.queues.map(q => q.unpublished.count)), oldest: highest(r.queues.map(q => q.unpublished.oldestMs)),
@@ -58,7 +70,7 @@ export function compare(runs) {
     // Figures of different loads have no common median.
     const all = mixed.includes(name) ? [] : scored.map(r => figures(r.result));
     const column = key => all.map(f => f[key]).filter(v => v !== undefined);
-    return {name, runs: own.length, scored: scored.length, met: scored.filter(r => r.exit === 0).length,
+    return {name, rules: [...new Set(own.filter(r => r.result).map(r => describe(r.result.rules)))].join(' or ') || 'unknown', runs: own.length, scored: scored.length, met: scored.filter(r => r.exit === 0).length,
       notes: [...new Set(scored.flatMap(r => r.result.notes))],
       figures: Object.fromEntries(COLUMNS.map(([key]) => [key, column(key).length ? spread(column(key)) : null]))};
   });
@@ -78,6 +90,8 @@ function print({rows, excluded, mixed, same, revisions}) {
   console.log(row(widths.map(w => '-'.repeat(w))));
   for (const l of lines.slice(1)) console.log(row(l));
   console.log(`\nRevision ${revisions.join(' and ') || 'unknown'}.${revisions.length > 1 ? ' These runs do not compare one build.' : ''}`);
+  console.log('Rules of each configuration:');
+  for (const r of rows) console.log(`  ${r.name}: ${r.rules}`);
   for (const r of rows) for (const note of r.notes) console.log(`${r.name}: ${note}`);
   for (const names of same) console.log(`${names.join(' and ')} used the same settings.`);
   for (const name of mixed) console.log(`${name}: no figures, because its runs used different settings.`);

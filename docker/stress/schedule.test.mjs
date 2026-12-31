@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {copyFor, plan, settings} from './schedule.mjs';
 
@@ -138,4 +139,46 @@ test('statistics are refreshed on purpose only when a time is given', () => {
   assert.throws(() => settings({ANALYZE_TABLES: 'audit_events'}), /ANALYZE_TABLES needs ANALYZE_AT/);
   assert.equal(settings({}).diagnose, false);
   assert.equal(settings({DIAGNOSE: '1'}).diagnose, true);
+});
+
+test('the rules that wait for a decision have the strict value until one is chosen', () => {
+  assert.deepEqual(settings({}).rules, {loss: 'strict', databaseMemoryMb: 384, customerEventsPerSecond: 6000, customerBurst: 20000, qualification: false});
+  assert.deepEqual(settings({LOSS_RULE: 'relaxed', DATABASE_MEMORY_MB: '1536', CUSTOMER_RATE_LIMIT: '3000', CUSTOMER_BURST: '60000', QUALIFICATION: '1'}).rules,
+    {loss: 'relaxed', databaseMemoryMb: 1536, customerEventsPerSecond: 3000, customerBurst: 60000, qualification: true});
+  assert.throws(() => settings({LOSS_RULE: 'none'}), /LOSS_RULE must be strict or relaxed/);
+  // Anything else would be a third rule that nobody has proposed.
+  assert.throws(() => settings({DATABASE_MEMORY_MB: '512'}), /DATABASE_MEMORY_MB must be 384 or 1536/);
+});
+
+test('a copy is lost only within the scored time and only if another one is left', () => {
+  const env = {INTAKE_COPIES: '3', GATEWAY_COPIES: '2', MEASURE_SECONDS: '200'};
+  assert.deepEqual(settings(env).losses, {lostSeconds: 30, planned: []});
+  assert.deepEqual(settings({...env, LOSE: 'gateway=1@160 intake=2@70', LOST_SECONDS: '20'}).losses,
+    {lostSeconds: 20, planned: [{service: 'intake', copy: 2, atSeconds: 70}, {service: 'gateway', copy: 1, atSeconds: 160}]});
+  assert.throws(() => settings({...env, LOSE: 'enrichment=1@70'}), /ENRICHMENT_COPIES must be at least 2/);
+  assert.throws(() => settings({...env, LOSE: 'intake=2@200'}), /must begin in 60\.\.170/);
+  // The live reader checks isolation and does not repeat a request that broke off.
+  assert.throws(() => settings({...env, LOSE: 'gateway=1@70', LIVE_READER: 'scored'}), /LIVE_READER cannot be scored/);
+});
+
+test('the list for a qualification has the agreed load and leaves the open rules to its user', () => {
+  const lines = readFileSync(new URL('qualification.list', import.meta.url), 'utf8').split(/\r?\n/).filter(line => /^[a-z]/.test(line));
+  const runs = new Map(lines.map(line => {
+    const [, name, text] = /^([a-z0-9-]+):(.*)$/.exec(line);
+    return [name, Object.fromEntries([...text.matchAll(/([A-Z_]+)=(?:"([^"]*)"|(\S+))/g)].map(([, key, quoted, plain]) => [key, quoted ?? plain]))];
+  }));
+  assert.deepEqual([...runs.keys()], ['agreed', 'complete', 'customers-100', 'headroom', 'hanging']);
+  for (const [name, env] of runs) {
+    assert.ok(!('LOSS_RULE' in env || 'DATABASE_MEMORY_MB' in env), name);
+    const s = settings(env), p = plan(s);
+    assert.deepEqual([s.rate, s.largestShare, s.rules.qualification], [name === 'headroom' ? 6500 : 5000, 0.4, true], name);
+    assert.deepEqual([s.rules.customerEventsPerSecond, s.rules.customerBurst], [3000, 60000], name);
+    assert.deepEqual(s.copies, {intake: 3, enrichment: 2, alerting: 2, gateway: 2}, name);
+    // Part of the scored time comes after the two minutes from which repeated attempts count.
+    assert.ok(p.steadyEndMs > 120000, name);
+  }
+  const {burstRate, burstSeconds} = settings(runs.get('agreed'));
+  assert.deepEqual([burstRate, burstSeconds, runs.get('agreed').AUDITORS], [10000, 30, '1']);
+  assert.deepEqual(settings(runs.get('complete')).losses.planned.map(l => l.service), ['intake', 'enrichment', 'alerting', 'gateway']);
+  assert.equal(settings(runs.get('customers-100')).customers, 100);
 });

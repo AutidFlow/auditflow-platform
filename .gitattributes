@@ -2,3 +2,4 @@
 # checkout: a CRLF "#!/bin/bash" is "bad interpreter" and the demo
 # seed and event stream cannot run.
 *.sh text eol=lf
+*.awk text eol=lf

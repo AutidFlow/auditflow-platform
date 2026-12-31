@@ -39,7 +39,8 @@ function checkSuppressed(rows, cooldownMs) {
 const count = (list, outcome) => list.filter(a => a.outcome === outcome).length;
 const outcomes = list => Object.fromEntries(OUTCOMES.map(o => [o, count(list, o)]));
 
-export function scoreDelivery({settings, joined, alerts, receipts, clockSamples, toLoader}) {
+// `parts` are parts of the run that are judged besides the steady load, see judge.mjs.
+export function scoreDelivery({settings, joined, alerts, receipts, clockSamples, toLoader, parts = []}) {
   const {limitMs, cooldownSeconds, receivers} = settings.delivery;
   const kindOf = customer => receivers[customer] ?? 'healthy';
   // From the clock of the receiver to that of PostgreSQL. The distance changes during a run.
@@ -124,6 +125,12 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
   }
 
   const missed = [], unfit = [], customers = {};
+  const judged = parts.map(({name}) => ({name, worst: null}));
+  function judge(customer, {required, delivered: {fromFirstAttempt: {p95}}}) {
+    if (required && (p95 === null || p95 > limitMs)) {
+      missed.push(`${customer}: 95% of required alerts delivered ${p95 === null ? 'never' : `within ${p95} ms`}, limit ${limitMs} ms`);
+    }
+  }
   const byCustomer = Map.groupBy(expected, a => a.customer);
   for (const [customer, own] of byCustomer) {
     const receiver = kindOf(customer);
@@ -140,10 +147,13 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
     if (receiver !== 'healthy') continue;
     const scored = phases.steady?.required ?? 0;
     if (scored < MIN_ALERTS) unfit.push(`${customer} had ${scored} required alerts in the scored time, ${MIN_ALERTS} are needed`);
-    const p95 = phases.steady?.delivered.fromFirstAttempt.p95 ?? null;
-    if (scored && (p95 === null || p95 > limitMs)) {
-      missed.push(`${customer}: 95% of required alerts delivered ${p95 === null ? 'never' : `within ${p95} ms`}, limit ${limitMs} ms`);
-    }
+    if (scored) judge(customer, phases.steady);
+    parts.forEach((part, i) => {
+      const measured = measure(own.filter(part.alerts)), {p95} = measured.delivered.fromFirstAttempt;
+      if (!measured.required) return;
+      judge(customer + part.name, measured);
+      if ((p95 ?? Infinity) > (judged[i].worst ? judged[i].worst.p95 ?? Infinity : -1)) judged[i].worst = {customer, p95};
+    });
   }
   const group = test => {
     const list = expected.filter(a => test(kindOf(a.customer)));
@@ -171,7 +181,7 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
   const waitsFor = expected.filter(a => a.outcome === 'notRecorded' || a.outcome === 'pending' && reliable(kindOf(a.customer)));
   const faulty = group(kind => !['healthy', 'unapproved'].includes(kind));
   return {
-    missed, unfit, breaches, waiting: waitsFor.length,
+    missed, unfit, breaches, judged, waiting: waitsFor.length,
     // When the last work on each alert ended that the run waits for.
     finished: expected.map(a => a.confirmed !== null && reliable(kindOf(a.customer)) ? Math.max(a.recorded, a.confirmed) : a.recorded).filter(at => at !== null),
     // Every alert has to be recorded. What was given up or suppressed then waits for nothing, and

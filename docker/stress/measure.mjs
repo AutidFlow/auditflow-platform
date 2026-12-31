@@ -5,7 +5,7 @@ import {readFileSync, writeFileSync} from 'node:fs';
 import {availableParallelism} from 'node:os';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {now} from './clock.mjs';
-import {gateways, intakes, share} from './copies.mjs';
+import {balanced, gateways, intakes, pool, watch} from './copies.mjs';
 import {openDisk, readDisk} from './disk.mjs';
 import {countFor, tenants, token} from './fixture.mjs';
 import {event, post, saveReceipts} from './intake.mjs';
@@ -27,6 +27,9 @@ const latest = new Map();
 const violations = [];
 const failureKind = error => error.name === 'TimeoutError' ? 'timeout' : 'connection';
 let sending = tenants.length;
+// Only a service that loses a copy on purpose has a balancer that takes copies out of service.
+const atIntake = pool(intakes.length, {balanced: balanced('intake'), clock: at});
+const atGateway = pool(gateways.length, {balanced: balanced('gateway'), clock: at});
 
 async function send(tenant, record, planned) {
   const body = JSON.stringify(Array.from({length: record.count}, (_, i) => event(tenant, record.first + i)));
@@ -37,10 +40,11 @@ async function send(tenant, record, planned) {
     // What the loader adds itself. A wait for the platform is not part of it.
     record.ownDelay += Math.max(0, attempted - planned);
     record.attempted ??= attempted;
-    record.attempts++;
     let response, text, receipt, kind;
     // The next attempt goes to the next copy, as behind a load balancer.
-    const copy = (record.copy + record.attempts - 1) % intakes.length;
+    const copy = atIntake.pick(record.wanted + record.attempts);
+    record.copy ??= copy;
+    record.attempts++;
     record.tried[copy]++;
     try {
       response = await post(tenant, body, deadline - attempted, copy);
@@ -50,8 +54,13 @@ async function send(tenant, record, planned) {
       kind = failureKind(error);
     }
     const answered = at();
-    if (text !== undefined) {
+    if (text === undefined) {
+      atIntake.failed(copy);
+      // Kafka may have the batch all the same.
+      record.unanswered.push([attempted, answered, copy]);
+    } else {
       record.answered[copy]++;
+      atIntake.answered(copy, response.status);
       if (/load-\d+|must-never-appear/.test(text)) violations.push('customer marker in an intake response');
       if (response.status === 200) {
         if (receipt?.accepted === record.count && !receipt.rejected.length) {
@@ -76,8 +85,9 @@ async function run(tenant, customer) {
   // Record everything that is due first. What is never sent is listed too.
   const own = [...p.sends(customer)].map(({kind, first, count, due}, n) => ({customer: tenant, kind, first, count, due,
     phase: p.phase(due), attempted: null, accepted: null, attempts: 0, refusals: {}, ownDelay: 0,
-    // The copy of the first attempt, and how often each copy was tried and answered.
-    copy: copyFor(customer, n, intakes.length), tried: intakes.map(() => 0), answered: intakes.map(() => 0), acceptedBy: null}));
+    // The copy whose turn it is, the one that got the first attempt, and how often each copy was tried and answered.
+    wanted: copyFor(customer, n, intakes.length), copy: null, tried: intakes.map(() => 0), answered: intakes.map(() => 0),
+    unanswered: [], acceptedBy: null}));
   for (const record of own) batches.push(record);
   let free = 0;
   for (const record of own) {
@@ -95,7 +105,6 @@ async function run(tenant, customer) {
 // Every request is kept with its times, its answer and the copy that gave it, so
 // that a contradiction can be explained later. Nothing from the answer itself is kept.
 const lookups = [];
-const gatewayTurns = share(gateways.length);
 async function lookUp() {
   const order = [tenants[0], tenants.at(-1), ...tenants.slice(1, -1)];
   const headers = new Map(order.map(t => [t, {Authorization: 'Bearer ' + token(t)}]));
@@ -113,16 +122,17 @@ async function lookUp() {
     const giveUp = at() + 20000;
     for (let asks = 0; at() < Math.min(giveUp, deadline); asks++) {
       const asked = at();
-      const copy = gatewayTurns.next();
+      const copy = atGateway.next();
       let kind, text;
       try {
         const response = await fetch(gateways[copy] + '/audit-logs/evt-' + (batch.first + batch.count - 1),
           {headers: headers.get(tenant), signal: AbortSignal.timeout(10000)});
         text = await response.text();
         kind = response.status;
-        gatewayTurns.answered(copy, response.status);
+        atGateway.answered(copy, response.status);
       } catch (error) {
         kind = failureKind(error);
+        atGateway.failed(copy);
       }
       found.ended = at();
       found.asked.push([asked, found.ended, kind, copy]);
@@ -162,10 +172,13 @@ snapshot();
 const heartbeat = setInterval(snapshot, 1000);
 const progress = setInterval(() => console.log(JSON.stringify({seconds: Math.round(at() / 1000), ...receipts,
   behindSchedule: batches.filter(b => b.due <= at() && b.accepted === null).length})), 10000);
-await Promise.all([lookUp(), ...tenants.map(run)]);
+await Promise.all([lookUp(), ...tenants.map(run),
+  ...[['intake', atIntake, intakes], ['gateway', atGateway, gateways]].filter(([service]) => balanced(service))
+    .map(([, copies, addresses]) => watch(copies, addresses, () => sending))]);
 [sampler, heartbeat, progress].forEach(clearInterval);
 snapshot();
-writeFileSync('/tmp/run.json', JSON.stringify({startedAtMs, endMs: p.endMs, batches, lookups, lookupsByGateway: gatewayTurns.counts, machine}), {mode: 0o600});
+writeFileSync('/tmp/run.json', JSON.stringify({startedAtMs, endMs: p.endMs, batches, lookups, lookupsByGateway: atGateway.counts,
+  service: {intake: atIntake.changes, gateway: atGateway.changes}, machine}), {mode: 0o600});
 console.log(`Accepted ${receipts.accepted} events and ${receipts.replayed} repeats in ${(at() / 1000).toFixed(1)} s.`);
 if (violations.length) {
   console.error('Intake or isolation check failed:', [...new Set(violations)].join(', '));

@@ -33,6 +33,9 @@ containers_expected=8
 # Only a measured run can have more copies.
 enrichment_copies=1 alerting_copies=1 gateway_copies=1
 verify_options=()
+# Copies that a measured run loses on purpose, and what may be in a topic twice because of that.
+lose=
+uncertain=0 taken_over=0 taken_over_events=0
 # Customers whose receiver is faulty on purpose. Their alerts can stay undelivered.
 unreliable=
 project="auditflow-stress-$$-$RANDOM-$RANDOM"
@@ -45,7 +48,7 @@ kafka() { compose exec -T -e KAFKA_HEAP_OPTS=-Xmx96m kafka "/opt/kafka/bin/$1.sh
 # temporary folder in memory, where the clock of the runner keeps its beginning.
 separate_reader() {
   docker run --rm -i --pull=never --network "$1" --user node --read-only --tmpfs /tmp:rw,noexec,nosuid,nodev,size=1m \
-    -e PROJECT="$project" -e GATEWAY_COPIES="$gateway_copies" \
+    -e PROJECT="$project" -e GATEWAY_COPIES="$gateway_copies" -e LOSE="$lose" \
     --security-opt no-new-privileges --cap-drop ALL --memory 128m \
     "$reader_image" node "${@:2}"
 }
@@ -241,15 +244,18 @@ compose logs --no-color ingestion-service | awk -v events="$expected" '
       print "Missing or excessive Kafka lag measurement"; exit 1
     }
   }'
-kafka kafka-get-offsets --topic 'audit-events.*' | awk -F: -v raw="$((accepted+replayed))" -v canonical="$published" '
+if [[ -n "$lose" ]]; then allow_for_losses; fi
+offsets=$(kafka kafka-get-offsets --topic 'audit-events.*')
+awk -F: -v raw="$((accepted+replayed))" -v canonical="$published" -v uncertain="$uncertain" -v again="$taken_over_events" '
   /^audit-events:/ {print "Intake partition", $2, "offset", $3; received+=$3; rawParts++}
   /^audit-events-enriched:/ {enriched+=$3; enrichedParts++}
   /^audit-events[.]DLT:/ {rawDlt++}
   /^audit-events-enriched[.]DLT:/ {enrichedDlt++}
   /[.]DLT:/ {n++; failures+=$3}
   END {print received, "received,", enriched, "enriched,", n, "dead-letter partitions,", failures, "failed records"
-       exit !(received==raw && enriched==canonical && rawParts==24 && enrichedParts==6 &&
-              rawDlt==24 && enrichedDlt==6 && n==30 && failures==0)}'
+       exit !(received>=raw && received<=raw+uncertain && enriched>=canonical && enriched<=canonical+again && rawParts==24 && enrichedParts==6 &&
+              rawDlt==24 && enrichedDlt==6 && n==30 && failures==0)}' <<<"$offsets"
+if (( taken_over )); then check_order "$(awk -F: '/^audit-events-enriched:/ {n+=$3} END {print n}' <<<"$offsets")"; fi
 compose exec -T postgres sh -c 'cat > /tmp/verify.sql' < docker/stress/verify.sql
 # Give only the isolated loader the expected references, never the pair readers.
 db -qtA < docker/stress/references.sql | loader read.mjs references

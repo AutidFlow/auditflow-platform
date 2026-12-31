@@ -374,3 +374,22 @@ test('an alert that no sent event explains stops the scoring', () => {
 test('a breach has the exit code of a failed check', () => {
   assert.equal(exitCode('breach'), 1);
 });
+
+test('the alerts of a loss are judged by themselves', () => {
+  const at = ms => new Date(START + ms).toISOString();
+  const run = change => fixture(input => {
+    input.settings.losses.planned = [{service: 'alerting', copy: 1, atSeconds: 20}];
+    input.input.losses = [{service: 'alerting', copy: 1, killedAt: at(20500), startedAt: at(50500), healthyAt: at(60000)}];
+    input.settings.delivery.limitMs = 5000;
+    change?.(input);
+  }, {ALERTING_COPIES: '2'});
+  const calm = run();
+  assert.deepEqual([calm.missed, calm.unfit], [[], []]);
+  assert.deepEqual(calm.judged[1].worst.delivered, {customer: 'load-01', p95: 1700});
+  // One alert of 25 is late, but it is one of the six that the loss affected.
+  const late = run(({alert, receipt}) => {
+    for (const field of [6, 7]) alert('load-03', 22)[field] += 7000;
+    for (const field of [2, 3, 5]) receipt('load-03', 22)[field] += 7000;
+  });
+  assert.deepEqual(late.missed, ['load-03, while copy 1 of alerting was lost: 95% of required alerts delivered within 8700 ms, limit 5000 ms']);
+});

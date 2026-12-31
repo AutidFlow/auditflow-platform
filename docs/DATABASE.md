@@ -359,6 +359,8 @@ previewed and searched all the time.
 **So 384 MB are not enough for this load while auditors work.** All other limits held in each of these runs. The results are from one
 PC and no promise for another database. If the database reads much from the disk during exports while
 intake is slow, add memory before you raise `audit.database.heavy-requests`.
+To repeat such a run, set `DATABASE_MEMORY_MB` to 384 or 1536 in a [measured run](../docker/stress/README.md#measure-how-long-each-customer-waits).
+Its result names the value.
 
 ## Local Docker
 
