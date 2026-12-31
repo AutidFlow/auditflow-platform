@@ -189,8 +189,8 @@ public class AuroraWriterAdapter implements StorageSink {
 
     private void enqueue(Map<String, List<Line>> publications) {
         jdbc.batchUpdate("""
-                INSERT INTO event_publications (customer_id, event_ids, evidence_keys, evidence_sha256, payload)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO event_publications (customer_id, event_ids, evidence_keys, evidence_sha256, payload, event_count)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """, publications.entrySet(), publications.size(), (statement, entry) -> {
             var connection = statement.getConnection();
             var lines = entry.getValue();
@@ -204,6 +204,7 @@ public class AuroraWriterAdapter implements StorageSink {
                 payload.write('\n');
             }
             statement.setBytes(5, payload.toByteArray());
+            statement.setInt(6, lines.size());
         });
     }
 

@@ -16,7 +16,10 @@ import org.apache.kafka.common.serialization.ByteArrayDeserializer;
 import org.apache.kafka.common.serialization.ByteArraySerializer;
 import org.apache.kafka.common.serialization.StringDeserializer;
 import org.apache.kafka.common.serialization.StringSerializer;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -34,14 +37,16 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
 
-/** Two copies of the service as processes of their own, so that one can be killed as an operating system kills it. */
+/** Two copies of the service as processes of their own, so that one can be killed as an operating system kills it, or stand still. */
 @Testcontainers(disabledWithoutDocker = true)
 class PublicationTakeoverIntegrationTest {
 
@@ -58,9 +63,113 @@ class PublicationTakeoverIntegrationTest {
     @Container
     static final S3Container S3 = new S3Container();
 
+    private static JdbcTemplate owner;
+
+    @BeforeAll
+    static void prepare() throws Exception {
+        owner = new JdbcTemplate(TestDatabase.migrated(POSTGRES));
+        try (Admin admin = Admin.create(Map.<String, Object>of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            admin.createTopics(List.of(KafkaConnection.topic(RAW, 6, Duration.ofDays(1)))).all().get();
+        }
+    }
+
+    private static Map<String, Process> startBoth() throws Exception {
+        // The copies of the test before are members until their sessions end
+        await().atMost(Duration.ofSeconds(60)).until(PublicationTakeoverIntegrationTest::nobodyReads);
+        Map<String, Process> copies = new HashMap<>();
+        try {
+            copies.put("copy-1", start("copy-1"));
+            copies.put("copy-2", start("copy-2"));
+            await().atMost(Duration.ofSeconds(90)).until(() -> owner.queryForObject("""
+                    SELECT count(DISTINCT application_name) FROM pg_stat_activity WHERE application_name LIKE 'copy-%'
+                    """, Integer.class) == 2);
+            // Copies that still share out the partitions are not steady operation. A killed consumer that has already joined
+            // that round stays a member until it ends, and only then does Kafka begin to wait for its session.
+            await().ignoreExceptionsInstanceOf(ExecutionException.class).atMost(Duration.ofSeconds(60)).until(PublicationTakeoverIntegrationTest::shared);
+            return copies;
+        } catch (Exception | Error e) {
+            copies.values().forEach(Process::destroyForcibly);
+            throw e;
+        }
+    }
+
+    /**
+     * The database notices the end of a process at once. One that stands still keeps its connections, and what it has locked.
+     * Whoever shares a partition with these events, or this customer's order, waits for that, so it has to end.
+     */
+    @ParameterizedTest
+    @CsvSource({
+            "sending, UPDATE OF lease_until, NEW.attempts = 1 AND NEW.lease_token = OLD.lease_token AND NEW.acknowledged_at IS NULL, 0, 30",
+            "storing, INSERT, NEW.attempts = 0, 3, 30"})
+    void aCopyThatStandsStillInATransactionHoldsNobodyUpForLong(String step, String change, String when, int partition, int seconds) throws Exception {
+        String standing = step + "-still", neighbour = step + "-neighbour", other = step + "-other";
+        owner.execute("""
+                CREATE FUNCTION wait_while_%1$s() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$
+                BEGIN
+                    PERFORM pg_sleep(3);
+                    RETURN NEW;
+                END $$;
+                CREATE TRIGGER wait_while_%1$s AFTER %2$s ON event_publications FOR EACH ROW
+                    WHEN (NEW.customer_id = '%3$s' AND %4$s) EXECUTE FUNCTION wait_while_%1$s()
+                """.formatted(step, change, standing, when));
+        Map<String, Process> copies = startBoth();
+        try {
+            send(partition, standing, 0);
+            String frozen = await().atMost(Duration.ofSeconds(60)).until(() -> owner.queryForList(
+                    "SELECT application_name FROM pg_stat_activity WHERE wait_event = 'PgSleep'", String.class),
+                    sessions -> sessions.size() == 1).get(0);
+            signal(copies.get(frozen), "STOP");
+            Instant stopped = Instant.now();
+            await().atMost(Duration.ofSeconds(10)).until(() -> owner.queryForObject("""
+                    SELECT count(*) FROM pg_stat_activity WHERE application_name = ? AND state = 'idle in transaction'
+                    """, Integer.class, frozen) > 0);
+            // Every writer queues behind a purge, and the purge behind the transaction that stands still
+            CompletableFuture<Void> purge = CompletableFuture.runAsync(() ->
+                    owner.queryForObject("SELECT purge_expired_events('2000-01-01', 10)", Integer.class));
+            send(partition, standing, 50);
+            for (int i = 0; i < 6; i++) {
+                send(i, i == partition ? neighbour : other + i, 0);
+            }
+            await().atMost(Duration.ofSeconds(60)).until(() -> stored(standing) == 100 && stored(neighbour) == 50
+                    && IntStream.range(0, 6).allMatch(i -> i == partition || stored(other + i) == 50));
+            await().atMost(Duration.ofSeconds(60)).until(() -> settled(owner, standing) == 100 && settled(owner, neighbour) == 50);
+            Duration waited = Duration.between(stopped, Instant.now());
+            System.out.println("Everything was stored and published " + waited.toMillis() + " ms after a copy stood still while " + step);
+            assertThat(waited).isLessThan(Duration.ofSeconds(seconds));
+            purge.get(10, TimeUnit.SECONDS);
+
+            signal(copies.get(frozen), "CONT");
+            // It takes part again, and what it had begun is gone
+            await().ignoreExceptionsInstanceOf(ExecutionException.class).atMost(Duration.ofSeconds(60)).until(PublicationTakeoverIntegrationTest::shared);
+            for (int i = 0; i < 6; i++) {
+                send(i, i == partition ? neighbour : other + i, 50);
+            }
+            await().atMost(Duration.ofSeconds(60)).until(() -> settled(owner, neighbour) == 100
+                    && IntStream.range(0, 6).allMatch(i -> i == partition || settled(owner, other + i) == 100));
+        } finally {
+            copies.values().forEach(Process::destroyForcibly);
+            owner.execute("DROP TRIGGER wait_while_" + step + " ON event_publications");
+        }
+        assertThat(owner.queryForObject("SELECT count(*) FROM set_aside_events", Integer.class)).isZero();
+        List<ConsumerRecord<String, byte[]>> published = published();
+        List<String> once = IntStream.range(0, 100).mapToObj(String::valueOf).toList();
+        for (String customer : List.of(standing, neighbour)) {
+            assertThat(new LinkedHashSet<>(ids(published, customer))).as(customer).containsExactlyElementsOf(once);
+            assertThat(owner.queryForObject("SELECT count(*) = count(DISTINCT event_id) AND count(*) = 100 FROM audit_events WHERE customer_id = ?",
+                    Boolean.class, customer)).as("stored once").isTrue();
+        }
+    }
+
+    private static void signal(Process process, String signal) throws Exception {
+        assertThat(new ProcessBuilder("kill", "-" + signal, Long.toString(process.pid())).start().waitFor()).isZero();
+    }
+
+    private static int stored(String customer) {
+        return owner.queryForObject("SELECT count(*) FROM audit_events WHERE customer_id = ?", Integer.class, customer);
+    }
+
     @Test
     void aCopyThatIsKilledWhilePublishingIsReplacedInOrderAndEveryEventIsPublishedOnceLogically() throws Exception {
-        JdbcTemplate owner = new JdbcTemplate(TestDatabase.migrated(POSTGRES));
         // The kernel closes the connections of a killed process. This session sleeps and would not look.
         owner.execute("ALTER SYSTEM SET client_connection_check_interval = '100ms'");
         owner.execute("SELECT pg_reload_conf()");
@@ -77,20 +186,8 @@ class PublicationTakeoverIntegrationTest {
                     WHEN (NEW.customer_id = 'interrupted' AND NEW.attempts = 1 AND NEW.acknowledged_at IS NOT NULL)
                     EXECUTE FUNCTION pause_settlement()
                 """);
-        try (Admin admin = Admin.create(Map.<String, Object>of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
-            admin.createTopics(List.of(KafkaConnection.topic(RAW, 6, Duration.ofDays(1)))).all().get();
-        }
-
-        Map<String, Process> copies = new HashMap<>();
+        Map<String, Process> copies = startBoth();
         try {
-            copies.put("copy-1", start("copy-1"));
-            copies.put("copy-2", start("copy-2"));
-            await().atMost(Duration.ofSeconds(90)).until(() -> owner.queryForObject("""
-                    SELECT count(DISTINCT application_name) FROM pg_stat_activity WHERE application_name LIKE 'copy-%'
-                    """, Integer.class) == 2);
-            // Copies that still share out the partitions are not steady operation. A killed consumer that has already joined
-            // that round stays a member until it ends, and only then does Kafka begin to wait for its session.
-            await().ignoreExceptionsInstanceOf(ExecutionException.class).atMost(Duration.ofSeconds(60)).until(PublicationTakeoverIntegrationTest::shared);
             // Both have the same IDs, and partitions of their own
             for (int first = 0; first < EVENTS; first += 50) {
                 send(0, "interrupted", first);
@@ -132,7 +229,7 @@ class PublicationTakeoverIntegrationTest {
         assertThat(owner.queryForList("SELECT attempts FROM event_publications WHERE customer_id = 'other'", Integer.class)).containsOnly(1);
 
         List<String> repeated = List.of(owner.queryForObject("""
-                SELECT array_to_string(event_ids, ',') FROM event_publications WHERE attempts = 2
+                SELECT array_to_string(event_ids, ',') FROM event_publications WHERE customer_id = 'interrupted' AND attempts = 2
                 """, String.class).split(","));
         List<String> once = IntStream.range(0, EVENTS).mapToObj(String::valueOf).toList();
         int again = once.indexOf(repeated.get(0)) + repeated.size();
@@ -175,6 +272,13 @@ class PublicationTakeoverIntegrationTest {
             var group = admin.describeConsumerGroups(List.of("enrichment-service")).all().get().get("enrichment-service");
             return group.groupState() == GroupState.STABLE && group.members().size() == 4
                     && group.members().stream().mapToInt(member -> member.assignment().topicPartitions().size()).sum() == 6;
+        }
+    }
+
+    private static boolean nobodyReads() throws Exception {
+        try (Admin admin = Admin.create(Map.<String, Object>of("bootstrap.servers", KAFKA.getBootstrapServers()))) {
+            return admin.listGroups().all().get().stream().noneMatch(group -> group.groupId().equals("enrichment-service"))
+                    || admin.describeConsumerGroups(List.of("enrichment-service")).all().get().get("enrichment-service").members().isEmpty();
         }
     }
 

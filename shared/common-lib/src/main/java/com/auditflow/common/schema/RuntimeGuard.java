@@ -61,8 +61,15 @@ public final class RuntimeGuard implements BeanPostProcessor, SmartInitializingS
         };
     }
 
+    /**
+     * A copy that stands still keeps its connections, and with them what a transaction has locked. PostgreSQL ends
+     * such a session after ten seconds without the next statement, or in which the copy takes nothing of an answer.
+     * Work that needs longer says so in its own transaction. Neither limit covers a copy that stands still while
+     * it sends a statement. Where that matters, {@link StalledSessions} does.
+     */
     private static String runtimeCheck(String role) {
-        return "SELECT public.auditflow_require_runtime('" + role + "'), public.auditflow_require_schema_22(current_schema)";
+        return "SELECT public.auditflow_require_runtime('" + role + "'), public.auditflow_require_schema_22(current_schema)"
+                + ", set_config('idle_in_transaction_session_timeout', '10s', false), set_config('tcp_user_timeout', '10s', false)";
     }
 
     private static String gatewayCheck(Environment environment) {

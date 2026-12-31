@@ -124,7 +124,9 @@ class PublicationQueue {
             // Skipping it here would strand the winning worker's lease until the next attempt.
             // A connection keeps the plan of a statement that it repeats. One for the check below, made while there
             // were hardly any events, compares each reference with all events of the customer. So plan it every time.
-            jdbc.execute("SET LOCAL lock_timeout = '5s'; SET LOCAL plan_cache_mode = 'force_custom_plan'");
+            // Other sessions are ended after less time without a statement, but this one waits for Kafka.
+            jdbc.execute("SET LOCAL lock_timeout = '5s'; SET LOCAL plan_cache_mode = 'force_custom_plan';"
+                    + " SET LOCAL idle_in_transaction_session_timeout = " + sink.ackTimeout().plusSeconds(5).toMillis());
             var held = jdbc.query("""
                     WITH locked AS MATERIALIZED (
                         SELECT customer_id, event_ids, evidence_keys, evidence_sha256, payload, lease_until

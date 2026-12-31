@@ -109,8 +109,11 @@ audit:
       max-age: 15s
       # A batch whose stored evidence does not match waits for a repair, and so
       # does everything later of its customer. That much is still stored, so
-      # that customers on the same partition need not wait too.
+      # that customers on the same partition need not wait too. The events of
+      # all such customers together take no room from the others.
       max-batches-after-failed-check: 10000
+      max-waiting-per-customer-after-failed-check: 5000000
+      max-waiting-after-failed-check: 10000000
       # How often the backlog is measured and, if partitions wait, logged.
       report-interval: 15s
     # How often to compare what is stored with the broker's log, to publish the

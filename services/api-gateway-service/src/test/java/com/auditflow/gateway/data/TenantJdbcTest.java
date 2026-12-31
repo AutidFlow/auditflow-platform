@@ -16,6 +16,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -222,6 +225,33 @@ class TenantJdbcTest extends DatabaseTest {
             return scope.queryForList("SELECT 1");
         })).isInstanceOf(RuntimeException.class);
         assertThat(tenant.<Integer>read("acme", scope -> scope.queryForObject("SELECT 1", Integer.class))).isEqualTo(1);
+    }
+
+    /** Alerting needs the rules to record alerts of this customer, and others wait behind them. */
+    @Test
+    void aWriteThatStandsStillReleasesARuleAfterTenSeconds() throws Exception {
+        TenantJdbc patient = new TenantJdbc(serviceJdbc, transactions, Duration.ofSeconds(10), Duration.ofSeconds(30));
+        jdbc.update("INSERT INTO alert_rules (rule_id, customer_id, name) VALUES ('held', 'acme', 'Held')");
+        CountDownLatch locked = new CountDownLatch(1), over = new CountDownLatch(1);
+        CompletableFuture<Void> still = CompletableFuture.runAsync(() -> patient.write("acme", scope -> {
+            scope.update("UPDATE alert_rules SET name = 'Changed' WHERE rule_id = 'held' AND customer_id = 'acme'");
+            locked.countDown();
+            try {
+                return over.await(1, TimeUnit.MINUTES);
+            } catch (InterruptedException e) {
+                throw new IllegalStateException(e);
+            }
+        }));
+        try {
+            assertThat(locked.await(10, TimeUnit.SECONDS)).isTrue();
+            Instant start = Instant.now();
+            jdbc.queryForList("SELECT rule_id FROM alert_rules WHERE rule_id = 'held' FOR NO KEY UPDATE");
+            assertThat(Duration.between(start, Instant.now())).isLessThan(Duration.ofSeconds(15));
+        } finally {
+            over.countDown();
+        }
+        assertThat(still.handle((done, lost) -> lost != null).get(10, TimeUnit.SECONDS)).as("its change is gone").isTrue();
+        assertThat(jdbc.queryForObject("SELECT name FROM alert_rules WHERE rule_id = 'held'", String.class)).isEqualTo("Held");
     }
 
     /**

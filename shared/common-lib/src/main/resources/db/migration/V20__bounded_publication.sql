@@ -3,6 +3,13 @@
 ALTER TABLE ${flyway:defaultSchema}.event_publications ADD COLUMN refused_at timestamptz;
 CREATE INDEX event_publications_refused ON ${flyway:defaultSchema}.event_publications(customer_id)
     WHERE refused_at IS NOT NULL;
+-- To count the events that wait, for each customer and many times a second. The arrays are stored apart and compressed.
+-- Null in older rows, which are counted from the array. The table is not read again to check them.
+ALTER TABLE ${flyway:defaultSchema}.event_publications ADD COLUMN event_count integer;
+ALTER TABLE ${flyway:defaultSchema}.event_publications
+    ADD CONSTRAINT event_publications_event_count CHECK (event_count = cardinality(event_ids)) NOT VALID;
+GRANT INSERT (event_count) ON ${flyway:defaultSchema}.event_publications TO auditflow_enrichment;
+
 GRANT UPDATE (refused_at) ON ${flyway:defaultSchema}.event_publications TO auditflow_enrichment;
 GRANT SELECT (refused_at) ON ${flyway:defaultSchema}.event_publications TO auditflow_reconciliation;
 

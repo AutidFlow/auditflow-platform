@@ -290,6 +290,8 @@ public class AlertOutbox {
             return;
         }
         transaction.executeWithoutResult(status -> {
+            // If this copy stands still, the partition's next reader waits for these locks, and so does a change of the rules
+            jdbc.execute("SET LOCAL idle_in_transaction_session_timeout = '10s'");
             // Alerting holds its rules in memory, so for up to one refresh
             // interval it can match a rule the API has already deleted. Its
             // alerts keep the ID, unless a seed gave that to another customer.

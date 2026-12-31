@@ -188,8 +188,12 @@ class SchemaTest extends DatabaseTest {
 
         flyway(old).load().migrate();
 
-        assertThat(old.queryForList("SELECT (to_jsonb(p) - 'refused_at')::text FROM event_publications p ORDER BY id", String.class)).isEqualTo(before);
-        assertThat(old.queryForList("SELECT FROM event_publications WHERE refused_at IS NOT NULL")).isEmpty();
+        assertThat(old.queryForList("SELECT (to_jsonb(p) - 'refused_at' - 'event_count')::text FROM event_publications p ORDER BY id", String.class)).isEqualTo(before);
+        assertThat(old.queryForList("SELECT FROM event_publications WHERE refused_at IS NOT NULL OR event_count IS NOT NULL")).isEmpty();
+        assertThatThrownBy(() -> old.update("""
+                INSERT INTO event_publications (customer_id, event_ids, evidence_keys, evidence_sha256, payload, event_count)
+                VALUES ('first', ARRAY['next'], ARRAY['k'], ARRAY['d'], '\\x00', 2)
+                """)).as("a wrong count").isInstanceOf(DataAccessException.class);
         // What a copy of the release before it does with the batch that it holds
         assertThat(old.update("""
                 UPDATE event_publications SET acknowledged_at = clock_timestamp(), lease_token = NULL, lease_until = NULL

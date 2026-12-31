@@ -9,6 +9,7 @@ import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -70,12 +71,24 @@ class EnrichedTopicSink {
         this.ackTimeout = ackTimeout;
     }
 
+    /** How long {@link #write} waits for all acknowledgements together. */
+    Duration ackTimeout() {
+        return ackTimeout;
+    }
+
     void write(List<Line> events) {
-        CompletableFuture<?>[] sends = events.stream()
-                .map(event -> kafkaTemplate.send(topic, event.customerId, event.bytes))
-                .toArray(CompletableFuture[]::new);
+        long start = System.nanoTime();
+        List<CompletableFuture<?>> sends = new ArrayList<>(events.size());
         try {
-            CompletableFuture.allOf(sends).get(ackTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            for (Line event : events) {
+                // After a standstill another copy may have sent these events, and later ones too
+                if (System.nanoTime() - start >= ackTimeout.toNanos()) {
+                    throw new TimeoutException();
+                }
+                sends.add(kafkaTemplate.send(topic, event.customerId, event.bytes));
+            }
+            CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new))
+                    .get(Math.max(0, ackTimeout.toNanos() - (System.nanoTime() - start)), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("interrupted while republishing", e);

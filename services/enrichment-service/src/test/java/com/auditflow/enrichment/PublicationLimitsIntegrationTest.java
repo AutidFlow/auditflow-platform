@@ -58,7 +58,9 @@ import static org.awaitility.Awaitility.await;
         "audit.enrichment.publication.max-waiting-per-customer=10",
         "audit.enrichment.publication.max-waiting=25",
         "audit.enrichment.publication.max-age=1h",
-        "audit.enrichment.publication.max-batches-after-failed-check=6",
+        "audit.enrichment.publication.max-batches-after-failed-check=12",
+        "audit.enrichment.publication.max-waiting-per-customer-after-failed-check=60",
+        "audit.enrichment.publication.max-waiting-after-failed-check=120",
         "audit.enrichment.publication.report-interval=200ms",
         "audit.enrichment.retry.initial-interval=50ms",
         "audit.enrichment.retry.max-interval=100ms",
@@ -111,6 +113,7 @@ class PublicationLimitsIntegrationTest {
 
     @AfterEach
     void publishTheRest() {
+        repair();
         if (!publisher.isRunning()) {
             publisher.start();
         }
@@ -219,7 +222,7 @@ class PublicationLimitsIntegrationTest {
 
         // Without a repair even this has an end
         int next = 33;
-        while (batches(large) < 6) {
+        while (batches(large) < 12) {
             int before = batches(large);
             send(2, events(large, next++, 1));
             await().until(() -> batches(large) > before);
@@ -228,7 +231,7 @@ class PublicationLimitsIntegrationTest {
         send(2, events(neighbour, 1, 1));
         await().untilAsserted(() -> assertThat(held()).isEqualTo(1));
         Thread.sleep(1_000);
-        assertThat(batches(large)).isEqualTo(6);
+        assertThat(batches(large)).isEqualTo(12);
         assertThat(stored(neighbour)).isEqualTo(1);
         assertThat(owner.queryForObject("SELECT count(*) FROM event_publications WHERE customer_id = ? AND acknowledged_at IS NOT NULL",
                 Integer.class, large)).as("never acknowledged").isZero();
@@ -240,6 +243,83 @@ class PublicationLimitsIntegrationTest {
                 assertThat(published(large)).containsExactlyElementsOf(ids(0, last + 1)));
         await().until(() -> stored(neighbour) == 2);
         await().untilAsserted(() -> assertThat(meters.get("auditflow.enrichment.publication.unverified").gauge().value()).isZero());
+    }
+
+    /** What a failed batch holds back has limits of its own, which nobody else has to share. */
+    @Test
+    void theEventsBehindFailedBatchesAreCountedAndLimitedPerCustomerAndForAllOfThem() throws Exception {
+        String second = "second-" + run, neighbour = "neighbour-" + run;
+        failCheck(2, large);
+        for (int first = 1; first < 41; first += 10) {
+            send(2, events(large, first, 10));
+        }
+        send(2, events(neighbour, 0, 1));
+        await().until(() -> waitingOf(large) == 41 && stored(neighbour) == 1);
+        await().untilAsserted(() -> assertThat(gauge("blocked")).isEqualTo(41));
+        assertThat(gauge("blocked.oldest")).isGreaterThan(0);
+        await().untilAsserted(() -> assertThat(waiting()).as("the others").isZero());
+
+        // Its own limit. Only now its neighbour has to wait too.
+        send(2, events(large, 41, 30));
+        send(2, events(neighbour, 1, 1));
+        await().until(() -> waitingOf(large) == 60);
+        await().untilAsserted(() -> assertThat(held()).isEqualTo(1));
+        send(3, events(small, 0, 8));
+        await().untilAsserted(() -> assertThat(published(small)).containsExactlyElementsOf(ids(0, 8)));
+
+        // The limit of all of them. No customer gets more than would be left for one more.
+        failCheck(4, second);
+        for (int first = 1; first < 51; first += 10) {
+            send(4, events(second, first, 10));
+        }
+        await().until(() -> waitingOf(second) == 30);
+        await().untilAsserted(() -> assertThat(held()).isEqualTo(2));
+        await().untilAsserted(() -> assertThat(gauge("blocked")).isEqualTo(90));
+        send(3, events(small, 8, 10));
+        await().untilAsserted(() -> assertThat(published(small)).containsExactlyElementsOf(ids(0, 18)));
+        Thread.sleep(1_000);
+        assertThat(waitingOf(large)).isEqualTo(60);
+        assertThat(waitingOf(second)).isEqualTo(30);
+        assertThat(stored(neighbour)).isEqualTo(1);
+
+        repair();
+        await().atMost(Duration.ofSeconds(90)).untilAsserted(() -> {
+            assertThat(published(large)).containsExactlyElementsOf(ids(0, 71));
+            assertThat(published(second)).containsExactlyElementsOf(ids(0, 51));
+            assertThat(published(neighbour)).containsExactly("0", "1");
+        });
+        await().untilAsserted(() -> assertThat(gauge("blocked")).isZero());
+        assertThat(gauge("blocked.oldest")).isZero();
+    }
+
+    /** Stores one event of the customer, whose evidence is gone before it is published. */
+    private void failCheck(int partition, String customer) throws Exception {
+        double before = gauge("unverified");
+        publisher.stop();
+        send(partition, events(customer, 0, 1));
+        await().until(() -> stored(customer) == 1);
+        owner.execute("CREATE TABLE IF NOT EXISTS removed_evidence (LIKE audit_events)");
+        owner.update("INSERT INTO removed_evidence SELECT * FROM audit_events WHERE customer_id = ?", customer);
+        owner.update("DELETE FROM audit_events WHERE customer_id = ?", customer);
+        publisher.start();
+        await().untilAsserted(() -> assertThat(gauge("unverified")).isEqualTo(before + 1));
+    }
+
+    private static void repair() {
+        if (owner.queryForObject("SELECT to_regclass('removed_evidence') IS NOT NULL", Boolean.class)) {
+            owner.execute("INSERT INTO audit_events SELECT * FROM removed_evidence");
+            owner.execute("DROP TABLE removed_evidence");
+        }
+    }
+
+    private double gauge(String name) {
+        return meters.get("auditflow.enrichment.publication." + name).gauge().value();
+    }
+
+    private static int waitingOf(String customer) {
+        return owner.queryForObject("""
+                SELECT coalesce(sum(cardinality(event_ids)), 0) FROM event_publications WHERE customer_id = ? AND acknowledged_at IS NULL
+                """, Integer.class, customer);
     }
 
     @Test
@@ -294,7 +374,7 @@ class PublicationLimitsIntegrationTest {
 
     private static List<RecordMetadata> send(int partition, List<AuditEvent> events) throws Exception {
         try (KafkaProducer<String, byte[]> producer = new KafkaProducer<>(
-                Map.of("bootstrap.servers", KAFKA.getBootstrapServers()), new StringSerializer(), new ByteArraySerializer())) {
+                Map.of("bootstrap.servers", KAFKA.getBootstrapServers(), "linger.ms", 100), new StringSerializer(), new ByteArraySerializer())) {
             var sends = events.stream().map(event -> producer.send(new ProducerRecord<>(RAW, partition, event.getCustomerId(),
                     AuditJson.mapper().writeValueAsBytes(event)))).toList();
             List<RecordMetadata> sent = new ArrayList<>();

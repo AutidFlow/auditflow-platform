@@ -271,7 +271,8 @@ counted, large requests get 503 and all others go on.
 A change of a rule can wait until alerting has recorded a batch, up to the 10 seconds of a statement. It keeps a connection
 for that time. So **each gateway** lets one change per customer and two of all customers wait like that, which is half of its look-ups.
 They take the places of look-ups there, so the other half and three more connections are always left for reads. The next change waits
-up to a second for its turn, without a connection. Every gateway counts these for itself, because they
+up to a second for its turn, without a connection. Alerting that [stands still](DATABASE.md#a-copy-that-stands-still) while
+it records can keep a rule for longer than those 10 seconds, but not for more than 15. The change then fails and can be repeated. Every gateway counts these for itself, because they
 can only use up its own pool.
 
 **A download ends after 10 minutes** (`audit.database.report-timeout`), however slowly it is read, and after 20 seconds in which
@@ -299,12 +300,14 @@ on [a damaged or disputed record](RECOVERY.md#damaged-records),
 [a replaced topic](PUBLICATION.md#a-recreated-raw-topic),
 [a lost log](PUBLICATION.md#a-raw-topic-that-lost-its-log) or
 [a batch that failed its check](PUBLICATION.md#a-batch-that-fails-its-check).
+While the last one is above zero, `auditflow.enrichment.publication.blocked` and `blocked.oldest` show what waits behind such a batch.
 Create one for `auditflow.enrichment.publication.held` too, because the consumer lag
 does not show a partition that [waits for publication](PUBLICATION.md#how-much-may-wait).
 
 Customers share raw partitions, so a backlog from one of them can delay the
 events of another. That includes a customer with [too many stored events that wait for
-publication](PUBLICATION.md#how-much-may-wait): its partition is not read any further. Customers
+publication](PUBLICATION.md#how-much-may-wait): its partition is not read any further. A customer whose stored evidence
+[failed its check](PUBLICATION.md#a-batch-that-fails-its-check) has much more room, but not without end. Customers
 on other partitions are not affected, and one customer can take at most a fifth of
 the room for waiting events by default. A customer whose events wait sees them as not stored yet in
 a report. That says something about the customer's own data only. The time

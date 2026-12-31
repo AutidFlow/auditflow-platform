@@ -66,12 +66,16 @@ public class TenantJdbc {
                    set_config('statement_timeout', ?, true),
                    set_config('idle_in_transaction_session_timeout', ?, true)""";
 
+    /** Alerting waits for a rule that is being changed, so a gateway that stands still must not keep it for long. */
+    private static final Duration IDLE_WRITE = Duration.ofSeconds(10);
+
     private final JdbcTemplate service;
     private final TransactionTemplate reading;
     private final TransactionTemplate writing;
     private final TransactionTemplate writingApart;
     private final String statementTimeoutMs;
     private final String idleTimeoutMs;
+    private final String idleWriteTimeoutMs;
 
     public TenantJdbc(JdbcTemplate service, PlatformTransactionManager transactions,
                       @Value("${audit.database.statement-timeout:10s}") Duration statementTimeout,
@@ -85,6 +89,7 @@ public class TenantJdbc {
         this.writingApart.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.statementTimeoutMs = Long.toString(statementTimeout.toMillis());
         this.idleTimeoutMs = Long.toString(idleTimeout.toMillis());
+        this.idleWriteTimeoutMs = Long.toString(Math.min(idleTimeout.toMillis(), IDLE_WRITE.toMillis()));
     }
 
     /** Runs {@code work} against this customer's rows, read-only and all of it on one snapshot. */
@@ -147,7 +152,8 @@ public class TenantJdbc {
                 place.whenTimeIsUp(() -> drop(service.getDataSource(), connection));
             }
             JdbcTemplate tenant = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
-            tenant.queryForObject(ENTER, (rs, i) -> true, customerId, statementTimeoutMs, idleTimeoutMs);
+            tenant.queryForObject(ENTER, (rs, i) -> true, customerId, statementTimeoutMs,
+                    transaction.isReadOnly() ? idleTimeoutMs : idleWriteTimeoutMs);
             if (place != null) {
                 place.claim(tenant);
             }
