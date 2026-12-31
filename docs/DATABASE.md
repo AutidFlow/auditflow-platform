@@ -331,15 +331,16 @@ these limits when they connect, and the database keeps them even if the service 
 | Enrichment or alerting while it sets a record aside | Whoever has its partition next | 15 seconds: `delivery-timeout` and 5 |
 | Alerting while it records alerts | Whoever has its partition next, and changes of the same rules | 10 seconds |
 | Alerting while it sends an alert | [That customer's other alerts](DELIVERY.md#fairness-between-customers) | 10 seconds for the lock, 27 in all |
-| Enrichment or alerting in the middle of sending a statement | As above | 15 seconds, if another copy is running |
+| Enrichment, alerting or the gateway in the middle of sending a statement | As above | 15 seconds, if another copy of the same service is running |
 | Enrichment during the retention purge | Every writer of events | 10 seconds after the statement that deletes a batch |
 | Gateway while it changes a rule | Other changes of this customer's rules, and alerting for the partition | 10 seconds |
 | Gateway with a large request | [One place](SECURITY.md#verification-and-incident-response) | 40 seconds |
 | Ingestion | Nobody. Each of its statements is a transaction of its own and gives up after a second at a lock. | |
 
-PostgreSQL has no limit for a copy that stops in the middle of sending a statement. So each copy of enrichment and
-alerting looks every five seconds for sessions of its own login that have been in that state for ten, and ends them. If there is
-only one copy, nobody does. Then only the changes of rules can wait for it.
+PostgreSQL has no limit for a copy that stops in the middle of sending a statement. So each copy of enrichment, alerting
+and the gateway looks every five seconds for sessions of its own login that have been in that state for ten, and ends them. If
+a service has only one copy, nobody does. Then others can wait until that copy goes on or its connection breaks:
+the alerts of a partition for a single gateway, and changes of rules for a single alerting or gateway.
 
 Kafka hands over the partitions of such a copy as if it had been killed, after 10 seconds for enrichment and 15 for alerting.
 Both times run side by side. An ended session has committed nothing. Its events were not acknowledged in Kafka either, so
@@ -348,6 +349,29 @@ the next reader gets them again. When the copy goes on, its next statement fails
 The functions for the owner, such as `accept_replaced_topic`, lock tables that all copies of intake or enrichment write.
 Run each as a statement of its own, as the runbooks show. Then the locks end with the statement, whatever becomes
 of the terminal. Inside a `BEGIN` they would last until the `COMMIT`, and the owner's sessions have no limit.
+
+## Long downloads and small tables
+
+A download reads one snapshot, and PostgreSQL keeps the older versions of all rows as long as somebody has a snapshot from before.
+That matters for the few rows that change with every batch. A download ends after
+[10 minutes](SECURITY.md#verification-and-incident-response), so they pile up for that long at most, also if several downloads overlap.
+Each of them has a snapshot of its own time.
+
+It was measured at 5,000 events per second, 40% of them from one customer, with 1,536 MB for the database and one report
+[held for 10 minutes](../docker/stress/README.md#hold-a-report) and without it:
+
+| Average or slowest customer | Without | With the report held |
+| --- | --- | --- |
+| Older versions of `audit_event_counts` | Up to 51,000 | 3.3 million |
+| Older versions of `alert_turns` / `intake_claims` / `intake_rates` | Under 1,500 | 60,000 / 12,500 / 6,000 |
+| `claim_intake`, average per call | 0.6 ms | At most 3.7 ms |
+| Counting the events of a batch, average per call | 17 ms | At most 74 ms |
+| Accepted, 95% of the slowest customer | 0.13 s | 0.35 s |
+| Searchable, 95% of the slowest customer | 0.83 s | 1.00 s |
+
+All limits held, also in a burst of 10,000 per second for 30 seconds eight minutes into the download.
+Two minutes after its end the times were as before. The tables keep the size that they reached
+and use the room again. With a longer `audit.database.report-timeout` more versions pile up, so measure that before you raise it.
 
 ## Connections
 

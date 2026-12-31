@@ -146,6 +146,8 @@ Rehearse a change to positions, coverage or set-aside records with
 Check counter triggers, retention deletes, role permissions and row policies
 together. The migration principal must be able to create and grant the tenant
 role. Keep credentials and service-wide permissions out of clients.
+A transaction that locks what others need must also end when its copy
+[stands still](docs/DATABASE.md#a-copy-that-stands-still).
 
 Customer conditions use the shared `Condition` parser and `RuleMatcher`.
 Preserve the read-only SpEL context, method allowlist, 512-character limit,

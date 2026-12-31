@@ -1,10 +1,12 @@
 package com.auditflow.gateway.data;
 
 import com.auditflow.gateway.DatabaseTest;
+import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.PGConnection;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataAccessException;
 import org.springframework.dao.QueryTimeoutException;
@@ -12,6 +14,8 @@ import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.sql.Connection;
+import java.sql.DriverManager;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -252,6 +256,31 @@ class TenantJdbcTest extends DatabaseTest {
         }
         assertThat(still.handle((done, lost) -> lost != null).get(10, TimeUnit.SECONDS)).as("its change is gone").isTrue();
         assertThat(jdbc.queryForObject("SELECT name FROM alert_rules WHERE rule_id = 'held'", String.class)).isEqualTo("Held");
+    }
+
+    /** PostgreSQL waits for the rest of a statement without any limit, so another copy has to end it. */
+    @Test
+    void aCopyThatStopsInTheMiddleOfAStatementReleasesWhatItHasLocked() throws Exception {
+        jdbc.execute("CREATE TABLE unfinished (id int); GRANT INSERT, SELECT ON unfinished TO gateway");
+        String url = ((HikariDataSource) serviceJdbc.getDataSource()).getJdbcUrl();
+        try (Connection still = DriverManager.getConnection(url, "gateway", "restricted")) {
+            still.setAutoCommit(false);
+            try (var statement = still.createStatement()) {
+                statement.execute("LOCK TABLE unfinished IN ROW EXCLUSIVE MODE");
+            }
+            // The server now waits for the rows, as it would for the rest of a statement
+            still.unwrap(PGConnection.class).getCopyAPI().copyIn("COPY unfinished FROM STDIN");
+            Instant start = Instant.now();
+            try {
+                jdbc.execute("SET lock_timeout = '30s'; ALTER TABLE unfinished ADD COLUMN free int");
+            } finally {
+                // The driver would wait for the end of the statement too
+                still.abort(Runnable::run);
+            }
+            assertThat(Duration.between(start, Instant.now())).isLessThan(Duration.ofSeconds(20));
+        } finally {
+            jdbc.execute("DROP TABLE unfinished");
+        }
     }
 
     /**
