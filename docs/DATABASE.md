@@ -345,8 +345,20 @@ Give the database enough memory for the events that are read often, which are us
 make room, and while events pour in, much of what it holds is not yet on the disk. It then writes that first, and
 every commit waits behind it, also those of intake.
 
-Keep an eye on the disk reads of the database
-during exports. If there are many while intake is slow, add memory before you raise `audit.database.heavy-requests`.
+Local runs show the difference. They had 5,000 events per second for two minutes, 40% of them from one customer,
+three copies of ingestion and two of every other service. In the second minute that customer may be at most 2,000 ms behind its schedule
+for 95% of its events. [Auditors](../docker/stress/README.md#let-auditors-work-during-the-load) exported,
+previewed and searched all the time.
+
+| Memory of the database | Auditors | Runs within the limit | Median | Highest |
+| --- | --- | --- | --- | --- |
+| 384 MB, as in the local Compose file | None | 4 of 4 | 4 ms | 5 ms |
+| 384 MB | At work | **8 of 10** | 382 ms | 2,464 ms |
+| 1.5 GB, with four `heavy-requests` | At work | 3 of 3 | 5 ms | 11 ms |
+
+**So 384 MB are not enough for this load while auditors work.** All other limits held in each of these runs. The results are from one
+PC and no promise for another database. If the database reads much from the disk during exports while
+intake is slow, add memory before you raise `audit.database.heavy-requests`.
 
 ## Local Docker
 

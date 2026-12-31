@@ -349,6 +349,8 @@ read lists, the statistics and summaries. As the console does, it asks once more
 The run fails if an ordinary list is refused or 95% of them take longer than 2 seconds, if the lines of a report
 disagree with its totals, or if an answer names another customer. `auditors.json` has the numbers.
 How often look-ups were refused is only reported. That depends on how many are under way at the same time.
+Such a run can miss the limit for the start of sending, because
+[the database has little memory](../../docs/DATABASE.md#memory) here. Repeat it before you compare two builds.
 
 ### Run several copies
 
