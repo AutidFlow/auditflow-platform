@@ -1,6 +1,7 @@
 // Turns the records of a measured run into waiting times for each customer and
 // a verdict. No I/O, so tests need no stack. All times are in milliseconds
 // since the load began, on the clock of the loader.
+import {checkAuditors} from './auditing.mjs';
 import {ALERT_QUEUES, EVENT_QUEUES, atStart, drained, peaks} from './backlog.mjs';
 import {scoreDelivery} from './delivered.mjs';
 import {claiming} from './claiming.mjs';
@@ -434,7 +435,9 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   if (settings.diagnose) notes.push('The diagnosis took part of the time of the database.');
   if (settings.auditors) {
     notes.push(`Auditors worked from second ${settings.auditors.fromSeconds} to second ${settings.auditors.toSeconds} of the load.`);
-    if (!auditors) unfit.push('The auditors did not finish');
+    const served = auditors ? checkAuditors(auditors, settings.copies.gateway) : {missed: [], unfit: ['The auditors did not finish']};
+    missed.push(...served.missed);
+    unfit.push(...served.unfit);
   }
   if (settings.heldReport) {
     if (held) notes.push(`A report was held for ${held.heldSeconds} s from second ${settings.heldReport.atSeconds} of the load.`);
@@ -468,7 +471,7 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
     worst: roster.reduce(slower),
     smallest: roster.reduce((a, b) => volume[b] <= volume[a] ? b : a),
     largest, judged: chosen.judged, losses: lost, unanswered: unanswered(run.batches, lost), retries: repeated,
-    notes, analyzed: refreshed, reader, ...settings.heldReport && {heldReport: held}, copies: shares,
+    notes, analyzed: refreshed, reader, auditors, ...settings.heldReport && {heldReport: held}, copies: shares,
     ...diagnosis && {publication: publication({...diagnosis, toLoader, workers: WORKERS_PER_COPY * settings.copies.enrichment}),
       claiming: claiming({...diagnosis, toLoader, copies: settings.copies.alerting})},
     customers, ...delivery && {delivery: delivery.result},

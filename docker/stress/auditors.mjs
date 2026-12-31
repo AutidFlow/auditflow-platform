@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {setTimeout as sleep} from 'node:timers/promises';
+import {KINDS, LIST_LIMIT_MS} from './auditing.mjs';
 import {balanced, explained, gateways, pool, watch} from './copies.mjs';
 import {exported} from './exported.mjs';
 import {heldProblem} from './held.mjs';
@@ -16,7 +17,6 @@ const BYTES_PER_SECOND = 2 * 1048576;
 // For a report that is held as long as the gateway allows. It needs about 100 MB for ten minutes. The gateway
 // gives up after 20 seconds without progress, and with less speed the buffers on the way take that long to have room again.
 const HELD_BYTES_PER_SECOND = 163840;
-const LIST_LIMIT_MS = 2000;
 // One searcher makes a request in this time, so that all of them stay below the limit for one address.
 const SEARCH_PAUSE_MS = 400;
 
@@ -62,7 +62,9 @@ if (process.argv[2] === 'tokens') {
     broken.push({kind, copy, from, to: Date.now()});
     return true;
   }
-  const result = {exports: 0, exportedEvents: 0, longestExportMs: 0, abandoned: 0, previews: 0, refused: {}, answered: {}, p95Ms: {}, slowestMs: {}};
+  // One number for each kind of request. A refused one counts each time, and in `stillRefused` once if its repeat was refused too.
+  const each = value => Object.fromEntries(Object.keys(KINDS).map(kind => [kind, value]));
+  const result = {exports: 0, exportedEvents: 0, longestExportMs: 0, abandoned: 0, answered: each(0), refused: each(0), stillRefused: each(0), p95Ms: each(null), slowestMs: each(null)};
   const times = {};
 
   // Like the console, it asks once more after a refusal.
@@ -87,8 +89,8 @@ if (process.argv[2] === 'tokens') {
         const {message} = JSON.parse(text);
         assert.match(message, /^too many large requests/, 'unexpected source of throttling');
         assert.notEqual(kind, 'list', 'an ordinary list was refused');
-        result.refused[kind] = (result.refused[kind] ?? 0) + 1;
-        if (attempt) return null;
+        result.refused[kind]++;
+        if (attempt) { result.stillRefused[kind]++; return null; }
         await sleep(1000 * Number(response.headers.get('retry-after')));
         continue;
       }
@@ -128,6 +130,7 @@ if (process.argv[2] === 'tokens') {
       if (gone) { report.cut(); result.abandoned++; await sleep(1000); continue; }
       result.exportedEvents += report.end();
       result.exports++;
+      (times.export ??= []).push(Date.now() - asked);
       result.longestExportMs = Math.max(result.longestExportMs, Date.now() - start);
       // Early in the load a report is tiny. Nobody asks for the next one at once, and the gateway limits an address.
       await sleep(Math.max(0, start + 1000 - Date.now()));
@@ -136,8 +139,7 @@ if (process.argv[2] === 'tokens') {
 
   async function previewer(customer) {
     while (Date.now() < end) {
-      const text = await ask(customer, 'preview', '/alert-rules/dry-run?' + window, {method: 'POST', body: '{}'});
-      if (text) result.previews++;
+      await ask(customer, 'preview', '/alert-rules/dry-run?' + window, {method: 'POST', body: '{}'});
       await sleep(1000);
     }
   }
@@ -164,12 +166,15 @@ if (process.argv[2] === 'tokens') {
     result.p95Ms[kind] = Math.round(percentile(all.map(ms => [ms, 1]), 0.95));
     result.slowestMs[kind] = Math.round(Math.max(...all));
   }
+  // A report that was given up was answered too, but its time says nothing.
+  result.answered.export = result.exports + result.abandoned;
   result.copies = turns.counts;
   // Requests without an answer, by kind. Only a copy that was out of service may explain them.
   result.broken = Object.fromEntries([...Map.groupBy(broken, b => b.kind)].map(([kind, all]) => [kind, all.length]));
   const unexplained = broken.filter(b => !explained(turns.changes, b));
+  result.unexplained = unexplained.length;
   console.log(JSON.stringify(result));
-  assert.ok(result.exports && result.abandoned && result.previews, 'expected exports and previews to go on');
+  // The score judges the numbers of each kind, see auditing.mjs. These end the run at once.
   assert.ok(turns.counts.every(n => n > 0), 'a gateway answered nothing');
   assert.deepEqual(unexplained, [], 'connections broke that no lost copy explains');
   assert.ok(result.p95Ms.list <= LIST_LIMIT_MS, 'ordinary lists were slow');

@@ -232,7 +232,22 @@ function* cases(run) {
   yield unfit('reader', 'the live reader did not finish', /live reader did not finish/, put => put(input, 'reader', null));
   yield unfit('reader', 'the live reader ran too long', /ran \d+ s into the scored time/, put => put(input.reader, 'toMs', s.warmupSeconds * 1000 + 5001));
   yield unfit('reader', 'the live reader asked for nothing', /live reader asked for nothing/, put => put(input.reader, 'requests', 0));
-  if (s.auditors) yield unfit('auditors', 'the auditors did not finish', /auditors did not finish/, put => put(input, 'auditors', null));
+  if (s.auditors) {
+    const {auditors} = input;
+    yield unfit('auditors', 'the auditors did not finish', /auditors did not finish/, put => put(input, 'auditors', null));
+    for (const kind of Object.keys(auditors.answered)) {
+      const answers = (yes, no) => put => { put(auditors.answered, kind, yes); put(auditors.stillRefused, kind, no); };
+      yield unfit('auditors', `the auditors got no answer of the kind ${kind}`, /^Auditors got no answer to any of their /, answers(0, 0));
+      for (const [what, yes] of [['every', 0], ['most of the', 41]]) {
+        yield {group: 'auditors', name: `${what} ${kind} stayed refused`, change: answers(yes, 42), verdict: 'missed', reason: new RegExp(`^Auditors: 42 of ${yes + 42} .* were refused again after their one repeat$`)};
+      }
+    }
+    yield {group: 'auditors', name: 'ordinary lists were slow', change: put => put(auditors.p95Ms, 'list', 2001), verdict: 'missed', reason: /^Auditors: 95% of the ordinary lists within 2001 ms, limit 2000 ms$/};
+    yield unfit('auditors', 'no report was read to its end', /No auditor read a report to its end/, put => put(auditors, 'exports', 0));
+    yield unfit('auditors', 'no report was given up', /No auditor gave up a report/, put => put(auditors, 'abandoned', 0));
+    yield unfit('auditors', 'a gateway answered no auditor', /A gateway answered nothing to the auditors/, put => put(auditors.copies, 0, 0));
+    yield unfit('auditors', 'a connection of an auditor broke', /connections of the auditors broke/, put => put(auditors, 'unexplained', 1));
+  }
   for (let copy = 0; copy < s.copies.intake; copy++) {
     const name = `Copy ${copy + 1} of intake`, others = b => (b.copy + 1) % s.copies.intake;
     yield unfit('intake', `${name} answered nothing`, new RegExp(`${name} answered nothing`), put => { for (const b of input.run.batches) if (b.copy === copy) put(b, 'answered', b.answered.with(copy, 0)); });
@@ -273,6 +288,8 @@ const FIELDS = [
   ['unanswered.**', 'the final checks allow repeated records only for these'],
   ['retries.fromMs', SETTING], ['retries.customers.*.{steady,burst,afterBurst}.{repeatedPercent,slowestMs}', ['repeated']], ['retries.customers.*.*.batches', ['roster']],
   ['reader.{toMs,requests}', ['reader']], ['reader.{fromMs,retries}', REPORTED], ['reader.byGateway.*', ['gateway']],
+  ['auditors', 'nothing was planned'], ['auditors.{answered,stillRefused}.*', ['auditors']], ['auditors.p95Ms.list', ['auditors']], ['auditors.{exports,abandoned,unexplained}', ['auditors']], ['auditors.copies.*', ['auditors']],
+  ['auditors.{refused,p95Ms,slowestMs}.*', REPORTED], ['auditors.{exportedEvents,longestExportMs,broken}', REPORTED],
   ['copies.intake.*.{firstSentPercent,answered,refused,acceptedEvents,acceptedPercent}', ['intake']], ['copies.intake.*.tried', REPORTED], ['copies.gateway.*.{answered,percent}', ['gateway']],
   ['customers.*.events', ['unfinished', 'roster']], ['customers.*.refusals', REPORTED], ['customers.*.longestRefusals', REPORTED], ['customers.*.mostAttempts', ['repeated']],
   ['customers.*.atStart.**', REPORTED],
@@ -384,7 +401,7 @@ const HARMLESS = Object.entries({
   'lookups.*.asked.*.*': 'only explains a broken look-up', 'lookups.*.{lastMissing,found}': 'one look-up can find its event at once or give up. The cases above break all of them, and one that takes too long',
   'losses.*.askedAt': 'the time at which the copy ended is used instead', 'run.service.*': 'a lost copy that never left the balancer is found, see above',
   'clocks.{before,after}.at': REPORTED, 'machine.disk.*': REPORTED, 'machine.samples.*.disk.*': REPORTED, 'reader.retries': REPORTED,
-  'auditors.**': 'auditors.mjs judges its own numbers', '{auditors,analyzed,held,aside}': 'nothing was planned or set aside', 'project': 'without it every container counts as another one', 'stats': 'the cases above break it'
+  'auditors.{exportedEvents,longestExportMs,broken}': REPORTED, 'auditors.{refused,slowestMs}.*': REPORTED, '{auditors,analyzed,held,aside}': 'nothing was planned or set aside', 'project': 'without it every container counts as another one', 'stats': 'the cases above break it'
 });
 
 test('no value of the records can be null, missing or not a number in a run that passes', () => {

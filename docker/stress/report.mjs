@@ -1,6 +1,7 @@
 // Scores a measured run inside the loader and prints a summary. The full
 // result stays in /tmp/result.json until the runner copies it. Tests give another folder.
 import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+import {KINDS} from './auditing.mjs';
 import {describe} from './compare.mjs';
 import {reliable} from './delivery.mjs';
 import {lossName} from './losses.mjs';
@@ -140,11 +141,19 @@ for (const [queue, w] of Object.entries(result.drain.queues)) {
 if (d && Object.values(d.customers).some(c => !reliable(c.receiver))) {
   console.log('  undelivered leaves out customers with a slow, refusing, failing or hanging receiver.');
 }
-const {copies, reader, publication: q, claiming: a} = result;
+const {copies, reader, auditors, publication: q, claiming: a} = result;
 copies.intake.forEach((c, i) => console.log(`Intake copy ${i + 1}: ${c.firstSentPercent}% of the scored events first, ` +
   `${c.answered} of ${c.tried} attempts answered, ${c.refused} refused, ${c.acceptedEvents} events accepted, ${c.acceptedPercent}%.`));
 copies.gateway.forEach((c, i) => console.log(`Gateway copy ${i + 1}: ${c.answered} useful answers to the live reader and the look-ups, ${c.percent}%.`));
 console.log(reader ? `Live reader from ${seconds(reader.fromMs)} to ${seconds(reader.toMs)} s, ${reader.requests} requests.` : 'No live reader.');
+if (auditors) {
+  console.log('Auditors during the load. Only the time of ordinary lists has a limit.');
+  console.log('                          answered  refused  refused again  95% in s');
+  for (const [kind, name] of Object.entries(KINDS)) {
+    console.log(`  ${name.padEnd(23)}`, String(auditors.answered?.[kind]).padStart(8), String(auditors.refused?.[kind]).padStart(8),
+      String(auditors.stillRefused?.[kind]).padStart(14), (Number.isFinite(auditors.p95Ms?.[kind]) ? seconds(auditors.p95Ms[kind]) : 'none').padStart(9));
+  }
+}
 if (q) {
   console.log('\nPublication queue');
   for (const [name, part] of [['With a backlog', q.split.backlog], ['Without a backlog', q.split.noBacklog]]) {

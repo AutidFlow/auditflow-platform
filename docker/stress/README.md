@@ -310,7 +310,7 @@ RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --m
 ```
 
 The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
-[score.test.mjs](score.test.mjs), [refusal.test.mjs](refusal.test.mjs),
+[score.test.mjs](score.test.mjs), [auditing.test.mjs](auditing.test.mjs), [refusal.test.mjs](refusal.test.mjs),
 [clock.test.mjs](clock.test.mjs), [drift.test.mjs](drift.test.mjs), [lookups.test.mjs](lookups.test.mjs),
 [backlog.test.mjs](backlog.test.mjs), [exported.test.mjs](exported.test.mjs), [disk.test.mjs](disk.test.mjs), [held.test.mjs](held.test.mjs), [delivery.test.mjs](delivery.test.mjs),
 [delivered.test.mjs](delivered.test.mjs), [receiver.test.mjs](receiver.test.mjs),
@@ -375,10 +375,22 @@ A client with an address of its own works for all customers from second 5 of the
 again, and one of them always gives up on the way. Four preview a rule. The others search, and
 read lists, the statistics and summaries. As the console does, it asks once more after a 429.
 
+The score has these conditions, and [auditing.mjs](auditing.mjs) decides them:
+
+- Searches, statistics, summaries, ordinary lists, previews and exports each need at least one answer, or the run is unfit.
+  It is also unfit if no report was read to its end or none was given up, or if a gateway answered no auditor.
+- If more than half of the requests of a kind were still refused after their one repeat, the limits count as missed. This is a
+  working value that nobody has agreed to yet.
+
+The summary has a line for each kind with the requests that were answered, the refusals, the requests that were still refused
+after the repeat, and the 95% time. It counts from the attempt that was answered. For an export it covers
+only reports that were read to their end, and most of it is the slow line. **Only the time of ordinary lists has a limit. The times
+of all other kinds are reported and not judged**, because no limit for them was agreed.
+
 The run fails if an ordinary list is refused or 95% of them take longer than 2 seconds, if the lines of a report
 disagree with its totals, or if an answer names another customer. That includes every line of a report, also in the part
 that was read of one that was given up. `auditors.json` has the numbers.
-How often look-ups were refused is only reported. That depends on how many are under way at the same time.
+How often a request was refused at first is only reported. That depends on how many are under way at the same time.
 Such a run can miss the limit for the start of sending, because
 [the database has little memory](../../docs/DATABASE.md#memory) here. Repeat it before you compare two builds.
 
@@ -755,15 +767,17 @@ ships with. `bash docker/stress/collector-settings.test.sh` checks both without 
 The exit codes are those of a measured run. 3 means that the collector fell
 behind in the scored time or did not catch up after its restart, that rows were
 left at the drain deadline, or that the scored rows took longer than
-`SEARCH_LIMIT_MS` from acceptance to search. A failed check is 1 and comes first.
+`SEARCH_LIMIT_MS` from acceptance to search. With `QUALIFICATION=1` that limit
+also holds for the rows from just before the stop, during it and after the restart. A failed check is 1 and comes first.
 
 - **Times** start at the time of the source row. **Accepted** ends when intake
   has answered with success, as the TLS endpoint in front of it sees it.
   **Searchable** ends when the event is committed, as in a measured run. Look-ups
   through the gateway must agree with the commit times.
 - The limit for search counts from acceptance and not from the source row, because
-  the pause of the collector alone can take longer. The times of the rows after
-  the scored time are reported and have no limit except the drain deadline.
+  the pause of the collector alone can take longer. Without `QUALIFICATION=1` the times of the
+  rows after the scored time are reported and have no limit except the drain deadline.
+  A qualification judges them too, as the last point of this list says.
 - A **cycle** is what the collector does between two pauses. It reads up to 20
   pages. If rows are left then, it has fallen behind. The report lists the
   cycles with their length, pages and rows. The rate that was measured comes from
