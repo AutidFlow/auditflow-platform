@@ -12,17 +12,19 @@ function number(env, name, fallback, min, max) {
 }
 
 // What was agreed for the collector, and the settings that it ships with. A qualification cannot be run with anything else.
-const AGREED = {SEARCH_LIMIT_MS: 10000, CLOCK_LIMIT_MS: 250, LATE_LIMIT_MS: 1000, OTHER_CPU_LIMIT_PERCENT: 10, COLLECTOR_POLL_MS: 15000, COLLECTOR_BATCH_SIZE: 500};
+const AGREED = {SEARCH_LIMIT_MS: 10000, CLOCK_LIMIT_MS: 250, LATE_LIMIT_MS: 1000, OTHER_CPU_LIMIT_PERCENT: 10, COLLECTOR_POLL_MS: 15000, COLLECTOR_BATCH_SIZE: 500,
+  // Without these it proves no stop, no catching up or no refused rows, or waits longer than every queue may take.
+  STOP_SECONDS: 30, CATCH_UP_SECONDS: 60, REFUSED_ROWS: 5, DRAIN_SECONDS: 300};
 
 export function settings(env) {
   const s = {
     rate: number(env, 'RATE', 300, 1, 5000),
     warmupSeconds: number(env, 'WARMUP_SECONDS', 30, 0, 3600),
     steadySeconds: number(env, 'MEASURE_SECONDS', 60, 10, 86400),
-    stopSeconds: number(env, 'STOP_SECONDS', 30, 0, 3600),
-    afterSeconds: number(env, 'CATCH_UP_SECONDS', 60, 0, 3600),
-    drainSeconds: number(env, 'DRAIN_SECONDS', 300, 1, 7200),
-    refusedRows: number(env, 'REFUSED_ROWS', 5, 0, 100),
+    stopSeconds: number(env, 'STOP_SECONDS', AGREED.STOP_SECONDS, 0, 3600),
+    afterSeconds: number(env, 'CATCH_UP_SECONDS', AGREED.CATCH_UP_SECONDS, 0, 3600),
+    drainSeconds: number(env, 'DRAIN_SECONDS', AGREED.DRAIN_SECONDS, 1, 7200),
+    refusedRows: number(env, 'REFUSED_ROWS', AGREED.REFUSED_ROWS, 0, 100),
     historyRows: number(env, 'HISTORY_ROWS', 0, 0, 1000000),
     pollMs: number(env, 'COLLECTOR_POLL_MS', AGREED.COLLECTOR_POLL_MS, 1000, 600000),
     pageRows: number(env, 'COLLECTOR_BATCH_SIZE', AGREED.COLLECTOR_BATCH_SIZE, 1, 10000),

@@ -371,7 +371,13 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const late = sum(scored.filter(b => b.ownDelay > limits.ownDelayMs).map(b => b.count));
   const scoredEvents = sum(scored.map(b => b.count));
   if (late > OWN_DELAY_SHARE * scoredEvents) unfit.push(`The loader itself sent ${late} of ${scoredEvents} events too late`);
-  for (const customer of roster) if (!customers[customer].steady) unfit.push(`${customer} sent nothing in the scored time`);
+  for (const customer of roster) {
+    if (!customers[customer].steady) unfit.push(`${customer} sent nothing in the scored time`);
+    // A check that saw nothing must not look like one that was passed.
+    else if (rules.qualification && !repeated.customers[customer]?.steady) {
+      unfit.push(`No batch of ${customer} counts for repeated attempts, which begin after ${repeated.fromMs / 1000} s`);
+    }
+  }
 
   const window = [settings.warmupSeconds * 1000, run.endMs];
   const usage = hardware(stats, project, run.startedAtMs + window[0], run.startedAtMs + window[1]);

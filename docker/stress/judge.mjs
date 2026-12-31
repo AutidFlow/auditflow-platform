@@ -2,12 +2,11 @@
 // stack. Times are in milliseconds since the load began.
 import {affected, lossName, lossRule} from './losses.mjs';
 import {highest, round, sum} from './percentiles.mjs';
-import {FIRST_MINUTE_MS} from './schedule.mjs';
+import {FIRST_MINUTE_MS, RETRIES_FROM_MS} from './schedule.mjs';
 
 // Until its queue is empty after a burst, the largest customer may be this far behind its schedule.
 const BURST_BEHIND_MS = 30000;
-// Repeated attempts count from here on. The percentages and the last value are working values that nobody has agreed to yet.
-const RETRIES_FROM_MS = 120000;
+// The limits for repeated attempts. All three are working values that nobody has agreed to yet.
 const RETRY_PERCENT = {steady: 1, burst: 5};
 const LAST_ACCEPT_MS = 10000;
 

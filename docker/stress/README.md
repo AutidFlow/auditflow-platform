@@ -161,7 +161,7 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `LOSS_RULE` | strict | Which limits hold while a copy is lost: `strict` or `relaxed`, see [below](#lose-a-copy) |
 | `DATABASE_MEMORY_MB` | 384 | Memory of the database container, 384 or 1536. See [what it changes](../../docs/DATABASE.md#memory). |
 | `CUSTOMER_RATE_LIMIT`, `CUSTOMER_BURST` | 6000, 20000 | Events per second that intake allows one customer, and how many at once |
-| `QUALIFICATION` | 0 | 1 also judges the burst, the first alerts and repeated attempts, and refuses other limits than the agreed ones, see [below](#qualify-a-build) |
+| `QUALIFICATION` | 0 | 1 also judges the burst, the first alerts and repeated attempts, and refuses other limits than the agreed ones and settings that would take a check away, see [below](#qualify-a-build) |
 | `LIVE_READER` | warmup | When the live reader runs: `off`, `warmup` or `scored`. It takes the whole warm-up or the whole scored time. |
 | `AUDITORS` | 0 | 1 lets [auditors](auditors.mjs) work during the load, see [below](#let-auditors-work-during-the-load) |
 | `HOLD_REPORT` | 0 | The second of the load at which one slow download begins, at least 65 before its end, see [below](#hold-a-report). 0 for none. |
@@ -547,7 +547,8 @@ Every configuration runs once before any runs again, so that a slow change of th
 machine affects all of them. Each run has its own folder with `run.log`,
 `exit` and its results. Run the same command again to continue an interrupted series.
 Runs that have finished are kept, and an interrupted one starts over. The series stops when less than
-`MIN_FREE_GB` (25) are free. Settings in the environment apply to every line that does not set them.
+`MIN_FREE_GB` (25) are free. Settings in the environment apply to every line that does not set them,
+except to [a qualification](#qualify-a-build), which refuses them.
 Only the settings in the tables for measured runs and alert delivery are accepted, except `RESULTS`.
 A line with `COLLECTOR=1` is a [run of the collector](#measure-the-enrolled-mysql-collector) and takes the settings in the table there.
 Each run keeps its settings in `settings`. If they changed since a finished run, the series
@@ -591,8 +592,12 @@ only if every run of every configuration has met its limits, the collector inclu
 and the output [answers for both](#lose-a-copy), so one series is enough for either. The memory needs a series for each value.
 Neither rule applies to the collector. Its stack has one copy of each service, 384 MB for the database and the limits that intake ships with.
 
-The runs use `QUALIFICATION=1`. With it a run accepts no other limits than the agreed ones and needs alert delivery without a cooldown, so
-a setting that was left in the shell cannot relax the result. It also adds limits that a run otherwise only reports:
+The runs use `QUALIFICATION=1`. For a line with it `series.sh` takes only `LOSS_RULE` and `DATABASE_MEMORY_MB` from the environment.
+Any other setting that is still in the shell and not in the line ends the series before its first run, so
+it cannot relax the result. The run itself accepts no other limits than the agreed ones and needs alert delivery without a cooldown.
+It also refuses what would take a check away: another drain deadline, another time for which a copy is lost,
+no live reader, refreshed statistics, or a load that ends before repeated attempts count. The table names faulty
+receivers beside the rules, because their alerts are not judged. `QUALIFICATION=1` adds limits that a run otherwise only reports:
 
 - **The burst and the time after it** have the same limits as the steady load. Until its queue is empty, the largest
   customer may be 30 seconds behind the schedule.
@@ -600,6 +605,7 @@ a setting that was left in the shell cannot relax the result. It also adds limit
 - **Repeated attempts** count from two minutes after the start, apart from losses. In steady load a customer may need 1% more
   attempts than it has batches, in the burst and after it 5%. No batch may be accepted later than 10 seconds after its first
   attempt. These are working values, and a miss says so. A small customer has few batches, so a single refusal can be more than 1%.
+  A run is unfit if a customer has no batch that counts.
 
 Acceptance, search and the start of sending in the first minutes are reported and not judged.
 
@@ -721,7 +727,7 @@ on, starts it again and lets it catch up. Then it waits for the rows that are le
 | `COLLECTOR_POLL_MS`, `COLLECTOR_BATCH_SIZE` | 15000, 500 | The settings `agent.poll-ms` and `agent.batch-size`. The defaults are what the agent ships with. |
 | `SEARCH_LIMIT_MS` | 10000 | Limit for the time from acceptance to search, for 95% of the scored rows |
 | `CLOCK_LIMIT_MS`, `LATE_LIMIT_MS`, `OTHER_CPU_LIMIT_PERCENT` | 250, 1000, 10 | When a run is unfit to score |
-| `QUALIFICATION` | 0 | 1 refuses other limits and other settings of the collector than the defaults. The rate is still yours to set. |
+| `QUALIFICATION` | 0 | 1 refuses other limits, other settings of the collector, and another stop, load after it, drain deadline or number of refused rows than the defaults. The rate is still yours to set. |
 | `RESULTS` | `target/stress/<project>` | Folder for the full result and the records behind it |
 
 The agreed rate is 250 rows per second. [The qualification of a build](#qualify-a-build) includes it, and

@@ -36,6 +36,10 @@ test('a qualification takes the agreed limits and the settings of the product', 
   assert.equal(settings({RATE: '250', QUALIFICATION: '1', SEARCH_LIMIT_MS: '10000'}).qualification, true);
   assert.throws(() => settings({QUALIFICATION: '1', SEARCH_LIMIT_MS: '20000'}), /QUALIFICATION=1 needs SEARCH_LIMIT_MS=10000$/);
   assert.throws(() => settings({QUALIFICATION: '1', COLLECTOR_POLL_MS: '5000', LATE_LIMIT_MS: '2000'}), /needs LATE_LIMIT_MS=1000 and COLLECTOR_POLL_MS=15000/);
+  // Without these the run proves no stop, no catching up or no refused rows.
+  for (const [name, value, agreed] of [['STOP_SECONDS', '0', 30], ['CATCH_UP_SECONDS', '0', 60], ['REFUSED_ROWS', '0', 5], ['DRAIN_SECONDS', '3600', 300]]) {
+    assert.throws(() => settings({QUALIFICATION: '1', [name]: value}), {message: `QUALIFICATION=1 needs ${name}=${agreed}`});
+  }
 });
 
 test('settings that cannot answer the question are refused', () => {

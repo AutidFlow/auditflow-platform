@@ -585,6 +585,19 @@ test('a look-up that a lost copy of the gateway broke off is not slow', () => {
   assert.equal(gateway(({lookups}) => { lookups[1].asked[0][3] = 0; }).lookups.tooSlow, 1);
 });
 
+test('a qualification in which no batch counts for repeated attempts is unfit', () => {
+  const qualify = ({settings}) => { settings.rules.qualification = true; };
+  const reason = customer => `No batch of ${customer} counts for repeated attempts, which begin after 120 s`;
+  assert.deepEqual(fixture(qualify).unfit, [reason('load-01'), reason('load-02')]);
+  // The load goes on for longer, but not that of one customer.
+  assert.deepEqual(withLoss(input => {
+    qualify(input);
+    for (const b of input.run.batches) if (b.customer === 'load-02') b.due = Math.min(b.due, 119000);
+  }).unfit.filter(text => /repeated/.test(text)), [reason('load-02')]);
+  assert.ok(!withLoss(qualify).unfit.some(text => /repeated/.test(text)));
+  assert.deepEqual(fixture().unfit, []);
+});
+
 test('only a qualification judges the burst', () => {
   const late = ({run}) => { for (const b of run.batches) if (b.phase === 'burst' && b.customer === 'load-02') b.accepted = b.attempted + 2500; };
   assert.equal(withBurst(late).verdict, 'pass');

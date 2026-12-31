@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import {settings as collectorSettings} from './collector-plan.mjs';
+import {retries} from './judge.mjs';
+import {LOSS_MS} from './losses.mjs';
 import {copyFor, plan, settings} from './schedule.mjs';
 
 const sends = (p, customer) => [...p.sends(customer)];
@@ -156,13 +158,68 @@ test('a qualification refuses limits that were not agreed', () => {
   assert.doesNotThrow(() => settings({...env, SEARCH_LIMIT_MS: '10000', EMPTY_LIMIT_SECONDS: '300', COOLDOWN_SECONDS: '0'}));
   for (const [name, value, agreed] of [['ACCEPT_LIMIT_MS', '3000', 2000], ['SCHEDULE_LIMIT_MS', '3000', 2000], ['SEARCH_LIMIT_MS', '20000', 10000],
     ['EMPTY_LIMIT_SECONDS', '600', 300], ['DELIVERY_LIMIT_MS', '60000', 30000], ['CLOCK_LIMIT_MS', '1000', 250], ['OWN_DELAY_LIMIT_MS', '1000', 250],
-    ['OTHER_CPU_LIMIT_PERCENT', '90', 10], ['DELIVERY', '0', 1], ['COOLDOWN_SECONDS', '60', 0]]) {
+    ['OTHER_CPU_LIMIT_PERCENT', '90', 10], ['DELIVERY', '0', 1], ['COOLDOWN_SECONDS', '60', 0],
+    ['DRAIN_SECONDS', '3600', 300], ['LOST_SECONDS', '5', 30]]) {
     assert.throws(() => settings({...env, [name]: value}), {message: `QUALIFICATION=1 needs ${name}=${agreed}`}, name);
     // Without it a run may ask another question.
     assert.doesNotThrow(() => settings({...env, QUALIFICATION: '0', [name]: value}), name);
   }
   assert.throws(() => settings({QUALIFICATION: '1'}), /needs DELIVERY=1/);
 });
+
+test('a qualification refuses what would take one of its checks away', () => {
+  const env = {QUALIFICATION: '1', DELIVERY: '1', MEASURE_SECONDS: '61'};
+  assert.doesNotThrow(() => settings({...env, LIVE_READER: 'scored'}));
+  assert.throws(() => settings({...env, LIVE_READER: 'off'}), {message: 'QUALIFICATION=1 needs a live reader'});
+  assert.throws(() => settings({...env, ANALYZE_AT: '0'}), {message: 'QUALIFICATION=1 needs the statistics as they are, without ANALYZE_AT'});
+  // The default durations end the load before the first batch in which repeated attempts count.
+  for (const time of [{MEASURE_SECONDS: ''}, {WARMUP_SECONDS: '30', MEASURE_SECONDS: '90', BURST_RATE: '2000', BURST_SECONDS: '10'}]) {
+    assert.throws(() => settings({...env, ...time}), {message: 'QUALIFICATION=1 needs more than 120 seconds of warm-up and scored time together'});
+  }
+});
+
+// Every setting that series.sh knows, with a value that a qualification has to refuse or the reason why any value may stand.
+const load = 'the load, which decides nothing about the checks', harder = 'only makes the run harder', named = 'the table names it';
+const SETTINGS = {
+  measured: {
+    check: settings, base: {QUALIFICATION: '1', DELIVERY: '1', MEASURE_SECONDS: '120'},
+    refused: {ACCEPT_LIMIT_MS: '3000', SCHEDULE_LIMIT_MS: '3000', SEARCH_LIMIT_MS: '20000', EMPTY_LIMIT_SECONDS: '600', DELIVERY_LIMIT_MS: '60000',
+      CLOCK_LIMIT_MS: '1000', OWN_DELAY_LIMIT_MS: '1000', OTHER_CPU_LIMIT_PERCENT: '90', DRAIN_SECONDS: '3600', DELIVERY: '0', COOLDOWN_SECONDS: '60',
+      LIVE_READER: 'off', ANALYZE_AT: '20', LOST_SECONDS: '5', WARMUP_SECONDS: '0', MEASURE_SECONDS: '60'},
+    allowed: {QUALIFICATION: 'decides that the others are refused', LOSS_RULE: named, DATABASE_MEMORY_MB: named, CUSTOMER_RATE_LIMIT: named, CUSTOMER_BURST: named,
+      RECEIVERS: named, RECEIVER_SLOW_MS: 'only for receivers that the table names', RECEIVER_RETRY_AFTER_SECONDS: 'only for receivers that the table names',
+      TENANTS: load, RATE: load, BATCH: load, LARGEST_PERCENT: load, BURST_RATE: load, BURST_SECONDS: load, AFTER_BURST_SECONDS: load,
+      INTAKE_COPIES: load, ENRICHMENT_COPIES: load, ALERTING_COPIES: load, GATEWAY_COPIES: load,
+      AUDITORS: harder, HOLD_REPORT: harder, LOSE: harder, DIAGNOSE: harder, ANALYZE_TABLES: 'refused without ANALYZE_AT',
+      PAUSE_STAGE: 'such a run cannot pass', PAUSE_AT: 'such a run cannot pass', PAUSE_SECONDS: 'such a run cannot pass'},
+    // With these every setting is read.
+    all: {QUALIFICATION: '0', DELIVERY: '1', BURST_RATE: '2000', BURST_SECONDS: '10', LARGEST_PERCENT: '40', ANALYZE_AT: '1', PAUSE_STAGE: 'storage'}
+  },
+  collector: {
+    check: collectorSettings, base: {QUALIFICATION: '1'},
+    refused: {SEARCH_LIMIT_MS: '20000', CLOCK_LIMIT_MS: '1000', LATE_LIMIT_MS: '2000', OTHER_CPU_LIMIT_PERCENT: '90', COLLECTOR_POLL_MS: '5000', COLLECTOR_BATCH_SIZE: '1000',
+      STOP_SECONDS: '0', CATCH_UP_SECONDS: '0', REFUSED_ROWS: '0', DRAIN_SECONDS: '3600'},
+    allowed: {QUALIFICATION: 'decides that the others are refused', RATE: named, WARMUP_SECONDS: load, MEASURE_SECONDS: load, HISTORY_ROWS: harder},
+    all: {}
+  }
+};
+for (const [kind, {check, base, refused, allowed, all}] of Object.entries(SETTINGS)) {
+  test(`every setting of a ${kind} run is refused in a qualification if it can take a check away`, () => {
+    const [, names] = new RegExp(`^${kind}=\\(([^)]*)\\)`, 'm').exec(readFileSync(new URL('series.sh', import.meta.url), 'utf8'));
+    // This one chooses the runner, which does not pass it on.
+    const known = names.trim().split(/\s+/).filter(name => name !== 'COLLECTOR').sort();
+    assert.deepEqual([...Object.keys(refused), ...Object.keys(allowed)].sort(), known, 'a setting is not listed here');
+    // One that series.sh does not know would come from the shell without a word.
+    const read = new Set();
+    check(new Proxy(all, {get: (env, name) => { read.add(name); return env[name]; }}));
+    assert.deepEqual([...read].sort(), known, 'series.sh knows other settings than the plan');
+    assert.doesNotThrow(() => check(base));
+    for (const [name, value] of Object.entries(refused)) {
+      assert.throws(() => check({...base, [name]: value}), /^Error: QUALIFICATION=1 needs /, name);
+      assert.doesNotThrow(() => check({...base, QUALIFICATION: '0', [name]: value}), name);
+    }
+  });
+}
 
 test('auditors work until the end of a burst, and shortly before the end of the load at the latest', () => {
   assert.equal(settings({}).auditors, null);
@@ -212,6 +269,12 @@ test('the list for a qualification has the agreed load and leaves the open rules
     assert.deepEqual(s.copies, {intake: 3, enrichment: 2, alerting: 2, gateway: 2}, name);
     // Part of the scored time comes after the two minutes from which repeated attempts count.
     assert.ok(p.steadyEndMs > 120000, name);
+    // Each customer has a batch there that no planned loss affects.
+    const batches = Array.from({length: s.customers}, (_, customer) => ordinary(p, customer)
+      .map(b => ({...b, customer, phase: p.phase(b.due), attempts: 1, attempted: b.due, accepted: b.due, confirmed: b.due}))).flat();
+    const lost = s.losses.planned.map(({atSeconds}) => ({fromMs: atSeconds * 1000, toMs: atSeconds * 1000 + LOSS_MS}));
+    const counted = retries(batches, lost).customers;
+    assert.equal(Object.values(counted).filter(c => c.steady).length, s.customers, name);
   }
   const {burstRate, burstSeconds} = settings(runs.get('agreed'));
   assert.deepEqual([burstRate, burstSeconds], [10000, 30]);

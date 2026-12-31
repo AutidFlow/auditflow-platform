@@ -175,9 +175,14 @@ alert until the attempt is over, so a receiver that fails causes short peaks. If
 as the database owner:
 
 ```sql
-SELECT customer_id, count(*), min(triggered_at) FROM alert_history
- WHERE delivery = 'PENDING' AND next_attempt_at <= now() GROUP BY 1 ORDER BY 3 LIMIT 20;
+SELECT h.customer_id, count(*), min(h.triggered_at)
+  FROM alert_history h JOIN alert_turns t ON t.customer_id = h.customer_id
+ WHERE h.delivery = 'PENDING' AND h.evidence_sha256 IS NOT NULL AND h.customer_id <> ''
+   AND (h.alert_id = t.alert_id OR h.next_attempt_at <= now() AND (t.alert_id IS NOT NULL OR t.free_at <= now()))
+ GROUP BY 1 ORDER BY 3 LIMIT 20;
 ```
+
+It counts the same alerts as the gauge: also the one that is on its way, and none of a receiver that asked us to wait.
 
 A few customers mean receivers that hang or answer slowly, and [only they wait](#fairness-between-customers). Many mean that
 the service itself is behind. The gauge begins when an alert is recorded. What waits before that shows up in the

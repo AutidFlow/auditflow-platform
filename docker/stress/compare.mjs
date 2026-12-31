@@ -34,7 +34,22 @@ export const describe = rules => rules ? `loss ${rules.loss}, database ${rules.d
 
 const describeCollector = s => `${s.rate} rows/s, 95% searchable within ${s.limits.searchMs / 1000} s of acceptance, pages of ${s.pageRows} rows every ${s.pollMs / 1000} s, ` +
   (s.qualification ? 'all agreed limits' : 'limits as set');
-const rulesOf = r => r.tool === 'collector' ? describeCollector(r.settings) : describe(r.rules);
+
+// Only the alerts of healthy receivers are judged, so the others stand beside the rules. One customer is unapproved in every run.
+function faulty(receivers) {
+  const runs = [];
+  for (const [customer, kind] of Object.entries(receivers).filter(([, kind]) => kind !== 'unapproved').sort(([a], [b]) => a.localeCompare(b, 'en', {numeric: true}))) {
+    const last = runs.at(-1), n = Number(customer.replace(/^\D+/, ''));
+    if (last?.kind === kind && last.n === n - 1) Object.assign(last, {to: customer, n});
+    else runs.push({kind, from: customer, to: customer, n});
+  }
+  return runs.map(({kind, from, to}) => `${from === to ? from : `${from} to ${to}`} (${kind})`).join(', ');
+}
+function rulesOf(r) {
+  if (r.tool === 'collector') return describeCollector(r.settings);
+  const notJudged = faulty(r.settings.delivery?.receivers ?? {});
+  return describe(r.rules) + (notJudged && `, but alerts not judged for ${notJudged}`);
+}
 
 function collectorFigures({phases: {steady}, most, catchUp, capacityRowsPerSecond}) {
   return {accepted: never(steady.accepted.p95), searchable: never(steady.searchable.p95), stored: never(steady.storedAfterAccepted.p95),

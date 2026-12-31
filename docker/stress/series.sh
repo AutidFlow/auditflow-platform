@@ -44,6 +44,24 @@ read_settings() {
   done <<<"$words"
 }
 
+# These two decide what a pass means, so the user of a qualification chooses them in the environment.
+open_rules=(LOSS_RULE DATABASE_MEMORY_MB)
+
+# A setting that was left in the shell must not change what a qualification runs or judges. So its line has
+# to set everything that is not the default. Takes the name and the settings of a line.
+refuse_leftovers() {
+  local setting qualification left=()
+  read_settings "$2"
+  qualification=$(effective "$2" | sed -n 's/^QUALIFICATION=//p')
+  # The plan also accepts other ways to write 1.
+  [[ "${qualification:-0}" != 0 ]] || return 0
+  for setting in "${known[@]}"; do
+    [[ -n "${!setting-}" && " ${open_rules[*]} " != *" $setting "* ]] || continue
+    grep -q "^$setting=" <<<"$(printf '%s\n' ${settings[@]+"${settings[@]}"})" || left+=("$setting")
+  done
+  (( ! ${#left[@]} )) || { echo "$1 is a qualification, so these settings must be in its line and not in the environment: ${left[*]}" >&2; return 1; }
+}
+
 # The settings of a line together with those of the environment, sorted.
 effective() {
   read_settings "$1"
@@ -59,6 +77,7 @@ if [[ -n "$list" ]]; then
     name=${BASH_REMATCH[1]} rest=${BASH_REMATCH[2]}
     [[ " ${names[*]-} " != *" $name "* ]] || { echo "$name is in the list twice" >&2; exit 2; }
     read_settings "$rest" || exit 2
+    refuse_leftovers "$name" "$rest" || exit 2
     names+=("$name") lines+=("$rest")
   done < "$list"
   (( ${#names[@]} )) || { echo "The list is empty" >&2; exit 2; }

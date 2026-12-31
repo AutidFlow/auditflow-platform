@@ -111,6 +111,15 @@ test('the table names the rules of each configuration', () => {
   assert.equal(describe({...rules, loss: 'strict', qualification: false}), 'loss strict, database 1536 MB, customer 3000/s and 60000 at once, limits of the steady load only');
 });
 
+test('the table names the receivers whose alerts are not judged', () => {
+  const rules = {loss: 'strict', databaseMemoryMb: 384, customerEventsPerSecond: 3000, customerBurst: 60000, qualification: true};
+  const ruleOf = env => compare([run('new', 1, 0, result(10, {rules, settings: settings({DELIVERY: '1', TENANTS: '40', BATCH: '500', MEASURE_SECONDS: '120', ...env})}))]).rows[0].rules;
+  // load-02 has no approved destination in any run.
+  assert.match(ruleOf({}), /, all agreed limits$/);
+  assert.match(ruleOf({RECEIVERS: 'hang=3-22 slow=23'}), /, all agreed limits, but alerts not judged for load-03 to load-22 \(hang\), load-23 \(slow\)$/);
+  assert.match(ruleOf({RECEIVERS: 'refuse=1,4,5,9'}), /not judged for load-01 \(refuse\), load-04 to load-05 \(refuse\), load-09 \(refuse\)$/);
+});
+
 test('the slowest part of a run that lost a copy is a figure of its own', () => {
   const part = (searchable, firstSent, delivered) => ({name: ', while copy 1 of intake was lost', worst: {searchable: {p95: searchable}, firstSent: {p95: firstSent}, delivered: {p95: delivered}}});
   const f = figures(result(800, {losses: [{}, {}], judged: [{name: '', worst: {firstSent: {p95: 40}}}, part(9000, 1500, 12000), part(12000, null, 11000)]}));

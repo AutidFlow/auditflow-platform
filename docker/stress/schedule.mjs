@@ -19,6 +19,8 @@ export const READER_ENDS_EARLY_MS = 3000;
 // In this time the first events must become searchable and a sample must find one.
 const READER_SAMPLE_MS = 5000;
 export const FIRST_MINUTE_MS = 60000;
+// Repeated attempts count from here on.
+export const RETRIES_FROM_MS = 120000;
 const FAULTS = ['slow', 'refuse', 'fail', 'hang', 'partial'];
 const UNAPPROVED = 2;
 // What the publication queue reads. A refresh of anything else would explain nothing.
@@ -31,12 +33,14 @@ const AUDITORS_END_EARLY_SECONDS = 15;
 // A held report is cut shortly before the end of the load. With less time than this it would show nothing.
 const HELD_ENDS_EARLY_SECONDS = 5;
 const MIN_HELD_SECONDS = 60;
-// What was agreed. A qualification cannot be run with anything else.
+// What was agreed, and what its checks need. A qualification cannot be run with anything else.
 const AGREED = {ACCEPT_LIMIT_MS: 2000, SCHEDULE_LIMIT_MS: 2000, SEARCH_LIMIT_MS: 10000, EMPTY_LIMIT_SECONDS: 300, DELIVERY_LIMIT_MS: 30000,
   // These decide whether a run can be judged at all.
   CLOCK_LIMIT_MS: 250, OWN_DELAY_LIMIT_MS: 250, OTHER_CPU_LIMIT_PERCENT: 10,
   // Without the first, no alert is judged. The second hides a delay.
-  DELIVERY: 1, COOLDOWN_SECONDS: 0};
+  DELIVERY: 1, COOLDOWN_SECONDS: 0,
+  // Every queue has this long to become empty. A copy has to be away for longer than Kafka waits for it.
+  DRAIN_SECONDS: 300, LOST_SECONDS: 30};
 
 function number(env, name, fallback, min, max) {
   const given = env[name] === undefined || env[name] === '' ? fallback : env[name];
@@ -90,7 +94,7 @@ export function settings(env) {
     batch: number(env, 'BATCH', 100, 10, REPLAYED),
     // Without a setting the largest customer sends four times as much as each other one, as in the default run.
     largestShare: env.LARGEST_PERCENT ? number(env, 'LARGEST_PERCENT', 0, 1, 90) / 100 : 4 / (customers + 3),
-    drainSeconds: number(env, 'DRAIN_SECONDS', 300, 1, 3600),
+    drainSeconds: number(env, 'DRAIN_SECONDS', AGREED.DRAIN_SECONDS, 1, 3600),
     copies: {
       intake: number(env, 'INTAKE_COPIES', 1, 1, 3),
       enrichment: number(env, 'ENRICHMENT_COPIES', 1, 1, 2),
@@ -119,7 +123,13 @@ export function settings(env) {
   };
   if (s.rules.qualification) {
     const changed = Object.keys(AGREED).filter(name => Number(env[name] || (name === 'DELIVERY' ? 0 : AGREED[name])) !== AGREED[name]);
-    if (changed.length) throw Error('QUALIFICATION=1 needs ' + changed.map(name => `${name}=${AGREED[name]}`).join(' and '));
+    const needed = changed.map(name => `${name}=${AGREED[name]}`);
+    if ((s.warmupSeconds + s.steadySeconds) * 1000 <= RETRIES_FROM_MS) {
+      needed.push(`more than ${RETRIES_FROM_MS / 1000} seconds of warm-up and scored time together`);
+    }
+    if (env.LIVE_READER === 'off') needed.push('a live reader');
+    if (env.ANALYZE_AT) needed.push('the statistics as they are, without ANALYZE_AT');
+    if (needed.length) throw Error('QUALIFICATION=1 needs ' + needed.join(' and '));
   }
   s.burstRate = s.burstSeconds ? number(env, 'BURST_RATE', undefined, 100, 50000) : 0;
   if (s.afterBurstSeconds && !s.burstSeconds) throw Error('AFTER_BURST_SECONDS needs BURST_SECONDS');
@@ -152,7 +162,7 @@ export function settings(env) {
   if (!['off', 'warmup', 'scored'].includes(during)) throw Error('LIVE_READER must be off, warmup or scored');
   s.reader = during === 'off' ? null : during === 'warmup' ? {during, atSeconds: 0, seconds: s.warmupSeconds}
     : {during, atSeconds: s.warmupSeconds, seconds: s.steadySeconds};
-  const lostSeconds = number(env, 'LOST_SECONDS', 30, 5, 60);
+  const lostSeconds = number(env, 'LOST_SECONDS', AGREED.LOST_SECONDS, 5, 60);
   s.losses = {lostSeconds, planned: plannedLosses(env.LOSE ?? '', {copies: s.copies, lostSeconds,
     fromSeconds: s.warmupSeconds, toSeconds: s.warmupSeconds + s.steadySeconds})};
   if (during === 'scored' && loses('gateway', env.LOSE)) throw Error('LIVE_READER cannot be scored while a copy of the gateway is lost');
