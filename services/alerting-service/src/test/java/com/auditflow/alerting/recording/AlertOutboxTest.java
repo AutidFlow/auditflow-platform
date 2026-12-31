@@ -617,6 +617,43 @@ class AlertOutboxTest {
     }
 
     @Test
+    void theOldestAlertThatWaitsIsNotOneThatIsPlannedForLater() {
+        AlertOutbox sender = new AlertOutbox(TestDatabase.sender(), TestDatabase.senderTransactions(), ofMinutes(5));
+        assertThat(sender.oldest()).isZero();
+        fires(save(rule("r1", "acme", "slack")), "e1");
+        timePasses(ofMinutes(10));
+        fires(save(rule("r2", "globex", "slack")), "e2");
+        timePasses(ofSeconds(40));
+        assertThat(sender.oldest()).as("recorded first").isBetween(640.0, 660.0);
+
+        Alert first = claim(1).get(0);
+        assertThat(sender.oldest()).as("on its way").isBetween(640.0, 660.0);
+        settle(outbox, first, List.of(), ofMinutes(8));
+        assertThat(sender.oldest()).as("tried again later").isBetween(40.0, 60.0);
+
+        settle(outbox, claim(1).get(0), List.of("slack"), null);
+        assertThat(sender.pending()).isEqualTo(1);
+        assertThat(sender.oldest()).as("nothing else waits").isZero();
+        timePasses(ofMinutes(8));
+        assertThat(sender.oldest()).as("due again").isBetween(1120.0, 1140.0);
+    }
+
+    @Test
+    void alertsOfAReceiverThatAskedUsToWaitArePlannedForLaterToo() {
+        fires(save(rule("r1", "acme", "slack")), "e1");
+        fires(save(rule("r2", "acme", "slack")), "e2");
+        timePasses(ofSeconds(40));
+
+        Alert alert = claim(1).get(0);
+        assertThat(outbox.oldest()).as("behind the one on its way").isBetween(40.0, 60.0);
+        outbox.settle(alert, List.of(), ofMinutes(5), new Attempt("HTTP 429", ofMinutes(5), false, false));
+        assertThat(outbox.oldest()).isZero();
+
+        timePasses(ofMinutes(5));
+        assertThat(outbox.oldest()).isBetween(340.0, 360.0);
+    }
+
+    @Test
     void anAlertOfTheVersionBeforeThisOneOwesNobodyAnything() {
         // it notified first and recorded after, without a word on the channels it owed
         jdbc().update("""

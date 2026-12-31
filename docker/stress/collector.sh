@@ -11,7 +11,7 @@ source docker/recovery/drills.sh
 # The settings of measured runs do not apply here.
 unset BATCH LARGEST LARGEST_PERCENT BURST_RATE BURST_SECONDS PAUSE_STAGE PAUSE_AT PAUSE_SECONDS \
   INTAKE_COPIES ENRICHMENT_COPIES ALERTING_COPIES GATEWAY_COPIES LIVE_READER DIAGNOSE ANALYZE_AT ANALYZE_TABLES \
-  LOSE LOST_SECONDS LOSS_RULE DATABASE_MEMORY_MB CUSTOMER_RATE_LIMIT CUSTOMER_BURST QUALIFICATION \
+  LOSE LOST_SECONDS LOSS_RULE DATABASE_MEMORY_MB CUSTOMER_RATE_LIMIT CUSTOMER_BURST AUDITORS HOLD_REPORT \
   AFTER_BURST_SECONDS ACCEPT_LIMIT_MS SCHEDULE_LIMIT_MS EMPTY_LIMIT_SECONDS OWN_DELAY_LIMIT_MS
 overlays+=(-f docker/stress/measured.yml -f docker/stress/collector.yml)
 export PROJECT=$project
@@ -29,9 +29,13 @@ stop_jobs() {
   for job in "${jobs_started[@]}"; do kill "$job" 2>/dev/null || true; done
   jobs_started=()
 }
+# Whether the settings were accepted, and whether the exit code is a verdict. Any other code comes from a tool that failed.
+accepted_settings=0 concluded=0
 finish_run() {
   local code=$?
   stop_jobs
+  # psql and others use the same codes as the verdicts and as invalid settings
+  if (( accepted_settings && ! concluded && code > 1 )); then echo "A check failed with code $code"; code=1; fi
   # Removes everything of this project and exits with the code that it finds
   if (( code == 0 )); then finish; else (exit "$code") || finish; fi
 }
@@ -76,6 +80,7 @@ echo "Starting isolated Docker project $project"
 compose build --pull=false loader
 compose run --rm --no-deps -T loader sh -c 'node --test --test-reporter=dot *.test.mjs'
 settings=$(compose run --rm --no-deps -T loader node collector-plan.mjs) || exit 2
+accepted_settings=1
 read -r generated stop_from stop_to load_end drain refused_rows history COLLECTOR_POLL_MS COLLECTOR_BATCH_SIZE <<<"$settings"
 export COLLECTOR_POLL_MS COLLECTOR_BATCH_SIZE
 echo "Generating $generated rows"
@@ -191,4 +196,5 @@ containers=$(compose ps --quiet)
 docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}' $containers |
   awk '$1!="false" || $2!=0 || $3!="true" {bad++} END {exit !(NR==11 && !bad)}'
 [[ $(docker inspect --format '{{.State.OOMKilled}} {{.RestartCount}}' "$(compose ps --all --quiet collector-agent)") == 'false 0' ]]
+concluded=1
 exit "$verdict"

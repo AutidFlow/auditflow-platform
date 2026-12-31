@@ -1,7 +1,7 @@
 // The fixed arrival schedule of a measured run. It depends on the settings
 // only, never on an answer of the platform. No I/O, so tests need no stack.
 import {pathToFileURL} from 'node:url';
-import {loses, plannedLosses} from './losses.mjs';
+import {loses, LOSS_RULES, plannedLosses} from './losses.mjs';
 
 const REPLAYED = 500;
 // Every sender shares the loader's address, which may make 200 requests/s.
@@ -24,6 +24,20 @@ const UNAPPROVED = 2;
 // What the publication queue reads. A refresh of anything else would explain nothing.
 const ANALYZED = ['event_publications', 'audit_events'];
 
+// Auditors begin a little after the load. They stop before its end, so that their last
+// downloads are over when the final checks begin, but never before the end of a burst.
+const AUDITORS_FROM_SECONDS = 5;
+const AUDITORS_END_EARLY_SECONDS = 15;
+// A held report is cut shortly before the end of the load. With less time than this it would show nothing.
+const HELD_ENDS_EARLY_SECONDS = 5;
+const MIN_HELD_SECONDS = 60;
+// What was agreed. A qualification cannot be run with anything else.
+const AGREED = {ACCEPT_LIMIT_MS: 2000, SCHEDULE_LIMIT_MS: 2000, SEARCH_LIMIT_MS: 10000, EMPTY_LIMIT_SECONDS: 300, DELIVERY_LIMIT_MS: 30000,
+  // These decide whether a run can be judged at all.
+  CLOCK_LIMIT_MS: 250, OWN_DELAY_LIMIT_MS: 250, OTHER_CPU_LIMIT_PERCENT: 10,
+  // Without the first, no alert is judged. The second hides a delay.
+  DELIVERY: 1, COOLDOWN_SECONDS: 0};
+
 function number(env, name, fallback, min, max) {
   const given = env[name] === undefined || env[name] === '' ? fallback : env[name];
   const value = Number(given);
@@ -32,7 +46,6 @@ function number(env, name, fallback, min, max) {
 }
 
 // Rules that decide what a result means. Every result names them. The first of each is the default.
-const LOSS_RULES = ['strict', 'relaxed'];
 const DATABASE_MEMORY_MB = [384, 1536];
 function oneOf(env, name, allowed) {
   const value = allowed.find(a => String(a) === (env[name] || String(allowed[0])));
@@ -95,15 +108,19 @@ export function settings(env) {
       qualification: number(env, 'QUALIFICATION', 0, 0, 1) === 1
     },
     limits: {
-      acceptMs: number(env, 'ACCEPT_LIMIT_MS', 2000, 1, 3600000),
-      scheduleMs: number(env, 'SCHEDULE_LIMIT_MS', 2000, 1, 3600000),
-      searchMs: number(env, 'SEARCH_LIMIT_MS', 10000, 1, 3600000),
-      emptyMs: 1000 * number(env, 'EMPTY_LIMIT_SECONDS', 300, 1, 3600),
-      clockMs: number(env, 'CLOCK_LIMIT_MS', 250, 1, 10000),
-      ownDelayMs: number(env, 'OWN_DELAY_LIMIT_MS', 250, 1, 10000),
-      otherCpuPercent: number(env, 'OTHER_CPU_LIMIT_PERCENT', 10, 1, 100)
+      acceptMs: number(env, 'ACCEPT_LIMIT_MS', AGREED.ACCEPT_LIMIT_MS, 1, 3600000),
+      scheduleMs: number(env, 'SCHEDULE_LIMIT_MS', AGREED.SCHEDULE_LIMIT_MS, 1, 3600000),
+      searchMs: number(env, 'SEARCH_LIMIT_MS', AGREED.SEARCH_LIMIT_MS, 1, 3600000),
+      emptyMs: 1000 * number(env, 'EMPTY_LIMIT_SECONDS', AGREED.EMPTY_LIMIT_SECONDS, 1, 3600),
+      clockMs: number(env, 'CLOCK_LIMIT_MS', AGREED.CLOCK_LIMIT_MS, 1, 10000),
+      ownDelayMs: number(env, 'OWN_DELAY_LIMIT_MS', AGREED.OWN_DELAY_LIMIT_MS, 1, 10000),
+      otherCpuPercent: number(env, 'OTHER_CPU_LIMIT_PERCENT', AGREED.OTHER_CPU_LIMIT_PERCENT, 1, 100)
     }
   };
+  if (s.rules.qualification) {
+    const changed = Object.keys(AGREED).filter(name => Number(env[name] || (name === 'DELIVERY' ? 0 : AGREED[name])) !== AGREED[name]);
+    if (changed.length) throw Error('QUALIFICATION=1 needs ' + changed.map(name => `${name}=${AGREED[name]}`).join(' and '));
+  }
   s.burstRate = s.burstSeconds ? number(env, 'BURST_RATE', undefined, 100, 50000) : 0;
   if (s.afterBurstSeconds && !s.burstSeconds) throw Error('AFTER_BURST_SECONDS needs BURST_SECONDS');
   if (s.largestShare < 1 / customers) throw Error('LARGEST_PERCENT must be at least an equal share');
@@ -112,14 +129,25 @@ export function settings(env) {
     throw Error(`BATCH is too small. The loader can send at most ${MAX_REQUESTS_PER_SECOND} batches per second`);
   }
   s.delivery = number(env, 'DELIVERY', 0, 0, 1) ? {
-    limitMs: number(env, 'DELIVERY_LIMIT_MS', 30000, 1, 3600000),
+    limitMs: number(env, 'DELIVERY_LIMIT_MS', AGREED.DELIVERY_LIMIT_MS, 1, 3600000),
     // A cooldown hides a delay, because alerts that arrive together are suppressed.
-    cooldownSeconds: number(env, 'COOLDOWN_SECONDS', 0, 0, 3600),
+    cooldownSeconds: number(env, 'COOLDOWN_SECONDS', AGREED.COOLDOWN_SECONDS, 0, 3600),
     receivers: receivers(env.RECEIVERS ?? '', customers),
     slowMs: number(env, 'RECEIVER_SLOW_MS', 2000, 0, 60000),
     retryAfterSeconds: number(env, 'RECEIVER_RETRY_AFTER_SECONDS', 5, 0, 600)
   } : null;
   const load = s.warmupSeconds + s.steadySeconds + s.burstSeconds + s.afterBurstSeconds;
+  // Both are load on the database, so they belong to the settings that a comparison looks at.
+  s.auditors = number(env, 'AUDITORS', 0, 0, 1) ? {fromSeconds: AUDITORS_FROM_SECONDS,
+    toSeconds: Math.max(load - AUDITORS_END_EARLY_SECONDS, s.burstSeconds ? load - s.afterBurstSeconds : 0)} : null;
+  s.heldReport = null;
+  const heldAt = number(env, 'HOLD_REPORT', 0, 0, 86400);
+  if (heldAt) {
+    s.heldReport = {atSeconds: heldAt, seconds: load - HELD_ENDS_EARLY_SECONDS - heldAt};
+    if (s.heldReport.seconds < MIN_HELD_SECONDS) {
+      throw Error(`HOLD_REPORT must leave ${MIN_HELD_SECONDS + HELD_ENDS_EARLY_SECONDS} seconds of the load, which lasts ${load}`);
+    }
+  }
   const during = env.LIVE_READER || 'warmup';
   if (!['off', 'warmup', 'scored'].includes(during)) throw Error('LIVE_READER must be off, warmup or scored');
   s.reader = during === 'off' ? null : during === 'warmup' ? {during, atSeconds: 0, seconds: s.warmupSeconds}

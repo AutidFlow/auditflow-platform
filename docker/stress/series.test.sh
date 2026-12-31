@@ -20,6 +20,11 @@ expect 1 'Only ' 'base: RATE=1000' 'skewed: RATE=1000 LARGEST_PERCENT=40 RECEIVE
 mapfile -t qualification < docker/stress/qualification.list
 expect 1 'Only ' "${qualification[@]}"
 expect 2 'Unknown setting RATTE=1' 'base: RATTE=1'
+# Each kind of run has settings of its own.
+expect 1 'Only ' 'rows: COLLECTOR=1 RATE=250 COLLECTOR_POLL_MS=15000 QUALIFICATION=1'
+expect 2 'Unknown setting BATCH=500' 'rows: COLLECTOR=1 BATCH=500'
+expect 2 'Unknown setting STOP_SECONDS=30' 'base: STOP_SECONDS=30'
+expect 2 'Unknown setting COLLECTOR=0' 'base: COLLECTOR=0'
 # A measured run discards these, so two configurations would be the same.
 for setting in LARGEST=40 PER_TENANT=500 EXTRA_EVENTS=3 PROJECT=p REVISION=r SLACK_WEBHOOKS=x EMAIL_RECIPIENTS=x; do
   expect 2 "Unknown setting $setting" 'even: RATE=1000' "skewed: RATE=1000 $setting"
@@ -39,4 +44,29 @@ LOSS_RULE=strict expect 1 'base, run 1 is there already' 'base: RATE=1000'
 LOSS_RULE=relaxed expect 2 'base, run 1 used other settings' 'base: RATE=1000'
 rm "$folder/results/base/1/settings"
 expect 2 'base, run 1 used other settings' 'base: RATE=1000 BATCH=100'
+rm -r "$folder/results"
+# A run of the collector knows nothing of these rules, so they do not make it another configuration.
+finished COLLECTOR=1 RATE=250
+LOSS_RULE=relaxed DATABASE_MEMORY_MB=1536 expect 1 'base, run 1 is there already' 'base: COLLECTOR=1 RATE=250'
+rm -r "$folder/results"
+
+# From here on there is a Docker that can start nothing, so that a run begins and ends at once.
+mkdir "$folder/bin"
+printf '%s\n' '#!/usr/bin/env bash' 'case "$1" in context) echo unix:///nothing ;; compose|build|run) exit 1 ;; esac' > "$folder/bin/docker"
+chmod +x "$folder/bin/docker"
+begin() {
+  code=0
+  printf '%s\n' "$1" > "$folder/list"
+  PATH="$folder/bin:$PATH" MIN_FREE_GB=0 REPEATS=1 bash docker/stress/series.sh "$folder/list" "$folder/results" > "$folder/output" 2>&1 || code=$?
+}
+# Refused settings measured nothing, so such a run is no finished one.
+begin 'base: TENANTS=5'
+[[ "$code" = 2 && "$(cat "$folder/output")" = *'TENANTS must be 16..100'* ]] || fail "refused settings ended with $code"
+[[ ! -e "$folder/results/base/1/exit" ]] || fail 'a run with refused settings is kept as a finished one'
+begin 'base: TENANTS=16'
+[[ -e "$folder/results/base/1/exit" ]] || fail 'a run that failed is not kept'
+# The list decides which runner starts. Both leave a trace of their project.
+begin 'rows: COLLECTOR=1 RATE=250'
+grep -q 'auditflow-collector-' "$folder/results/rows/1/run.log" || fail 'a line with COLLECTOR=1 did not start a run of the collector'
+if grep -q 'auditflow-collector-' "$folder/results/base/1/run.log"; then fail 'a measured run started the collector'; fi
 echo "series.sh refuses what would not compare."

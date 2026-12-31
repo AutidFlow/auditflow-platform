@@ -7,7 +7,6 @@ files+=(-f docker/stress/measured.yml)
 results=${RESULTS:-target/stress/$project}
 stats_job=
 verdict=0
-concluded=0
 # Compose reads these before the loader can check all settings.
 [[ "${INTAKE_COPIES:-1}" =~ ^[123]$ ]] || { echo "INTAKE_COPIES must be 1, 2 or 3" >&2; exit 2; }
 for setting in ENRICHMENT_COPIES ALERTING_COPIES GATEWAY_COPIES; do
@@ -17,10 +16,6 @@ diagnose=${DIAGNOSE:-0}
 [[ "$diagnose" =~ ^[01]$ ]] || { echo "DIAGNOSE must be 0 or 1" >&2; exit 2; }
 enrichment_copies=${ENRICHMENT_COPIES:-1} alerting_copies=${ALERTING_COPIES:-1} gateway_copies=${GATEWAY_COPIES:-1}
 containers_expected=$((containers_expected + ${INTAKE_COPIES:-1} + enrichment_copies + alerting_copies + gateway_copies - 4))
-auditors=${AUDITORS:-0}
-[[ "$auditors" =~ ^[01]$ ]] || { echo "AUDITORS must be 0 or 1" >&2; exit 2; }
-hold_report=${HOLD_REPORT:-0}
-[[ "$hold_report" =~ ^(0|[1-9][0-9]{0,3})$ ]] || { echo "HOLD_REPORT must be a second of the load, or 0" >&2; exit 2; }
 [[ "${DATABASE_MEMORY_MB:-384}" =~ ^(384|1536)$ ]] || { echo "DATABASE_MEMORY_MB must be 384 or 1536" >&2; exit 2; }
 lose=${LOSE:-}
 if (( diagnose )); then files+=(-f docker/stress/diagnosis.yml); fi
@@ -77,27 +72,27 @@ live_reader() {
   if [[ "$(planned 's.reader ? 1 : 0')" = 1 ]]; then loader read.mjs live scheduled; else echo "No live reader in this run."; fi
 }
 
-# Slow exports, previews and searches from shortly after the start of the load until shortly before its end.
+# Slow exports, previews and searches, also during a burst.
 work_of_auditors() {
-  local seconds
+  local at seconds
   # Inside the pipe it would read the tokens
-  seconds=$(planned 's.warmupSeconds + s.steadySeconds - 15')
-  until_load 5
+  read -r at seconds < <(planned 's.auditors.fromSeconds, s.auditors.toSeconds - s.auditors.fromSeconds')
+  until_load "$at"
   loader auditors.mjs tokens | separate_reader "${project}_default" auditors.mjs run "$seconds"
 }
 
 # One download that its reader holds as long as the gateway allows, or until shortly before the end of the load.
 held_report() {
-  local seconds
-  seconds=$(planned "s.warmupSeconds + s.steadySeconds + s.burstSeconds + s.afterBurstSeconds - 5 - $hold_report")
-  until_load "$hold_report"
+  local at seconds
+  read -r at seconds < <(planned 's.heldReport.atSeconds, s.heldReport.seconds')
+  until_load "$at"
   loader auditors.mjs tokens | separate_reader "${project}_default" auditors.mjs hold "$seconds"
 }
 
 # Ends copies at once, as a crash does, and starts them again after a while. The
 # engine knows when a copy ended and started, so the result does not depend on this shell.
 lose_copies() {
-  local plan service copy at away container killed started healthy
+  local plan service copy at away container asked killed started healthy
   plan=$(planned 's.losses.planned.map(l => [l.service, l.copy, l.atSeconds, s.losses.lostSeconds].join(" ")).join("\n")')
   # The commands below would read the rest of the plan from standard input.
   while read -r -u 3 service copy at away; do
@@ -109,6 +104,8 @@ lose_copies() {
     esac
     container="$project-$container-service-$copy"
     until_load "$at"
+    # A request that is under way breaks a moment before the engine notes the end of the copy.
+    asked=$(loader -e 'console.log(new Date().toISOString())')
     docker kill "$container" >/dev/null
     docker wait "$container" >/dev/null
     killed=$(docker inspect --format '{{.State.FinishedAt}}' "$container")
@@ -124,7 +121,7 @@ lose_copies() {
       fi
       sleep 1
     done
-    echo "{\"service\":\"$service\",\"copy\":$copy,\"killedAt\":\"$killed\",\"startedAt\":\"$started\",\"healthyAt\":\"$healthy\"}" >> "$results/losses.txt"
+    echo "{\"service\":\"$service\",\"copy\":$copy,\"askedAt\":\"$asked\",\"killedAt\":\"$killed\",\"startedAt\":\"$started\",\"healthyAt\":\"$healthy\"}" >> "$results/losses.txt"
     [[ -n "$healthy" ]] || { echo "Copy $copy of $service did not become healthy again" >&2; return 1; }
     echo "Copy $copy of $service is back."
   done 3<<<"$plan"
@@ -201,12 +198,13 @@ start_measurement() {
     analyze_job=$!
   fi
   auditors_job=
-  if (( auditors )); then
+  if [[ "$(planned 's.auditors ? 1 : 0')" = 1 ]]; then
     work_of_auditors > "$results/auditors.json" &
     auditors_job=$!
   fi
   held_job=
-  if (( hold_report )); then
+  : > "$results/held.json"
+  if [[ "$(planned 's.heldReport ? 1 : 0')" = 1 ]]; then
     held_report > "$results/held.json" &
     held_job=$!
   fi
@@ -272,6 +270,7 @@ finish_measurement() {
     for file in diagnosis plans; do into_loader "$file.txt" < "$results/$file.txt"; done
   fi
   for file in stages queues stats analyzed losses; do into_loader "$file.txt" < "$results/$file.txt"; done
+  into_loader held.json < "$results/held.json"
   loader report.mjs || verdict=$?
   loader -e 'process.stdout.write(require("fs").readFileSync("/tmp/result.json"))' > "$results/result.json"
   loader -e 'process.stdout.write(JSON.stringify(require("/tmp/run.json").batches))' > "$results/batches.json"

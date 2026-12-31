@@ -27,6 +27,7 @@ const result = {
     clocks: {before: JSON.parse(read('clock-before.json')), after: JSON.parse(read('clock-after.json'))},
     machine: run.machine, lookups: run.lookups, losses: rows('losses.txt'), ...deliveries,
     // The reader leaves its file only when all its checks passed.
+    held: optional('held.json') && read('held.json').trim() ? JSON.parse(read('held.json')) : null,
     reader: optional('reader.json') ? JSON.parse(read('reader.json')) : null, analyzed: rows('analyzed.txt'),
     ...s.diagnose && {diagnosis: {samples: rows('diagnosis.txt'), records: rows('plans.txt')}}})
 };
@@ -72,6 +73,8 @@ for (const [customer, c] of Object.entries(result.customers)) {
 const refused = {};
 for (const c of Object.values(result.customers)) for (const [k, n] of Object.entries(c.refusals)) refused[k] = (refused[k] ?? 0) + n;
 console.log('Refused attempts', JSON.stringify(refused));
+const [refusedMost, {longestRefusals}] = Object.entries(result.customers).reduce((a, b) => b[1].longestRefusals > a[1].longestRefusals ? b : a);
+if (longestRefusals) console.log(`Longest run of refusals: one batch of ${refusedMost} was refused ${longestRefusals} times in a row.`);
 const {repeated, unexplained} = result.unanswered;
 if (repeated.length || unexplained) {
   console.log(`Attempts without an answer: ${repeated.reduce((n, [, , , times]) => n + times, 0)} at a copy that was lost, ${unexplained} others.`);
@@ -191,9 +194,17 @@ if (d?.faulty.required > d?.faulty.delivered) {
 for (const note of result.notes) console.log('Note.', note);
 for (const reason of result.missed) console.log('Limit missed.', reason);
 for (const reason of result.unfit) console.log('Unfit to score.', reason);
-console.log({
+const verdicts = {
   pass: d?.faulty.alerts ? 'All limits were met for the customers with a healthy receiver.' : 'All limits were met.',
   missed: 'The limits were missed.', unfit: 'This run cannot be scored.',
   breach: 'An alert reached the wrong place, or its record is wrong.'
-}[result.verdict]);
+};
+console.log(verdicts[result.verdict]);
+if (result.lossRules) {
+  console.log(`\nThe same measurements with either rule for a lost copy. The exit code follows LOSS_RULE=${s.rules.loss}. The checks below hold for both.`);
+  for (const [loss, {verdict, missed, unfit}] of Object.entries(result.lossRules)) {
+    console.log(`  ${loss}: ${verdicts[verdict]}`);
+    for (const reason of verdict === 'unfit' ? unfit : missed) console.log('    ' + reason);
+  }
+}
 process.exitCode = exitCode(result.verdict);

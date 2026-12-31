@@ -47,7 +47,16 @@ const row = {service: 'intake', copy: 2, killedAt: at(70400), startedAt: at(1009
 test('a loss counts from the moment at which the engine saw the copy end', () => {
   const {lost, problems} = happened(plan, 30, [row], START);
   assert.deepEqual(problems, []);
-  assert.deepEqual(lost, [{service: 'intake', copy: 2, fromMs: 70400, toMs: 130400, startedMs: 100900, healthyMs: 121000}]);
+  assert.deepEqual(lost, [{service: 'intake', copy: 2, askedMs: 70400, fromMs: 70400, toMs: 130400, startedMs: 100900, healthyMs: 121000}]);
+});
+
+test('a request that broke off just before the engine saw the copy end belongs to the loss', () => {
+  const {lost, problems} = happened(plan, 30, [{...row, askedAt: at(70050)}], START);
+  assert.deepEqual([problems, lost[0].askedMs, lost[0].fromMs], [[], 70050, 70400]);
+  const batch = ended => ({customer: 'load-01', kind: 'ordinary', first: 0, count: 500, unanswered: [[69800, ended, 1]]});
+  assert.deepEqual(unanswered([batch(70390)], lost), {repeated: [['load-01', 0, 500, 1]], unexplained: 0});
+  // Before the copy was told to end, nothing explains it.
+  assert.deepEqual(unanswered([batch(70049)], lost), {repeated: [], unexplained: 1});
 });
 
 test('a loss that did not go as planned makes the run worthless', () => {
@@ -66,13 +75,17 @@ test('a batch belongs to a loss if it was due during it or still under way when 
   assert.equal(affected(loss, batch(69000, null)), true);
   assert.equal(affected(loss, batch(70000, 70100)), true);
   assert.equal(affected(loss, batch(130000, 170000)), false);
+  // A request can break just before the engine saw the copy end, and its next attempt can be quick.
+  assert.equal(affected({...loss, askedMs: 69800}, batch(69000, 69900)), true);
+  assert.equal(affected({...loss, askedMs: 69800}, batch(69850, 69900)), true);
+  assert.equal(affected({...loss, askedMs: 69800}, batch(69000, 69700)), false);
   // The same for alerts, which end when the receiver confirmed them.
   assert.equal(affected(loss, {due: 69000, confirmed: 70001}), true);
   assert.equal(affected(loss, {due: 69000, confirmed: 69999}), false);
 });
 
 test('only a batch without an answer from the lost copy may be in Kafka twice', () => {
-  const lost = [{service: 'intake', copy: 2, fromMs: 70000, toMs: 130000, healthyMs: 121000}, {service: 'gateway', copy: 1, fromMs: 200000, toMs: 260000, healthyMs: 250000}];
+  const lost = [{service: 'intake', copy: 2, askedMs: 70000, fromMs: 70000, toMs: 130000, healthyMs: 121000}, {service: 'gateway', copy: 1, askedMs: 200000, fromMs: 200000, toMs: 260000, healthyMs: 250000}];
   const batch = (first, ...attempts) => ({customer: 'load-01', kind: 'ordinary', first, count: 500, unanswered: attempts});
   const {repeated, unexplained} = unanswered([
     batch(0), batch(500, [69800, 70100, 1]), batch(1000, [69800, 70100, 1], [72000, 75000, 1]),

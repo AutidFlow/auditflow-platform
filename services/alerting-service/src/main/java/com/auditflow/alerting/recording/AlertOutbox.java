@@ -404,6 +404,20 @@ public class AlertOutbox {
                 """, Long.class);
     }
 
+    /**
+     * For how many seconds the oldest alert that waits has been on record. Left out are those with a planned time that is
+     * still to come: after a failed attempt, or because the receiver asked us to wait. What is on its way
+     * counts, and so does what waits behind it. The turn of a dead sender still names its alert.
+     */
+    public double oldest() {
+        return jdbc.queryForObject("""
+                SELECT coalesce(extract(epoch FROM now() - min(h.triggered_at)), 0)
+                FROM alert_history h JOIN alert_turns t ON t.customer_id = h.customer_id
+                WHERE h.delivery = 'PENDING' AND h.evidence_sha256 IS NOT NULL AND h.customer_id <> ''
+                  AND (h.alert_id = t.alert_id OR h.next_attempt_at <= now() AND (t.alert_id IS NOT NULL OR t.free_at <= now()))
+                """, Double.class);
+    }
+
     /** Customer and event ids cannot contain a line break, so different triples never read the same. */
     private static String alertId(Match match) {
         String name = String.join("\n", match.rule().getCustomerId(), match.rule().getRuleId(), match.event().getEventId());

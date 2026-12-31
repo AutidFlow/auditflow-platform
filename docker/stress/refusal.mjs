@@ -15,6 +15,10 @@ export function refusalKind(status, refusal) {
     : message.startsWith('the events could not be stored') ? '503-storage'
     : String(status);
 }
+// How often one batch was refused in a row. It is sent until it is accepted, so all of its refusals follow
+// each other. An attempt without an answer is not a refusal and does not end the row.
+export const refusedInARow = refusals =>
+  Object.entries(refusals).reduce((n, [kind, times]) => /^(429|503)/.test(kind) ? n + times : n, 0);
 // Respect Retry-After, with jitter so that refused senders do not return together.
 export const retryDelay = response =>
   Math.max(1,Number(response?.headers.get('retry-after'))||1)*1000 + Math.random()*200;

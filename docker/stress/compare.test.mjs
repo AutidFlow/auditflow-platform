@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {compare, describe, figures, spread} from './compare.mjs';
+import {settings} from './schedule.mjs';
 
 const phase = (accepted, searchable) => ({steady: {accepted: {fromFirstAttempt: {p95: accepted}},
   searchable: {fromFirstAttempt: {p95: searchable}}, storedToPublished: {p95: 700}}});
@@ -62,6 +63,39 @@ test('runs with different settings are never one row of figures', () => {
 test('two configurations with the same settings are pointed out', () => {
   const skewed = result(10, {settings: {rate: 1000, delivery: null, largestShare: 0.4}});
   assert.deepEqual(compare([run('even', 1, 0, result(10)), run('skewed', 1, 0, result(10)), run('real', 1, 0, skewed)]).same, [['even', 'skewed']]);
+});
+
+test('runs with and without auditors or a held report are not the same configuration', () => {
+  const measured = env => result(10, {settings: settings(env)});
+  const base = {MEASURE_SECONDS: '300'};
+  const {same, mixed} = compare([run('plain', 1, 0, measured(base)), run('auditors', 1, 0, measured({...base, AUDITORS: '1'})), run('held', 1, 0, measured({...base, HOLD_REPORT: '60'})),
+    run('both', 1, 0, measured(base)), run('both', 2, 0, measured({...base, HOLD_REPORT: '60'}))]);
+  assert.deepEqual([same, mixed], [[], ['both']]);
+});
+
+test('the table counts the runs that pass with either rule for a lost copy', () => {
+  const lossRules = (strict, relaxed) => ({lossRules: {strict: {verdict: strict}, relaxed: {verdict: relaxed}}});
+  const {rows} = compare([run('lost', 1, 3, result(10, lossRules('missed', 'pass'))), run('lost', 2, 0, result(10, lossRules('pass', 'pass'))),
+    // The records left the strict rule open.
+    run('lost', 3, 4, result(10, lossRules('unfit', 'pass'))), run('lost', 4, 3, result(10, lossRules('missed', 'missed'))),
+    // A failed check counts for neither.
+    run('lost', 5, 1, result(10, lossRules('pass', 'pass'))), run('base', 1, 0, result(10))]);
+  assert.deepEqual(rows.map(r => r.lossRules), [{strict: 1, relaxed: 3}, null]);
+});
+
+const collected = (searchable, change) => ({tool: 'collector', revision: 'abc', verdict: 'pass', unfit: [], missed: [],
+  settings: {rate: 250, pollMs: 15000, pageRows: 500, qualification: true, limits: {searchMs: 10000}},
+  phases: {steady: {accepted: {p95: 800}, searchable: {p95: searchable}, storedAfterAccepted: {p95: 300}}},
+  most: {waitingRows: 9000}, catchUp: {ms: 42000}, capacityRowsPerSecond: null, ...change});
+
+test('runs of the collector have figures and rules of their own', () => {
+  const {rows, excluded, same} = compare([run('base', 1, 0, result(10)), run('collector', 1, 0, collected(8000)), run('collector', 2, 3, collected(null, {catchUp: null})),
+    run('collector', 3, 4, collected(1, {unfit: ['The source was late']}))]);
+  assert.deepEqual(rows.map(r => [r.name, r.tool, r.scored, r.met]), [['base', 'platform', 1, 1], ['collector', 'collector', 2, 1]]);
+  assert.equal(rows[1].rules, '250 rows/s, 95% searchable within 10 s of acceptance, pages of 500 rows every 15 s, all agreed limits');
+  assert.deepEqual(rows[1].figures.searchable, {median: Infinity, low: 8000, high: Infinity});
+  assert.deepEqual([rows[1].figures.caughtUp.median, rows[1].figures.waitingRows.median, rows[1].figures.capacity], [42000, 9000, null]);
+  assert.deepEqual([excluded, same], [['collector, run 3: exit 4, The source was late'], []]);
 });
 
 test('a configuration without a scored run has no figures', () => {

@@ -7,6 +7,7 @@ import {readFileSync} from 'node:fs';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {balanced, explained, gateways, pool, watch} from './copies.mjs';
 import {exported} from './exported.mjs';
+import {heldProblem} from './held.mjs';
 import {percentile} from './percentiles.mjs';
 
 const EXPORTERS = 5, PREVIEWERS = 4;
@@ -25,7 +26,8 @@ if (process.argv[2] === 'tokens') {
 } else if (process.argv[2] === 'hold') {
   // One report of the largest customer, read so slowly that it is still under way when its time is up.
   const {from, to, customers: [{name, token}]} = JSON.parse(readFileSync(0, 'utf8'));
-  const start = Date.now(), end = start + 1000 * Number(process.argv[3]);
+  const plannedSeconds = Number(process.argv[3]);
+  const start = Date.now(), end = start + 1000 * plannedSeconds;
   const response = await fetch(gateways[0] + '/reports/soc2?format=text&from=' + from + '&to=' + to, {headers: {Authorization: 'Bearer ' + token}});
   assert.equal(response.status, 200);
   const report = exported(name), decoder = new TextDecoder();
@@ -42,8 +44,10 @@ if (process.argv[2] === 'tokens') {
     ended = 'cut by the gateway';
   }
   report.cut();
-  console.log(JSON.stringify({heldSeconds: Math.round((Date.now() - start) / 1000), megabytes: Math.round(read / 1e6), ended}));
-  assert.notEqual(ended, 'complete', 'the report was too short to be held');
+  const held = {plannedSeconds, heldSeconds: Math.round((Date.now() - start) / 1000), megabytes: Math.round(read / 1e6), ended};
+  console.log(JSON.stringify(held));
+  const problem = heldProblem(held);
+  assert.equal(problem, null, problem);
 } else {
   const {from, to, customers} = JSON.parse(readFileSync(0, 'utf8'));
   const end = Date.now() + 1000 * Number(process.argv[3]);

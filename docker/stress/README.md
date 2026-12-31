@@ -161,10 +161,10 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `LOSS_RULE` | strict | Which limits hold while a copy is lost: `strict` or `relaxed`, see [below](#lose-a-copy) |
 | `DATABASE_MEMORY_MB` | 384 | Memory of the database container, 384 or 1536. See [what it changes](../../docs/DATABASE.md#memory). |
 | `CUSTOMER_RATE_LIMIT`, `CUSTOMER_BURST` | 6000, 20000 | Events per second that intake allows one customer, and how many at once |
-| `QUALIFICATION` | 0 | 1 also judges the burst, the first alerts and repeated attempts, see [below](#qualify-a-build) |
+| `QUALIFICATION` | 0 | 1 also judges the burst, the first alerts and repeated attempts, and refuses other limits than the agreed ones, see [below](#qualify-a-build) |
 | `LIVE_READER` | warmup | When the live reader runs: `off`, `warmup` or `scored`. It takes the whole warm-up or the whole scored time. |
 | `AUDITORS` | 0 | 1 lets [auditors](auditors.mjs) work during the load, see [below](#let-auditors-work-during-the-load) |
-| `HOLD_REPORT` | 0 | The second of the load at which one slow download begins, see [below](#hold-a-report). 0 for none. |
+| `HOLD_REPORT` | 0 | The second of the load at which one slow download begins, at least 65 before its end, see [below](#hold-a-report). 0 for none. |
 | `DIAGNOSE` | 0 | 1 explains [the publication queue](#explain-the-publication-queue) and [the delivery of alerts](#explain-the-delivery-of-alerts). This costs time. |
 | `ANALYZE_AT`, `ANALYZE_TABLES` | none, both tables | Refresh the statistics of `event_publications`, `audit_events` or both with `ANALYZE`, this many seconds after the load began |
 | `PAUSE_STAGE`, `PAUSE_AT`, `PAUSE_SECONDS` | none | Stop `storage` or `publication` on purpose, this long after the load began. Zero seconds, the default, lasts until the result is taken. |
@@ -179,7 +179,8 @@ needs a larger `BATCH`, because all senders share the request limit of one addre
 
 The verdict depends on `LOSS_RULE`, `DATABASE_MEMORY_MB`, the limits for one customer and
 `QUALIFICATION`. The summary, `result.json` under `rules` and the table of a series
-always name all of them. Quote them together with a verdict.
+always name all of them. Quote them together with a verdict. `AUDITORS` and `HOLD_REPORT` are load on the database.
+They are among the settings of the result and in a note, so runs with and without them are never one configuration.
 
 A backlog from the first minute can last longer than the default warm-up. The scored
 time then begins with it. The result [says so for each customer](#read-the-result).
@@ -217,7 +218,7 @@ The other files are the samples behind the result.
 | ---: | --- |
 | 0 | All limits were met and all other checks passed |
 | 1 | A check failed, for example for isolation, evidence or the destination of an alert. This comes before any verdict. A failure in the last checks is also 1, even if a limit was missed before. |
-| 2 | Invalid settings |
+| 2 | Invalid settings, or no Docker for a new project. Nothing was measured. A tool that fails with 2 later in the run counts as 1. |
 | 3 | A limit was missed |
 | 4 | The run cannot be scored |
 
@@ -251,6 +252,9 @@ The other files are the samples behind the result.
   [described below](#measure-alert-delivery).
 - The worst customer is the one with the slowest 95% for search in the scored
   time. The verdict checks every customer.
+- **The longest run of refusals** is how often one batch was refused with 429 or 503 before it was accepted, with its
+  customer. An attempt without an answer does not count and does not end the run. `longestRefusals` in the file has it for each
+  customer, over the whole load. `mostAttempts` beside it counts all attempts for one batch, whatever became of them.
 - Unfinished events are listed by the stage they reached: never accepted,
   accepted but not stored, stored but not published, or set aside. If there are
   any, the runner skips the final reconciliation, which needs every event.
@@ -307,12 +311,13 @@ RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --m
 The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
 [score.test.mjs](score.test.mjs), [refusal.test.mjs](refusal.test.mjs),
 [clock.test.mjs](clock.test.mjs), [drift.test.mjs](drift.test.mjs), [lookups.test.mjs](lookups.test.mjs),
-[backlog.test.mjs](backlog.test.mjs), [exported.test.mjs](exported.test.mjs), [disk.test.mjs](disk.test.mjs), [delivery.test.mjs](delivery.test.mjs),
+[backlog.test.mjs](backlog.test.mjs), [exported.test.mjs](exported.test.mjs), [disk.test.mjs](disk.test.mjs), [held.test.mjs](held.test.mjs), [delivery.test.mjs](delivery.test.mjs),
 [delivered.test.mjs](delivered.test.mjs), [receiver.test.mjs](receiver.test.mjs),
 [copies.test.mjs](copies.test.mjs), [losses.test.mjs](losses.test.mjs), [judge.test.mjs](judge.test.mjs), [publication.test.mjs](publication.test.mjs), [claiming.test.mjs](claiming.test.mjs) and
 [compare.test.mjs](compare.test.mjs).
 Every run of `run.sh` starts with them, and with one of them as a separate client of the pair checks.
 So do those of the [collector run](#measure-the-enrolled-mysql-collector).
+`bash docker/stress/exit-codes.test.sh` checks without Docker that a tool that fails cannot look like a verdict or like invalid settings.
 
 ### Check the commit times
 
@@ -353,8 +358,8 @@ and each contradiction with its reason and times under `contradictions`.
 AUDITORS=1 GATEWAY_COPIES=2 bash docker/stress/run.sh --measured
 ```
 
-A client with an address of its own works for all customers from the start of the load until
-shortly before the end of the scored time. Five customers export a report over a slow line, again and
+A client with an address of its own works for all customers from second 5 of the load until
+15 seconds before its end, and never stops before the end of a burst. Five customers export a report over a slow line, again and
 again, and one of them always gives up on the way. Four preview a rule. The others search, and
 read lists, the statistics and summaries. As the console does, it asks once more after a 429.
 
@@ -378,8 +383,10 @@ RATE=5000 LARGEST_PERCENT=40 BATCH=500 HOLD_REPORT=180 MEASURE_SECONDS=780 bash 
 
 A download reads from one snapshot of the database. While it lasts, PostgreSQL cannot remove the older versions of any row,
 also not of the few rows that change with every batch. This option lets one auditor read a report of the largest
-customer at 160 KB per second, until the gateway cuts it after `audit.database.report-timeout` or the load ends.
-`held.json` says how long that was. Give the report time to grow first. It needs about 100 MB for ten minutes.
+customer at 160 KB per second, until the gateway cuts it after `audit.database.report-timeout`, 10 minutes, or the load ends.
+`held.json` and `heldReport` in the result say how long that was planned and how long it was. The run fails if the download ended
+more than 10 seconds too early, because it then shows little of what a long one costs. Give the report time to grow first.
+It needs about 100 MB for ten minutes.
 Compare the result with that of a run without it.
 
 ### Run several copies
@@ -435,6 +442,8 @@ the next loss comes after that. The engine says when the copy ended and started.
 - **`LOSS_RULE=relaxed`** allows 30 seconds for search and for the start of sending during that minute.
   The limits for acceptance, 2 seconds, and for alerts, 30 seconds, stay the same.
   The rest of the steady load is judged without that time and keeps all limits.
+- **One run answers for both rules.** The summary, and `lossRules` in the file, state the outcome and its reasons with each of them,
+  from the same measurements. The verdict and the exit code follow the chosen rule. The checks after the verdict are the same for both.
 - **Nothing may be lost** with either rule. All events and alerts have to arrive, and the final checks stay
   exact except for what a loss explains:
 
@@ -450,7 +459,9 @@ the next loss comes after that. The engine says when the copy ended and started.
   copy of intake or of the gateway did no work after its return. The final checks see that every copy of
   enrichment and alerting has partitions again. The shares of the copies of intake are compared only outside the losses.
 - A copy that the balancer takes out of service without a loss gets a note. It was too slow for two checks.
-- How often a sender may be refused during a loss has not been agreed. The attempts are only reported.
+- How often a sender may be refused during a loss has not been agreed. The attempts and [the longest run of refusals](#read-the-result) are only reported.
+- A request breaks a moment before the engine notes the end of its copy. The runner therefore also notes when it was about to
+  end the copy, `askedAt`. From then on the loss explains a request without an answer. The minute of a loss counts from the end of the copy.
 
 `losses.txt` has the times of the engine. In `result.json` they are under `losses`, and `judged` has the slowest customer
 of each part of the run. `bash docker/stress/order.test.sh` checks the check of the order without Docker.
@@ -538,27 +549,32 @@ machine affects all of them. Each run has its own folder with `run.log`,
 Runs that have finished are kept, and an interrupted one starts over. The series stops when less than
 `MIN_FREE_GB` (25) are free. Settings in the environment apply to every line that does not set them.
 Only the settings in the tables for measured runs and alert delivery are accepted, except `RESULTS`.
+A line with `COLLECTOR=1` is a [run of the collector](#measure-the-enrolled-mysql-collector) and takes the settings in the table there.
 Each run keeps its settings in `settings`. If they changed since a finished run, the series
-stops before its first run. Take another name or folder then.
+stops before its first run. Take another name or folder then. A run with invalid settings ends the series and is not kept as finished.
 
 The table shows the median and the range. Times are those of the slowest customer. Only runs
 with exit code 0 or 3 count. The others are listed below the table with the reason.
 An event that never finished counts as `never`, which is slower than any time.
 A configuration whose runs used different settings gets no figures, and the exit code is 1.
-Two configurations with the same settings are pointed out.
+Two configurations with the same settings are pointed out. For runs that lost a copy a line below the table says
+how many met all limits [with either rule](#lose-a-copy). It includes runs that one of the rules left undecided.
+Runs of the collector have a table of their own.
 
 `bash docker/stress/series.test.sh` checks without Docker which lists are refused.
 
 ### Qualify a build
 
 [qualification.list](qualification.list) has all runs for the agreed load: 5,000 events per second in total and
-2,000 from the largest customer, three copies of intake and two of each other service.
+2,000 from the largest customer, three copies of intake and two of each other service. It also has the run for one
+MySQL collector with 250 rows per second, which was agreed separately.
 
 | Configuration | What it adds | Minutes for one run |
 | --- | --- | ---: |
-| `agreed` | A burst of 10,000 per second for 30 seconds, and auditors at work | 10 |
+| `agreed` | A burst of 10,000 per second for 30 seconds, and auditors at work until the end of the burst or later | 10 |
 | `complete` | The same, with the loss of a copy of each service | 20 |
 | `customers-100` | 100 customers, without auditors | 13 |
+| `collector` | One collector at 250 rows per second in a stack of its own, stopped for 30 seconds and started again. It has to keep up, to catch up and to store 95% of the rows within 10 seconds of their acceptance. | 8 |
 | `headroom` | 6,500 events per second, without auditors | 9 |
 | `hanging` | 40 customers. 20 receivers never answer and one is slow. Without auditors. | 15 |
 
@@ -566,14 +582,17 @@ Two configurations with the same settings are pointed out.
 LOSS_RULE=strict DATABASE_MEMORY_MB=384 REPEATS=3 bash docker/stress/series.sh docker/stress/qualification.list target/stress/qualification
 ```
 
-These times are estimates from shorter and slower runs. Three repeats take about three and a half hours. Close other programs,
+These times are estimates from shorter and slower runs. Three repeats take about four hours. Close other programs,
 and keep the PC awake. Every run builds the checkout as it is then, so do not change it before the series ends. Two rules are not in the list,
 because they decide what a pass means: the limits [during a loss](#lose-a-copy) and the
 [memory of the database](../../docs/DATABASE.md#memory). Without them the runs use the strict rule and 384 MB.
 Take another folder for other rules. A build is qualified only for the rules that the table names, and
-only if every run of every configuration has met its limits.
+only if every run of every configuration has met its limits, the collector included. The rule for a loss decides only about `complete`,
+and the output [answers for both](#lose-a-copy), so one series is enough for either. The memory needs a series for each value.
+Neither rule applies to the collector. Its stack has one copy of each service, 384 MB for the database and the limits that intake ships with.
 
-The runs use `QUALIFICATION=1`. It adds limits that a run otherwise only reports:
+The runs use `QUALIFICATION=1`. With it a run accepts no other limits than the agreed ones and needs alert delivery without a cooldown, so
+a setting that was left in the shell cannot relax the result. It also adds limits that a run otherwise only reports:
 
 - **The burst and the time after it** have the same limits as the steady load. Until its queue is empty, the largest
   customer may be 30 seconds behind the schedule.
@@ -702,7 +721,11 @@ on, starts it again and lets it catch up. Then it waits for the rows that are le
 | `COLLECTOR_POLL_MS`, `COLLECTOR_BATCH_SIZE` | 15000, 500 | The settings `agent.poll-ms` and `agent.batch-size`. The defaults are what the agent ships with. |
 | `SEARCH_LIMIT_MS` | 10000 | Limit for the time from acceptance to search, for 95% of the scored rows |
 | `CLOCK_LIMIT_MS`, `LATE_LIMIT_MS`, `OTHER_CPU_LIMIT_PERCENT` | 250, 1000, 10 | When a run is unfit to score |
+| `QUALIFICATION` | 0 | 1 refuses other limits and other settings of the collector than the defaults. The rate is still yours to set. |
 | `RESULTS` | `target/stress/<project>` | Folder for the full result and the records behind it |
+
+The agreed rate is 250 rows per second. [The qualification of a build](#qualify-a-build) includes it, and
+`RATE=250 QUALIFICATION=1 MEASURE_SECONDS=120 bash docker/stress/collector.sh` runs it alone.
 
 Settings of measured runs that are still in the shell do not apply here, and intake has the limits that it
 ships with. `bash docker/stress/collector-settings.test.sh` checks both without starting anything.

@@ -13,7 +13,7 @@ const load = JSON.parse(read('load.json'));
 const journal = JSON.parse(read('journal.json'));
 const complete = JSON.parse(read('complete.json'));
 const result = {
-  revision: process.env.REVISION, takenAt: new Date(load.startedAt).toISOString(), settings: s,
+  tool: 'collector', revision: process.env.REVISION, takenAt: new Date(load.startedAt).toISOString(), settings: s,
   ...score({settings: s, project: process.env.PROJECT, load, issued: Number(process.argv[2]),
     rows: lines('rows.txt').map(line => line.split('\t')).map(([time, marker, who]) => [Number(time), marker === '-' ? '' : marker, who]),
     requests: journal.requests, sentUnexpected: journal.violations, samples: lines('samples.jsonl').map(JSON.parse),

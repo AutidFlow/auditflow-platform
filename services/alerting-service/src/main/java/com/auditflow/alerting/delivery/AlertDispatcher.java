@@ -55,6 +55,8 @@ class AlertDispatcher implements SmartLifecycle {
     static final String NOTIFICATIONS = "auditflow.alerting.notifications";
     /** Alerts that are waiting to be sent, or to be tried again. */
     static final String PENDING = "auditflow.alerting.pending";
+    /** The age of the oldest of them, without those whose next attempt is planned for later. */
+    static final String OLDEST = "auditflow.alerting.oldest";
 
     /** At shutdown, for what is on its way: longer than the slowest answers, well within the 30 seconds ECS gives. */
     private static final Duration PATIENCE = Duration.ofSeconds(20);
@@ -107,6 +109,10 @@ class AlertDispatcher implements SmartLifecycle {
         outbox.whenRecorded(wake::release);
         Gauge.builder(PENDING, outbox, AlertOutbox::pending)
                 .description("Alerts waiting to be sent, or to be tried again")
+                .register(registry);
+        Gauge.builder(OLDEST, outbox, AlertOutbox::oldest)
+                .description("Age of the oldest alert that waits, without those whose next attempt is planned for later")
+                .baseUnit("seconds")
                 .register(registry);
     }
 

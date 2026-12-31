@@ -8,7 +8,8 @@ import {explained} from './copies.mjs';
 import {diskUse} from './disk.mjs';
 import {parts, retries} from './judge.mjs';
 import {checkLookups, LOOKUP_LIMIT_MS, visibility} from './lookups.mjs';
-import {happened, unanswered} from './losses.mjs';
+import {happened, LOSS_RULES, unanswered} from './losses.mjs';
+import {refusedInARow} from './refusal.mjs';
 import {clockError, highest, plus, round, sum, waiting} from './percentiles.mjs';
 import {publication, WORKERS_PER_COPY} from './publication.mjs';
 import {FIRST_MINUTE_MS} from './schedule.mjs';
@@ -167,7 +168,7 @@ export function hardware(text, project, from, to) {
 
 // When the balancer of the loader took a lost copy out of service and when it came back.
 function inService(loss, changes) {
-  const own = (changes[loss.service] ?? []).filter(c => c.copy === loss.copy - 1 && c.at >= loss.fromMs);
+  const own = (changes[loss.service] ?? []).filter(c => c.copy === loss.copy - 1 && c.at >= loss.askedMs);
   const at = change => change ? round(change.at) : null;
   const out = own.find(c => !c.inService);
   return {...loss, outMs: at(out), backMs: at(own.find(c => c.inService && c.at > out?.at))};
@@ -185,7 +186,7 @@ function checkBalancer(lost, changes, batches, lookups) {
   }
   for (const [service, list] of Object.entries(changes)) {
     for (const {copy, at} of list.filter(c => !c.inService)) {
-      if (lost.some(l => l.service === service && l.copy === copy + 1 && at >= l.fromMs && at <= (l.backMs ?? Infinity))) continue;
+      if (lost.some(l => l.service === service && l.copy === copy + 1 && at >= l.askedMs && at <= (l.backMs ?? Infinity))) continue;
       notes.push(`Copy ${copy + 1} of ${service} was taken out of service after ${round(at / 1000)} s, although it was not lost.`);
     }
   }
@@ -266,7 +267,7 @@ function judge(name, measured, limits) {
   return {missed, undecided};
 }
 
-export function score({settings, run, stored, aside, samples, clocks, stats, project, machine, lookups, alerts, receipts, clockSamples, reader, analyzed, diagnosis, losses = []}) {
+export function score({settings, run, stored, aside, samples, clocks, stats, project, machine, lookups, alerts, receipts, clockSamples, reader, analyzed, diagnosis, losses = [], held = null}) {
   const {limits, rules} = settings;
   const changes = run.service ?? {};
   const {lost: gone, problems} = happened(settings.losses.planned, settings.losses.lostSeconds, losses, run.startedAtMs);
@@ -288,20 +289,19 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
     }
     const early = own.filter(b => b.due < FIRST_MINUTE_MS);
     if (early.length) phases.firstMinute = measure(early, visible);
-    const refusals = {};
-    for (const b of run.batches.filter(b => b.customer === customer)) {
-      for (const [kind, n] of Object.entries(b.refusals)) refusals[kind] = (refusals[kind] ?? 0) + n;
-    }
+    const refusals = {}, sent = run.batches.filter(b => b.customer === customer);
+    for (const b of sent) for (const [kind, n] of Object.entries(b.refusals)) refusals[kind] = (refusals[kind] ?? 0) + n;
     customers[customer] = {events: volume[customer], unfinished: unfinishedStages(own), refusals,
-      mostAttempts: highest(own.map(b => b.attempts)), ...phases};
+      longestRefusals: highest(sent.map(b => refusedInARow(b.refusals))), mostAttempts: highest(own.map(b => b.attempts)), ...phases};
   }
   const stages = Object.fromEntries(STAGES.map(s => [s, sum(roster.map(c => customers[c].unfinished[s]))]));
   const unfinished = {total: sum(Object.values(stages)), ...stages};
   const published = joined.flatMap(b => b.groups.map(g => g.published));
   const largest = roster.reduce((a, b) => volume[b] > volume[a] ? b : a);
   const steadyEnd = (settings.warmupSeconds + settings.steadySeconds) * 1000, burst = settings.burstSeconds > 0;
-  const judgedParts = parts({limits, rules, lost, batches: joined, largest, burstEndMs: steadyEnd + settings.burstSeconds * 1000});
-  const delivery = settings.delivery && scoreDelivery({settings, joined, alerts, receipts, clockSamples, toLoader, parts: judgedParts.filter(p => p.alerts)});
+  const partsFor = loss => parts({limits, rules: {...rules, loss}, lost, batches: joined, largest, burstEndMs: steadyEnd + settings.burstSeconds * 1000});
+  // The limit for alerts and the alerts that it is applied to are the same with both rules for a loss.
+  const delivery = settings.delivery && scoreDelivery({settings, joined, alerts, receipts, clockSamples, toLoader, parts: partsFor(rules.loss).filter(p => p.alerts)});
   const queued = delivery?.queued ?? null;
   for (const customer of roster) {
     customers[customer].atStart = atStart(joined.filter(b => b.customer === customer), queued && queued.filter(a => a.customer === customer), settings.warmupSeconds * 1000);
@@ -309,25 +309,31 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   const emptyAfterMs = published.includes(null) || unfinished.total || delivery?.waiting ? null
     : Math.max(0, round(highest([...published, ...delivery?.finished ?? []]) - run.endMs));
 
-  const missed = [], undecided = [];
-  const judged = judgedParts.map(({name, events, limits: limitsOf}) => {
-    const worst = {};
-    if (events) {
-      for (const customer of roster) {
-        const own = joined.filter(b => b.customer === customer && events(b));
-        if (!own.length) continue;
-        const measured = measure(own, visible);
-        const found = judge(customer + name, measured, limitsOf(customer));
-        missed.push(...found.missed);
-        undecided.push(...found.undecided);
-        for (const [figure, {p95}] of [['accepted', measured.accepted.fromFirstAttempt], ['searchable', measured.searchable.fromFirstAttempt], ['firstSent', measured.firstSent]]) {
-          if (!worst[figure] || (p95 ?? Infinity) > (worst[figure].p95 ?? Infinity)) worst[figure] = {customer, p95};
+  // The limits for events with one of the rules for a loss.
+  function judgeParts(loss) {
+    const missed = [], undecided = [];
+    const judged = partsFor(loss).map(({name, events, limits: limitsOf}) => {
+      const worst = {};
+      if (events) {
+        for (const customer of roster) {
+          const own = joined.filter(b => b.customer === customer && events(b));
+          if (!own.length) continue;
+          const measured = measure(own, visible);
+          const found = judge(customer + name, measured, limitsOf(customer));
+          missed.push(...found.missed);
+          undecided.push(...found.undecided);
+          for (const [figure, {p95}] of [['accepted', measured.accepted.fromFirstAttempt], ['searchable', measured.searchable.fromFirstAttempt], ['firstSent', measured.firstSent]]) {
+            if (!worst[figure] || (p95 ?? Infinity) > (worst[figure].p95 ?? Infinity)) worst[figure] = {customer, p95};
+          }
         }
       }
-    }
-    const told = delivery?.judged.find(j => j.name === name)?.worst;
-    return {name, worst: {...worst, ...told && {delivered: told}}};
-  });
+      const told = delivery?.judged.find(j => j.name === name)?.worst;
+      return {name, worst: {...worst, ...told && {delivered: told}}};
+    });
+    return {judged, missed, undecided};
+  }
+  // From here on both lists are for what no rule for a loss changes.
+  const missed = [];
   const {missed: tooOften, ...repeated} = retries(joined, lost);
   if (rules.qualification) missed.push(...tooOften);
   if (unfinished.total) missed.push(`${unfinished.total} events did not finish before the drain deadline`);
@@ -384,11 +390,6 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   if (!checked.confirmed && scored.some(b => b.groups.some(g => g.stored !== null))) unfit.push('No gateway look-up confirmed a commit time');
   const unsampled = longestGap(series.map(q => q.atMs), 0, run.endMs);
   if (!series.length || unsampled > QUEUE_GAP_MS) unfit.push(`Waiting events were not sampled for ${round(unsampled / 1000)} s`);
-  // A limit that was missed for certain decides the run without them.
-  if (!missed.length) unfit.push(...undecided);
-  // Whatever it measured, such a run says nothing about normal operation.
-  if (settings.pause && !missed.length) unfit.push('A stage was paused on purpose');
-
   const sentSteady = run.batches.filter(b => b.phase === 'steady');
   const away = lost.filter(l => l.service === 'intake');
   const calm = sentSteady.filter(b => !away.some(l => (b.attempted ?? b.due) >= l.fromMs && (b.attempted ?? b.due) <= Math.max(l.toMs, l.backMs ?? Infinity)));
@@ -402,19 +403,39 @@ export function score({settings, run, stored, aside, samples, clocks, stats, pro
   if (settings.analyze && !refreshed) unfit.push('The statistics were not refreshed as planned');
   if (refreshed) notes.push(`The statistics of ${settings.analyze.tables.join(' and ')} were refreshed on purpose after ${round(refreshed.fromMs / 1000)} s. The product does not do that.`);
   if (settings.diagnose) notes.push('The diagnosis took part of the time of the database.');
+  if (settings.auditors) notes.push(`Auditors worked from second ${settings.auditors.fromSeconds} to second ${settings.auditors.toSeconds} of the load.`);
+  if (settings.heldReport) {
+    if (held) notes.push(`A report was held for ${held.heldSeconds} s from second ${settings.heldReport.atSeconds} of the load.`);
+    else unfit.push('No report was held as planned');
+  }
+
+  // The outcome with one of the rules for a loss, from the same measurements as with the other one.
+  function outcome(loss) {
+    const own = judgeParts(loss);
+    const allMissed = [...own.missed, ...missed];
+    // A limit that was missed for certain decides the run without what the records leave open.
+    // Whatever it measured, a run with a paused stage says nothing about normal operation.
+    const allUnfit = [...unfit, ...allMissed.length ? [] : [...own.undecided, ...settings.pause ? ['A stage was paused on purpose'] : []]];
+    // A delivery to the wrong place is a failed check, whatever else was measured.
+    return {verdict: delivery?.breaches.length ? 'breach' : allUnfit.length ? 'unfit' : allMissed.length ? 'missed' : 'pass',
+      missed: allMissed, unfit: allUnfit, judged: own.judged};
+  }
+  const chosen = outcome(rules.loss);
 
   const p95 = c => customers[c].steady?.searchable.fromFirstAttempt.p95;
   const slower = (a, b) => (p95(b) ?? Infinity) > (p95(a) ?? Infinity) ? b : a;
   return {
-    // A delivery to the wrong place is a failed check, whatever else was measured.
-    verdict: delivery?.breaches.length ? 'breach' : unfit.length ? 'unfit' : missed.length ? 'missed' : 'pass',
+    verdict: chosen.verdict,
     // What the verdict means depends on these.
     rules,
-    missed, unfit, unfinished, emptyAfterMs, firstMinuteScored: window[0] < FIRST_MINUTE_MS,
+    missed: chosen.missed, unfit: chosen.unfit,
+    // So one run answers for either rule. The verdict above and the exit code follow the chosen one.
+    ...settings.losses.planned.length && {lossRules: Object.fromEntries(LOSS_RULES.map(loss => [loss, loss === rules.loss ? chosen : outcome(loss)]))},
+    unfinished, emptyAfterMs, firstMinuteScored: window[0] < FIRST_MINUTE_MS,
     worst: roster.reduce(slower),
     smallest: roster.reduce((a, b) => volume[b] <= volume[a] ? b : a),
-    largest, judged, losses: lost, unanswered: unanswered(run.batches, lost), retries: repeated,
-    notes, analyzed: refreshed, reader, copies: shares,
+    largest, judged: chosen.judged, losses: lost, unanswered: unanswered(run.batches, lost), retries: repeated,
+    notes, analyzed: refreshed, reader, ...settings.heldReport && {heldReport: held}, copies: shares,
     ...diagnosis && {publication: publication({...diagnosis, toLoader, workers: WORKERS_PER_COPY * settings.copies.enrichment}),
       claiming: claiming({...diagnosis, toLoader, copies: settings.copies.alerting})},
     customers, ...delivery && {delivery: delivery.result},

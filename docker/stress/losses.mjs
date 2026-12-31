@@ -7,6 +7,8 @@ import {plus, round} from './percentiles.mjs';
 export const LOSS_MS = 60000;
 // Then the copy is back and has worked under load before the next one goes.
 const RECOVERY_SECONDS = 60;
+// Which limits hold while a copy is lost. The first is the default.
+export const LOSS_RULES = ['strict', 'relaxed'];
 // With the relaxed rule, search and the start of sending have this long. Everything else keeps its limit.
 const RELAXED_MS = 30000;
 // The runner needs a moment to reach the engine.
@@ -42,7 +44,8 @@ export const lossRule = (rule, limits) => rule === 'strict' ? limits
   : {...limits, searchMs: Math.max(limits.searchMs, RELAXED_MS), scheduleMs: Math.max(limits.scheduleMs, RELAXED_MS)};
 
 // What the runner did, compared with the plan. The times are those of the engine,
-// which shares its clock with the loader.
+// which shares its clock with the loader. `askedMs` is just before the copy was killed. Its connections break
+// a moment before the engine notes that it has ended, so nothing that a broken connection shows can be compared with `fromMs`.
 export function happened(planned, lostSeconds, rows, startedAtMs) {
   const time = text => text ? round(Date.parse(text) - startedAtMs) : null;
   const lost = [], problems = [];
@@ -53,7 +56,7 @@ export function happened(planned, lostSeconds, rows, startedAtMs) {
       return;
     }
     const fromMs = time(row.killedAt), startedMs = time(row.startedAt), healthyMs = time(row.healthyAt);
-    lost.push({service: plan.service, copy: plan.copy, fromMs, toMs: fromMs + LOSS_MS, startedMs, healthyMs});
+    lost.push({service: plan.service, copy: plan.copy, askedMs: time(row.askedAt) ?? fromMs, fromMs, toMs: fromMs + LOSS_MS, startedMs, healthyMs});
     const late = round(fromMs / 1000 - plan.atSeconds), away = round(plus(startedMs, fromMs) / 1000);
     if (Math.abs(late) > PUNCTUAL_SECONDS) problems.push(`${capital(name)} was lost ${late} s after its time`);
     if (startedMs === null || healthyMs === null) problems.push(`${capital(name)} did not come back`);
@@ -64,9 +67,9 @@ export function happened(planned, lostSeconds, rows, startedAtMs) {
 
 // Whether a loss can have delayed a batch or an alert: it was due during the
 // loss, or it was due before and still under way when the copy went.
-export function affected({fromMs, toMs}, item) {
+export function affected({fromMs, askedMs = fromMs, toMs}, item) {
   if (item.due >= toMs) return false;
-  const under = at => at === null || at > fromMs;
+  const under = at => at === null || at > askedMs;
   return item.due >= fromMs || (item.groups ? item.groups.some(g => under(g.stored)) : under(item.confirmed));
 }
 
@@ -79,7 +82,7 @@ export function unanswered(batches, lost) {
   let unexplained = 0;
   for (const b of batches) {
     const own = (b.unanswered ?? []).filter(([asked, ended, copy]) =>
-      intake.some(l => copy === l.copy - 1 && ended >= l.fromMs && asked <= (l.healthyMs ?? Infinity)));
+      intake.some(l => copy === l.copy - 1 && ended >= l.askedMs && asked <= (l.healthyMs ?? Infinity)));
     unexplained += (b.unanswered?.length ?? 0) - own.length;
     if (own.length) repeated.push([b.customer, b.first, b.count, own.length]);
   }

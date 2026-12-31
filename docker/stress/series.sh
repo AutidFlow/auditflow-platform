@@ -18,18 +18,23 @@ repeats=${REPEATS:-3} min_free_gb=${MIN_FREE_GB:-25}
 [[ "$repeats" =~ ^[1-9][0-9]?$ && "$min_free_gb" =~ ^[0-9]{1,4}$ ]] || { echo "REPEATS must be 1..99 and MIN_FREE_GB a number" >&2; exit 2; }
 
 # What a measured run takes. It discards or sets all others itself, such as LARGEST.
-known=(TENANTS RATE BATCH LARGEST_PERCENT WARMUP_SECONDS MEASURE_SECONDS BURST_RATE BURST_SECONDS AFTER_BURST_SECONDS
+measured=(TENANTS RATE BATCH LARGEST_PERCENT WARMUP_SECONDS MEASURE_SECONDS BURST_RATE BURST_SECONDS AFTER_BURST_SECONDS
   DRAIN_SECONDS INTAKE_COPIES ENRICHMENT_COPIES ALERTING_COPIES GATEWAY_COPIES LIVE_READER DIAGNOSE ANALYZE_AT ANALYZE_TABLES
   PAUSE_STAGE PAUSE_AT PAUSE_SECONDS ACCEPT_LIMIT_MS SCHEDULE_LIMIT_MS SEARCH_LIMIT_MS EMPTY_LIMIT_SECONDS
   CLOCK_LIMIT_MS OWN_DELAY_LIMIT_MS OTHER_CPU_LIMIT_PERCENT DELIVERY DELIVERY_LIMIT_MS COOLDOWN_SECONDS
   RECEIVERS RECEIVER_SLOW_MS RECEIVER_RETRY_AFTER_SECONDS AUDITORS LOSE LOST_SECONDS LOSS_RULE DATABASE_MEMORY_MB
   CUSTOMER_RATE_LIMIT CUSTOMER_BURST QUALIFICATION HOLD_REPORT)
+# What a run of the collector takes. A line with COLLECTOR=1 is one.
+collector=(COLLECTOR RATE WARMUP_SECONDS MEASURE_SECONDS STOP_SECONDS CATCH_UP_SECONDS DRAIN_SECONDS REFUSED_ROWS HISTORY_ROWS
+  COLLECTOR_POLL_MS COLLECTOR_BATCH_SIZE SEARCH_LIMIT_MS CLOCK_LIMIT_MS LATE_LIMIT_MS OTHER_CPU_LIMIT_PERCENT QUALIFICATION)
 
-# Fills settings with the words of a line. Quotes keep a value with spaces together.
+# Fills settings with the words of a line, and known and runner with what its kind of run takes.
+# Quotes keep a value with spaces together.
 read_settings() {
   local words setting
   words=$(xargs -n1 printf '%s\n' <<<"$1") || return 1
-  settings=()
+  settings=() known=("${measured[@]}") runner=(docker/stress/run.sh --measured)
+  if grep -qx COLLECTOR=1 <<<"$words"; then known=("${collector[@]}") runner=(docker/stress/collector.sh); fi
   while IFS= read -r setting; do
     [[ -n "$setting" ]] || continue
     # A misspelt setting would silently compare a configuration with itself.
@@ -83,11 +88,12 @@ for ((n=1; n<=repeats; n++)); do
     read_settings "${lines[i]}"
     echo "${names[i]}, run $n of $repeats: ${settings[*]-}"
     code=0
-    env ${settings[@]+"${settings[@]}"} RESULTS="$results" bash docker/stress/run.sh --measured > "$results/run.log" 2>&1 </dev/null || code=$?
-    echo "$code" > "$results/exit"
+    env ${settings[@]+"${settings[@]}"} RESULTS="$results" bash "${runner[@]}" > "$results/run.log" 2>&1 </dev/null || code=$?
     echo "  exit $code"
-    # The other runs would end the same way.
+    # The settings were refused, so nothing was measured. The other runs would end the same way. Without
+    # an exit file the run is not taken for a finished one when the series goes on.
     if (( code == 2 )); then tail -n 3 "$results/run.log" >&2; exit 2; fi
+    echo "$code" > "$results/exit"
   done
 done
 

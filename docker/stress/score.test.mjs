@@ -299,6 +299,29 @@ test('without a burst the drain counts from the end of the load', () => {
   assert.equal(drain.queues.undelivered, undefined);
 });
 
+test('the longest run of refusals belongs to one batch of one customer', () => {
+  const r = fixture(({run}) => {
+    const own = run.batches.filter(b => b.customer === 'load-02');
+    own[2].refusals = {'429-event-capacity': 7, '503': 2, connection: 4};
+    own[3].refusals = {'429-event-capacity': 5};
+    // Refusals of the warm-up count too.
+    own[0].phase = 'warmup';
+    own[0].refusals = {'429-event-capacity': 3};
+  });
+  assert.deepEqual([r.customers['load-01'].longestRefusals, r.customers['load-02'].longestRefusals], [0, 9]);
+  assert.equal(r.customers['load-02'].refusals['429-event-capacity'], 15);
+});
+
+test('auditors and a held report are named in the result', () => {
+  assert.ok(fixture(undefined, {MEASURE_SECONDS: '100', AUDITORS: '1'}).notes.includes('Auditors worked from second 5 to second 86 of the load.'));
+  const env = {MEASURE_SECONDS: '100', HOLD_REPORT: '20'}, held = {plannedSeconds: 76, heldSeconds: 76, megabytes: 12, ended: 'given up'};
+  const r = fixture(input => { input.held = held; }, env);
+  assert.ok(r.notes.includes('A report was held for 76 s from second 20 of the load.'));
+  assert.deepEqual(r.heldReport, held);
+  assert.match(fixture(undefined, env).unfit.join(), /No report was held as planned/);
+  assert.equal('heldReport' in fixture(), false);
+});
+
 test('the use of the disk is part of the result, or the reason why it is unknown', () => {
   assert.deepEqual(fixture().hardware.disk, {unavailable: 'the loader did not record it'});
   const disk = writes => ({reads: 0, readBytes: 0, readMs: 0, writes, writtenBytes: 0, writeMs: writes, busyMs: 0, flushes: null, flushMs: null, pressureMs: null});
@@ -455,7 +478,7 @@ test('a run with a lost copy names its rules and what happened to the copy', () 
   const r = withLoss();
   assert.deepEqual([r.verdict, r.missed, r.unfit], ['pass', [], []]);
   assert.deepEqual(r.rules, {loss: 'strict', databaseMemoryMb: 384, customerEventsPerSecond: 6000, customerBurst: 20000, qualification: false});
-  assert.deepEqual(r.losses, [{...LOSS, fromMs: 70000, toMs: 130000, startedMs: 100000, healthyMs: 117000, outMs: 71500, backMs: 118000}]);
+  assert.deepEqual(r.losses, [{...LOSS, askedMs: 70000, fromMs: 70000, toMs: 130000, startedMs: 100000, healthyMs: 117000, outMs: 71500, backMs: 118000}]);
   assert.deepEqual(r.judged.map(j => j.name), ['', ', while copy 2 of intake was lost']);
   assert.deepEqual(r.judged[1].worst.searchable, {customer: 'load-01', p95: 1000});
 });
@@ -469,6 +492,46 @@ test('a delay during a loss counts, although the whole steady load hides it', ()
   const relaxed = withLoss(late, {LOSS_RULE: 'relaxed'});
   assert.deepEqual([relaxed.verdict, relaxed.rules.loss], ['pass', 'relaxed']);
   assert.match(withLoss(slow('load-02', 71000, 79000, 31000), {LOSS_RULE: 'relaxed'}).missed.join(), /lost: 95% searchable within 31000 ms, limit 30000 ms/);
+});
+
+test('one run states its outcome under both rules, and the chosen one decides', () => {
+  const late = slow('load-02', 71000, 79000, 12000), reason = 'load-02, while copy 2 of intake was lost: 95% searchable within 12000 ms, limit 10000 ms';
+  for (const loss of ['strict', 'relaxed']) {
+    const r = withLoss(late, {LOSS_RULE: loss});
+    assert.deepEqual(Object.entries(r.lossRules).map(([name, o]) => [name, o.verdict, o.missed]), [['strict', 'missed', [reason]], ['relaxed', 'pass', []]]);
+    assert.deepEqual([r.verdict, r.missed], [r.lossRules[loss].verdict, r.lossRules[loss].missed]);
+    assert.deepEqual(r.lossRules[loss].judged, r.judged);
+  }
+  // The relaxed rule also judges the steady load without the time of the loss.
+  const {strict, relaxed} = withLoss(slow('load-01', 60000, 79000, 12000)).lossRules;
+  assert.match(strict.missed.join(), /^load-01: 95% searchable within 12000 ms/);
+  assert.deepEqual(relaxed.missed, withLoss(slow('load-01', 60000, 79000, 12000), {LOSS_RULE: 'relaxed'}).missed);
+  // Without a loss there is nothing to decide.
+  assert.equal('lossRules' in fixture(), false);
+});
+
+test('what no rule for a loss changes counts under both', () => {
+  const both = change => Object.values(withLoss(change).lossRules).map(o => [o.verdict, o.missed, o.unfit]);
+  const accept = both(({run}) => { for (const b of run.batches) if (b.due > 140000 && b.due < 160000) b.accepted = b.attempted + 2500; });
+  assert.deepEqual(accept, Array(2).fill(['missed', ['load-01: 95% accepted within 2500 ms, limit 2000 ms', 'load-02: 95% accepted within 2500 ms, limit 2000 ms'], []]));
+  for (const [verdict, , unfit] of both(({run}) => { run.service.intake.pop(); })) {
+    assert.equal(verdict, 'unfit');
+    assert.match(unfit.join(), /did no work after its loss/);
+  }
+});
+
+test('a copy that leaves a moment before the engine saw it end left because of the loss', () => {
+  const r = withLoss(input => {
+    input.run.service.intake[0].at = 69980;
+    input.losses[0].askedAt = iso(69700);
+    const b = input.run.batches.find(b => b.customer === 'load-01' && b.first === 3400);
+    Object.assign(b, {tried: [0, 1, 1], answered: [0, 0, 1], attempts: 2, unanswered: [[69000, 69980, 1]], refusals: {connection: 1}});
+  });
+  assert.deepEqual([r.verdict, r.unfit, r.notes], ['pass', [], []]);
+  assert.equal(r.losses[0].outMs, 69980);
+  assert.deepEqual(r.unanswered, {repeated: [['load-01', 3400, 100, 1]], unexplained: 0});
+  // The judged minute still begins when the copy was gone.
+  assert.deepEqual([r.losses[0].fromMs, r.losses[0].toMs], [70000, 130000]);
 });
 
 test('the relaxed rule changes nothing for acceptance and nothing outside the loss', () => {

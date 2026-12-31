@@ -19,6 +19,7 @@ services:
       CLOCK_LIMIT_MS: ${CLOCK_LIMIT_MS:-}
       LATE_LIMIT_MS: ${LATE_LIMIT_MS:-}
       OTHER_CPU_LIMIT_PERCENT: ${OTHER_CPU_LIMIT_PERCENT:-}
+      QUALIFICATION: ${QUALIFICATION:-}
 
   demo-mysql:
     environment:

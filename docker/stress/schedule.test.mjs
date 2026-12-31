@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import test from 'node:test';
+import {settings as collectorSettings} from './collector-plan.mjs';
 import {copyFor, plan, settings} from './schedule.mjs';
 
 const sends = (p, customer) => [...p.sends(customer)];
@@ -143,11 +144,43 @@ test('statistics are refreshed on purpose only when a time is given', () => {
 
 test('the rules that wait for a decision have the strict value until one is chosen', () => {
   assert.deepEqual(settings({}).rules, {loss: 'strict', databaseMemoryMb: 384, customerEventsPerSecond: 6000, customerBurst: 20000, qualification: false});
-  assert.deepEqual(settings({LOSS_RULE: 'relaxed', DATABASE_MEMORY_MB: '1536', CUSTOMER_RATE_LIMIT: '3000', CUSTOMER_BURST: '60000', QUALIFICATION: '1'}).rules,
+  assert.deepEqual(settings({LOSS_RULE: 'relaxed', DATABASE_MEMORY_MB: '1536', CUSTOMER_RATE_LIMIT: '3000', CUSTOMER_BURST: '60000', QUALIFICATION: '1', DELIVERY: '1', MEASURE_SECONDS: '120'}).rules,
     {loss: 'relaxed', databaseMemoryMb: 1536, customerEventsPerSecond: 3000, customerBurst: 60000, qualification: true});
   assert.throws(() => settings({LOSS_RULE: 'none'}), /LOSS_RULE must be strict or relaxed/);
   // Anything else would be a third rule that nobody has proposed.
   assert.throws(() => settings({DATABASE_MEMORY_MB: '512'}), /DATABASE_MEMORY_MB must be 384 or 1536/);
+});
+
+test('a qualification refuses limits that were not agreed', () => {
+  const env = {QUALIFICATION: '1', DELIVERY: '1', MEASURE_SECONDS: '120'};
+  assert.doesNotThrow(() => settings({...env, SEARCH_LIMIT_MS: '10000', EMPTY_LIMIT_SECONDS: '300', COOLDOWN_SECONDS: '0'}));
+  for (const [name, value, agreed] of [['ACCEPT_LIMIT_MS', '3000', 2000], ['SCHEDULE_LIMIT_MS', '3000', 2000], ['SEARCH_LIMIT_MS', '20000', 10000],
+    ['EMPTY_LIMIT_SECONDS', '600', 300], ['DELIVERY_LIMIT_MS', '60000', 30000], ['CLOCK_LIMIT_MS', '1000', 250], ['OWN_DELAY_LIMIT_MS', '1000', 250],
+    ['OTHER_CPU_LIMIT_PERCENT', '90', 10], ['DELIVERY', '0', 1], ['COOLDOWN_SECONDS', '60', 0]]) {
+    assert.throws(() => settings({...env, [name]: value}), {message: `QUALIFICATION=1 needs ${name}=${agreed}`}, name);
+    // Without it a run may ask another question.
+    assert.doesNotThrow(() => settings({...env, QUALIFICATION: '0', [name]: value}), name);
+  }
+  assert.throws(() => settings({QUALIFICATION: '1'}), /needs DELIVERY=1/);
+});
+
+test('auditors work until the end of a burst, and shortly before the end of the load at the latest', () => {
+  assert.equal(settings({}).auditors, null);
+  assert.equal(settings({AUDITORS: '0'}).auditors, null);
+  assert.deepEqual(settings({AUDITORS: '1'}).auditors, {fromSeconds: 5, toSeconds: 105});
+  const burst = {AUDITORS: '1', BATCH: '500', BURST_RATE: '6000', BURST_SECONDS: '30'};
+  assert.deepEqual(settings({...burst, AFTER_BURST_SECONDS: '60'}).auditors, {fromSeconds: 5, toSeconds: 195});
+  assert.deepEqual(settings({...burst, AFTER_BURST_SECONDS: '5'}).auditors, {fromSeconds: 5, toSeconds: 150});
+  assert.deepEqual(settings(burst).auditors, {fromSeconds: 5, toSeconds: 150});
+  assert.throws(() => settings({AUDITORS: '2'}), /AUDITORS must be 0..1/);
+});
+
+test('a held report needs time before the end of the load', () => {
+  assert.equal(settings({}).heldReport, null);
+  assert.deepEqual(settings({HOLD_REPORT: '180', MEASURE_SECONDS: '780'}).heldReport, {atSeconds: 180, seconds: 655});
+  assert.deepEqual(settings({HOLD_REPORT: '55'}).heldReport, {atSeconds: 55, seconds: 60});
+  for (const HOLD_REPORT of ['56', '900']) assert.throws(() => settings({HOLD_REPORT}), /HOLD_REPORT must leave 65 seconds of the load, which lasts 120/);
+  assert.throws(() => settings({HOLD_REPORT: 'yes'}), /HOLD_REPORT must be/);
 });
 
 test('a copy is lost only within the scored time and only if another one is left', () => {
@@ -167,7 +200,10 @@ test('the list for a qualification has the agreed load and leaves the open rules
     const [, name, text] = /^([a-z0-9-]+):(.*)$/.exec(line);
     return [name, Object.fromEntries([...text.matchAll(/([A-Z_]+)=(?:"([^"]*)"|(\S+))/g)].map(([, key, quoted, plain]) => [key, quoted ?? plain]))];
   }));
-  assert.deepEqual([...runs.keys()], ['agreed', 'complete', 'customers-100', 'headroom', 'hanging']);
+  assert.deepEqual([...runs.keys()], ['agreed', 'complete', 'customers-100', 'collector', 'headroom', 'hanging']);
+  const {COLLECTOR, ...collector} = runs.get('collector');
+  assert.deepEqual([COLLECTOR, collectorSettings(collector).rate, collectorSettings(collector).qualification], ['1', 250, true]);
+  runs.delete('collector');
   for (const [name, env] of runs) {
     assert.ok(!('LOSS_RULE' in env || 'DATABASE_MEMORY_MB' in env), name);
     const s = settings(env), p = plan(s);
@@ -178,7 +214,11 @@ test('the list for a qualification has the agreed load and leaves the open rules
     assert.ok(p.steadyEndMs > 120000, name);
   }
   const {burstRate, burstSeconds} = settings(runs.get('agreed'));
-  assert.deepEqual([burstRate, burstSeconds, runs.get('agreed').AUDITORS], [10000, 30, '1']);
+  assert.deepEqual([burstRate, burstSeconds], [10000, 30]);
+  for (const name of ['agreed', 'complete']) {
+    const s = settings(runs.get(name));
+    assert.ok(s.auditors.toSeconds >= s.warmupSeconds + s.steadySeconds + s.burstSeconds, name);
+  }
   assert.deepEqual(settings(runs.get('complete')).losses.planned.map(l => l.service), ['intake', 'enrichment', 'alerting', 'gateway']);
   assert.equal(settings(runs.get('customers-100')).customers, 100);
 });

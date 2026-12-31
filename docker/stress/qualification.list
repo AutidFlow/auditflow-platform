@@ -1,8 +1,8 @@
 # The qualification of a build at the agreed load, for series.sh. The README explains it under "Qualify a build".
 # Two rules are not set here on purpose: LOSS_RULE and DATABASE_MEMORY_MB. Give them in the environment.
-# One repeat takes about 70 minutes on the PC of the README, so the default of three takes about three and a half hours.
+# One repeat takes about 80 minutes on the PC of the README, so the default of three takes about four hours.
 
-# The agreed steady load and burst, with auditors at work.
+# The agreed steady load and burst, with auditors at work until the end of the burst.
 agreed: RATE=5000 LARGEST_PERCENT=40 BATCH=500 DELIVERY=1 QUALIFICATION=1 CUSTOMER_RATE_LIMIT=3000 CUSTOMER_BURST=60000 INTAKE_COPIES=3 ENRICHMENT_COPIES=2 ALERTING_COPIES=2 GATEWAY_COPIES=2 AUDITORS=1 MEASURE_SECONDS=120 BURST_RATE=10000 BURST_SECONDS=30 AFTER_BURST_SECONDS=60
 
 # The same, and one copy of each service is lost and comes back during the steady load.
@@ -10,6 +10,9 @@ complete: RATE=5000 LARGEST_PERCENT=40 BATCH=500 DELIVERY=1 QUALIFICATION=1 CUST
 
 # The agreed steady load from 100 customers.
 customers-100: TENANTS=100 RATE=5000 LARGEST_PERCENT=40 BATCH=500 DELIVERY=1 QUALIFICATION=1 CUSTOMER_RATE_LIMIT=3000 CUSTOMER_BURST=60000 INTAKE_COPIES=3 ENRICHMENT_COPIES=2 ALERTING_COPIES=2 GATEWAY_COPIES=2 MEASURE_SECONDS=90
+
+# One MySQL collector with the agreed 250 rows per second, a stop and a restart. The two rules above do not apply to it.
+collector: COLLECTOR=1 RATE=250 QUALIFICATION=1 MEASURE_SECONDS=120
 
 # 30% above the agreed steady load.
 headroom: RATE=6500 LARGEST_PERCENT=40 BATCH=500 DELIVERY=1 QUALIFICATION=1 CUSTOMER_RATE_LIMIT=3000 CUSTOMER_BURST=60000 INTAKE_COPIES=3 ENRICHMENT_COPIES=2 ALERTING_COPIES=2 GATEWAY_COPIES=2 MEASURE_SECONDS=120

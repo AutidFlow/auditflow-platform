@@ -3,6 +3,7 @@
 // except for that, so tests need no stack.
 import {createInterface} from 'node:readline';
 import {pathToFileURL} from 'node:url';
+import {LOSS_RULES} from './losses.mjs';
 import {highest, sum} from './percentiles.mjs';
 
 const seconds = ms => ms === Infinity ? 'never' : (ms / 1000).toFixed(2);
@@ -18,13 +19,30 @@ const COLUMNS = [
   ['database', 'PostgreSQL CPU %', plain]
 ];
 
+// A run of the collector has one customer and its own limits, so it has a table of its own.
+const COLLECTOR_COLUMNS = [
+  ['accepted', 'row to accepted p95 s', seconds], ['searchable', 'row to searchable p95 s', seconds], ['stored', 'accepted to searchable p95 s', seconds],
+  ['waitingRows', 'most rows waiting', plain], ['caughtUp', 'caught up after a stop in s', seconds], ['capacity', 'most rows/s', plain]
+];
+const columnsOf = row => row.tool === 'collector' ? COLLECTOR_COLUMNS : COLUMNS;
+
 const never = ms => ms ?? Infinity;
 
 // The rules that decide what a result means. They stand beside every figure and every verdict.
 export const describe = rules => rules ? `loss ${rules.loss}, database ${rules.databaseMemoryMb} MB, ` +
   `customer ${rules.customerEventsPerSecond}/s and ${rules.customerBurst} at once, ${rules.qualification ? 'all agreed limits' : 'limits of the steady load only'}` : 'unknown';
 
+const describeCollector = s => `${s.rate} rows/s, 95% searchable within ${s.limits.searchMs / 1000} s of acceptance, pages of ${s.pageRows} rows every ${s.pollMs / 1000} s, ` +
+  (s.qualification ? 'all agreed limits' : 'limits as set');
+const rulesOf = r => r.tool === 'collector' ? describeCollector(r.settings) : describe(r.rules);
+
+function collectorFigures({phases: {steady}, most, catchUp, capacityRowsPerSecond}) {
+  return {accepted: never(steady.accepted.p95), searchable: never(steady.searchable.p95), stored: never(steady.storedAfterAccepted.p95),
+    waitingRows: most.waitingRows, caughtUp: catchUp ? never(catchUp.ms) : undefined, capacity: capacityRowsPerSecond ?? undefined};
+}
+
 export function figures(r) {
+  if (r.tool === 'collector') return collectorFigures(r);
   const customers = Object.values(r.customers);
   const slowest = (list, of) => list.length ? highest(list.map(c => never(of(c.steady)))) : undefined;
   const steady = customers.filter(c => c.steady);
@@ -70,28 +88,39 @@ export function compare(runs) {
     // Figures of different loads have no common median.
     const all = mixed.includes(name) ? [] : scored.map(r => figures(r.result));
     const column = key => all.map(f => f[key]).filter(v => v !== undefined);
-    return {name, rules: [...new Set(own.filter(r => r.result).map(r => describe(r.result.rules)))].join(' or ') || 'unknown', runs: own.length, scored: scored.length, met: scored.filter(r => r.exit === 0).length,
-      notes: [...new Set(scored.flatMap(r => r.result.notes))],
-      figures: Object.fromEntries(COLUMNS.map(([key]) => [key, column(key).length ? spread(column(key)) : null]))};
+    const tool = own.find(r => r.result)?.result.tool ?? 'platform';
+    // What a lost copy means is not decided by the figures, so both rules are applied to the same runs. A run
+    // can be unfit with one rule and scored with the other. A failed check counts for neither.
+    const either = own.filter(r => r.result?.lossRules && [0, 3, 4].includes(r.exit)).map(r => r.result.lossRules);
+    return {name, tool, rules: [...new Set(own.filter(r => r.result).map(r => rulesOf(r.result)))].join(' or ') || 'unknown', runs: own.length, scored: scored.length, met: scored.filter(r => r.exit === 0).length,
+      lossRules: either.length ? Object.fromEntries(LOSS_RULES.map(loss => [loss, either.filter(rules => rules[loss].verdict === 'pass').length])) : null,
+      notes: [...new Set(scored.flatMap(r => r.result.notes ?? []))],
+      figures: Object.fromEntries(columnsOf({tool}).map(([key]) => [key, column(key).length ? spread(column(key)) : null]))};
   });
   return {rows, excluded, mixed, same, revisions: [...new Set(runs.filter(r => r.result).map(r => r.result.revision))]};
 }
 
-function print({rows, excluded, mixed, same, revisions}) {
+function table(rows) {
   const cell = (value, text) => value === null ? '-' : value.low === value.high ? text(value.median)
     : `${text(value.median)} (${text(value.low)} to ${text(value.high)})`;
-  const used = COLUMNS.filter(([key]) => rows.some(r => r.figures[key]));
+  const used = columnsOf(rows[0]).filter(([key]) => rows.some(r => r.figures[key]));
   const lines = [['configuration', 'scored', 'met', ...used.map(([, title]) => title)],
     ...rows.map(r => [r.name, `${r.scored} of ${r.runs}`, String(r.met), ...used.map(([key, , text]) => cell(r.figures[key], text))])];
   const widths = lines[0].map((_, i) => highest(lines.map(l => l[i].length)));
   const row = cells => `| ${cells.map((c, i) => c.padEnd(widths[i])).join(' | ')} |`;
-  console.log('Median and range of the scored runs. Times are those of the slowest customer.\n');
-  console.log(row(lines[0]));
-  console.log(row(widths.map(w => '-'.repeat(w))));
-  for (const l of lines.slice(1)) console.log(row(l));
+  return [lines[0], widths.map(w => '-'.repeat(w)), ...lines.slice(1)].map(row).join('\n');
+}
+
+function print({rows, excluded, mixed, same, revisions}) {
+  const [platform, collector] = ['platform', 'collector'].map(tool => rows.filter(r => r.tool === tool));
+  if (platform.length) console.log('Median and range of the scored runs. Times are those of the slowest customer.\n\n' + table(platform));
+  if (collector.length) console.log(`${platform.length ? '\n' : ''}Median and range of the scored runs of one MySQL collector.\n\n` + table(collector));
   console.log(`\nRevision ${revisions.join(' and ') || 'unknown'}.${revisions.length > 1 ? ' These runs do not compare one build.' : ''}`);
   console.log('Rules of each configuration:');
   for (const r of rows) console.log(`  ${r.name}: ${r.rules}`);
+  const lost = rows.filter(r => r.lossRules);
+  if (lost.length) console.log('Runs that met all limits with either rule for a lost copy, from the same measurements:');
+  for (const r of lost) console.log(`  ${r.name}: ${LOSS_RULES.map(loss => `${r.lossRules[loss]} of ${r.runs} with ${loss}`).join(', ')}`);
   for (const r of rows) for (const note of r.notes) console.log(`${r.name}: ${note}`);
   for (const names of same) console.log(`${names.join(' and ')} used the same settings.`);
   for (const name of mixed) console.log(`${name}: no figures, because its runs used different settings.`);

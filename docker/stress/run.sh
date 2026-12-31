@@ -36,6 +36,8 @@ verify_options=()
 # Copies that a measured run loses on purpose, and what may be in a topic twice because of that.
 lose=
 uncertain=0 taken_over=0 taken_over_events=0
+# Whether the settings were accepted, and whether the exit code is a verdict. Any other code comes from a tool that failed.
+accepted_settings=0 concluded=0
 # Customers whose receiver is faulty on purpose. Their alerts can stay undelivered.
 unreliable=
 project="auditflow-stress-$$-$RANDOM-$RANDOM"
@@ -85,11 +87,9 @@ pair_readers() (
 )
 finish() {
   local code=$?
-  if (( measured )); then
-    stop_samplers
-    # psql and others use the same codes as the verdicts.
-    if (( ! concluded && (code == 3 || code == 4) )); then echo "A check failed with code $code"; code=1; fi
-  fi
+  if (( measured )); then stop_samplers; fi
+  # psql and others use the same codes as the verdicts and as invalid settings. psql ends with 2 if its connection breaks.
+  if (( accepted_settings && ! concluded && code > 1 )); then echo "A check failed with code $code"; code=1; fi
   if (( code != 0 )); then compose ps -a || true; fi
   if (( code != 0 )) && [[ "${KEEP_ON_FAILURE:-0}" = 1 ]]; then
     echo "Retained isolated Docker project $project for diagnosis."
@@ -106,6 +106,7 @@ trap finish EXIT
 compose build loader
 loader_tests
 if (( measured )); then plan_measurement; fi
+accepted_settings=1
 expected=$(((TENANTS-1)*PER_TENANT+largest+TENANTS))
 alerts=$(((TENANTS-1)*((PER_TENANT+99)/100)+(largest+99)/100+TENANTS))
 echo "Starting $project for $TENANTS customers, $expected unique events plus $replays replays and $alerts alerts."

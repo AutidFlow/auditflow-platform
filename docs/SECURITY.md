@@ -242,7 +242,7 @@ needs. Readers receive no signing key and have no evidence volume mounted.
 
 Monitor consumer lag, dead-letter arrivals, conflicting event IDs, pending publications,
 oldest unsettled publication age, pending
-notifications and failed deliveries. These limits hold for all instances of a service together: a customer's event rate
+notifications, [the age of the oldest one that waits](DELIVERY.md#are-alerts-late) and failed deliveries. These limits hold for all instances of a service together: a customer's event rate
 and the room for waiting events [in intake](#limits-that-copies-of-intake-share), the stored events that
 [wait for publication](PUBLICATION.md#how-much-may-wait), and [one alert on its way](DELIVERY.md#fairness-between-customers)
 for each customer, and what is expensive to read in the gateway. Other quotas and concurrency limits apply per instance.
@@ -302,7 +302,8 @@ on [a damaged or disputed record](RECOVERY.md#damaged-records),
 [a batch that failed its check](PUBLICATION.md#a-batch-that-fails-its-check).
 While the last one is above zero, `auditflow.enrichment.publication.blocked` and `blocked.oldest` show what waits behind such a batch.
 Create one for `auditflow.enrichment.publication.held` too, because the consumer lag
-does not show a partition that [waits for publication](PUBLICATION.md#how-much-may-wait).
+does not show a partition that [waits for publication](PUBLICATION.md#how-much-may-wait), and one for a high
+`auditflow.alerting.oldest`, which shows [alerts that are late](DELIVERY.md#are-alerts-late).
 
 Customers share raw partitions, so a backlog from one of them can delay the
 events of another. That includes a customer with [too many stored events that wait for
@@ -442,6 +443,9 @@ The tables are unlogged, so it does not wait for the disk.
   database for that long, can still send what it had claimed. Events of a request that Kafka did not acknowledge in time
   can arrive later. And if PostgreSQL crashes or fails over, the counts are lost: each customer has its whole burst
   once more, and batches on their way are not counted.
+- **How exact this is.** Apart from these three cases no number of copies admits more than the limits. At the same offered load, and
+  while events are stored as fast, two or three copies admit between 90% and 110% of what one copy admits. A copy more can therefore cost
+  or gain a little within the limits, because the readings and the waiting batches meet at other moments. `IntakeCopiesTest` checks both.
 - While copies of a release before V21 still run, each of them counts for itself. Stop them before you rely on the limits.
 - The synthetic `local` profile has no database and counts in its own process. Run one copy there.
 

@@ -461,6 +461,20 @@ class AlertDispatcherTest {
         assertThat(notifications("slack", "sent")).isEqualTo(1);
         assertThat(notifications("slack", "failed")).isZero();
         assertThat(meters.get(AlertDispatcher.PENDING).gauge().value()).isEqualTo(1);
+        // its next attempt is planned for later
+        await().atMost(ofSeconds(5)).until(() -> meters.get("auditflow.alerting.oldest").gauge().value() == 0);
+    }
+
+    @Test
+    void aMeterSaysHowLongTheOldestAlertHasWaitedAndNotWhose() {
+        // not started, so nobody takes the alert
+        new AlertDispatcher(outbox, channels(), FAST, false, CONSOLE, meters);
+        fires("waiting", "acme", "slack");
+        TestDatabase.timePasses(ofSeconds(40));
+
+        var oldest = meters.get("auditflow.alerting.oldest").gauge();
+        assertThat(oldest.value()).isBetween(40.0, 60.0);
+        assertThat(oldest.getId().getTags()).isEmpty();
     }
 
     @Test

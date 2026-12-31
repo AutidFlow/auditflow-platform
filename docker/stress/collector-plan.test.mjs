@@ -31,6 +31,13 @@ test('without a stop the load ends with the scored time', () => {
   assert.equal(p.of('after').from, p.of('after').to);
 });
 
+test('a qualification takes the agreed limits and the settings of the product', () => {
+  assert.equal(settings({}).qualification, false);
+  assert.equal(settings({RATE: '250', QUALIFICATION: '1', SEARCH_LIMIT_MS: '10000'}).qualification, true);
+  assert.throws(() => settings({QUALIFICATION: '1', SEARCH_LIMIT_MS: '20000'}), /QUALIFICATION=1 needs SEARCH_LIMIT_MS=10000$/);
+  assert.throws(() => settings({QUALIFICATION: '1', COLLECTOR_POLL_MS: '5000', LATE_LIMIT_MS: '2000'}), /needs LATE_LIMIT_MS=1000 and COLLECTOR_POLL_MS=15000/);
+});
+
 test('settings that cannot answer the question are refused', () => {
   assert.throws(() => settings({RATE: '0'}), /RATE/);
   assert.throws(() => settings({MEASURE_SECONDS: '20'}), /two pauses/);

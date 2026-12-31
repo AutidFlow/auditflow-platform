@@ -11,6 +11,9 @@ function number(env, name, fallback, min, max) {
   return value;
 }
 
+// What was agreed for the collector, and the settings that it ships with. A qualification cannot be run with anything else.
+const AGREED = {SEARCH_LIMIT_MS: 10000, CLOCK_LIMIT_MS: 250, LATE_LIMIT_MS: 1000, OTHER_CPU_LIMIT_PERCENT: 10, COLLECTOR_POLL_MS: 15000, COLLECTOR_BATCH_SIZE: 500};
+
 export function settings(env) {
   const s = {
     rate: number(env, 'RATE', 300, 1, 5000),
@@ -21,15 +24,18 @@ export function settings(env) {
     drainSeconds: number(env, 'DRAIN_SECONDS', 300, 1, 7200),
     refusedRows: number(env, 'REFUSED_ROWS', 5, 0, 100),
     historyRows: number(env, 'HISTORY_ROWS', 0, 0, 1000000),
-    pollMs: number(env, 'COLLECTOR_POLL_MS', 15000, 1000, 600000),
-    pageRows: number(env, 'COLLECTOR_BATCH_SIZE', 500, 1, 10000),
+    pollMs: number(env, 'COLLECTOR_POLL_MS', AGREED.COLLECTOR_POLL_MS, 1000, 600000),
+    pageRows: number(env, 'COLLECTOR_BATCH_SIZE', AGREED.COLLECTOR_BATCH_SIZE, 1, 10000),
+    qualification: number(env, 'QUALIFICATION', 0, 0, 1) === 1,
     limits: {
-      searchMs: number(env, 'SEARCH_LIMIT_MS', 10000, 1, 3600000),
-      clockMs: number(env, 'CLOCK_LIMIT_MS', 250, 1, 10000),
-      lateMs: number(env, 'LATE_LIMIT_MS', 1000, 1, 10000),
-      otherCpuPercent: number(env, 'OTHER_CPU_LIMIT_PERCENT', 10, 1, 100)
+      searchMs: number(env, 'SEARCH_LIMIT_MS', AGREED.SEARCH_LIMIT_MS, 1, 3600000),
+      clockMs: number(env, 'CLOCK_LIMIT_MS', AGREED.CLOCK_LIMIT_MS, 1, 10000),
+      lateMs: number(env, 'LATE_LIMIT_MS', AGREED.LATE_LIMIT_MS, 1, 10000),
+      otherCpuPercent: number(env, 'OTHER_CPU_LIMIT_PERCENT', AGREED.OTHER_CPU_LIMIT_PERCENT, 1, 100)
     }
   };
+  const changed = Object.keys(AGREED).filter(name => Number(env[name] || AGREED[name]) !== AGREED[name]);
+  if (s.qualification && changed.length) throw Error('QUALIFICATION=1 needs ' + changed.map(name => `${name}=${AGREED[name]}`).join(' and '));
   // One cycle says nothing about whether the next one starts further behind.
   if (s.steadySeconds * 1000 < 2 * s.pollMs) throw Error('MEASURE_SECONDS must be at least two pauses of the collector');
   // The checkpoint is read every second. Its position while nothing moves has to be among the samples.

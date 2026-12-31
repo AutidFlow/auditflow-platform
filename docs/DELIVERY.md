@@ -161,6 +161,28 @@ Three limits follow from this:
 - Customers whose receivers always answer late wait for each other as well, and for every second
   turn of those that hang.
 
+### Are alerts late?
+
+Two gauges of the alerting service say so, for all customers together and without naming one. Every instance reports the same value.
+
+| Gauge | Meaning |
+| --- | --- |
+| `auditflow.alerting.pending` | Alerts that are not settled, also those that will be tried again later |
+| `auditflow.alerting.oldest` | Seconds since the oldest alert that waits was recorded. Left out are alerts whose next attempt is planned for later, and those of a receiver that asked us to wait. |
+
+Create an alarm for an `oldest` above 30 seconds for longer than a minute. A retry that is due counts again with the full age of its
+alert until the attempt is over, so a receiver that fails causes short peaks. If the value stays high, look for the customers,
+as the database owner:
+
+```sql
+SELECT customer_id, count(*), min(triggered_at) FROM alert_history
+ WHERE delivery = 'PENDING' AND next_attempt_at <= now() GROUP BY 1 ORDER BY 3 LIMIT 20;
+```
+
+A few customers mean receivers that hang or answer slowly, and [only they wait](#fairness-between-customers). Many mean that
+the service itself is behind. The gauge begins when an alert is recorded. What waits before that shows up in the
+[raw stage](RECOVERY.md#first-checks-in-any-incident), in the [queue for publication](PUBLICATION.md#how-much-may-wait) and in the consumer lag of the enriched topic.
+
 ## Dead letters and legacy evidence
 
 Monitor both `audit-events.DLT` and `audit-events-enriched.DLT`. Restrict
