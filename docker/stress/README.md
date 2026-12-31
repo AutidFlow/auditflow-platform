@@ -306,7 +306,7 @@ RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --m
 The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
 [score.test.mjs](score.test.mjs), [refusal.test.mjs](refusal.test.mjs),
 [clock.test.mjs](clock.test.mjs), [drift.test.mjs](drift.test.mjs), [lookups.test.mjs](lookups.test.mjs),
-[backlog.test.mjs](backlog.test.mjs), [disk.test.mjs](disk.test.mjs), [delivery.test.mjs](delivery.test.mjs),
+[backlog.test.mjs](backlog.test.mjs), [exported.test.mjs](exported.test.mjs), [disk.test.mjs](disk.test.mjs), [delivery.test.mjs](delivery.test.mjs),
 [delivered.test.mjs](delivered.test.mjs), [receiver.test.mjs](receiver.test.mjs),
 [copies.test.mjs](copies.test.mjs), [losses.test.mjs](losses.test.mjs), [judge.test.mjs](judge.test.mjs), [publication.test.mjs](publication.test.mjs), [claiming.test.mjs](claiming.test.mjs) and
 [compare.test.mjs](compare.test.mjs).
@@ -358,7 +358,8 @@ again, and one of them always gives up on the way. Four preview a rule. The othe
 read lists, the statistics and summaries. As the console does, it asks once more after a 429.
 
 The run fails if an ordinary list is refused or 95% of them take longer than 2 seconds, if the lines of a report
-disagree with its totals, or if an answer names another customer. `auditors.json` has the numbers.
+disagree with its totals, or if an answer names another customer. That includes every line of a report, also in the part
+that was read of one that was given up. `auditors.json` has the numbers.
 How often look-ups were refused is only reported. That depends on how many are under way at the same time.
 Such a run can miss the limit for the start of sending, because
 [the database has little memory](../../docs/DATABASE.md#memory) here. Repeat it before you compare two builds.
@@ -689,6 +690,9 @@ on, starts it again and lets it catch up. Then it waits for the rows that are le
 | `SEARCH_LIMIT_MS` | 10000 | Limit for the time from acceptance to search, for 95% of the scored rows |
 | `CLOCK_LIMIT_MS`, `LATE_LIMIT_MS`, `OTHER_CPU_LIMIT_PERCENT` | 250, 1000, 10 | When a run is unfit to score |
 | `RESULTS` | `target/stress/<project>` | Folder for the full result and the records behind it |
+
+Settings of measured runs that are still in the shell do not apply here, and intake has the limits that it
+ships with. `bash docker/stress/collector-settings.test.sh` checks both without starting anything.
 
 The exit codes are those of a measured run. 3 means that the collector fell
 behind in the scored time or did not catch up after its restart, that rows were

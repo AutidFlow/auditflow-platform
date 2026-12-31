@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {balanced, explained, gateways, pool, watch} from './copies.mjs';
+import {exported} from './exported.mjs';
 import {percentile} from './percentiles.mjs';
 
 const EXPORTERS = 5, PREVIEWERS = 4;
@@ -76,34 +77,28 @@ if (process.argv[2] === 'tokens') {
       const given = await ask(customer, 'export', '/reports/soc2?format=text&' + window);
       if (!given) continue;
       const {response, copy, asked} = given;
-      let read = 0, lines = 0, head = '', tail = '', rest = '';
+      let read = 0;
+      const report = exported(customer.name);
       const decoder = new TextDecoder();
       let gone = false;
       try {
         for await (const chunk of response.body) {
           read += chunk.length;
-          const text = decoder.decode(chunk, {stream: true});
-          if (head.length < 8192) head += text;
-          tail = (tail + text).slice(-200);
-          const complete = (rest + text).split('\n');
-          rest = complete.pop();
-          lines += complete.filter(line => line.includes('controls=')).length;
+          report.add(decoder.decode(chunk, {stream: true}));
           gone = givesUp && read > 1048576 || Date.now() > end + 30000;
           if (gone) break; // closes the connection
           await sleep(Math.max(0, start + 1000 * read / BYTES_PER_SECOND - Date.now()));
         }
       } catch (error) {
-        if (!broke('export', copy, asked)) throw error;
+        // A lost copy explains a broken connection, but never a wrong line.
+        if (error instanceof assert.AssertionError || !broke('export', copy, asked)) throw error;
+        report.cut();
         await sleep(1000);
         continue;
       }
-      if (gone) { result.abandoned++; await sleep(1000); continue; }
-      const promised = Number(/^Events: (\d+)$/m.exec(head)[1]);
-      const reached = Number(/\nEND OF REPORT, (\d+) events\n$/.exec(tail)?.[1] ?? NaN);
-      assert.deepEqual([reached, lines], [promised, promised], 'the lines of a report disagree with its totals');
-      assert.ok(head.includes('Customer: ' + customer.name + '\n'), 'a report of somebody else');
+      if (gone) { report.cut(); result.abandoned++; await sleep(1000); continue; }
+      result.exportedEvents += report.end();
       result.exports++;
-      result.exportedEvents += promised;
       result.longestExportMs = Math.max(result.longestExportMs, Date.now() - start);
     }
   }

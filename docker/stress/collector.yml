@@ -75,3 +75,6 @@ services:
     environment:
       # A session can date its rows further back than this, and so have one refused
       AUDIT_INGESTION_MAXAGE: 12h
+      # The limits that intake ships with. Measured runs have others.
+      AUDIT_INGESTION_TENANT_RATE_LIMIT_EVENTS_PER_SECOND: "2000"
+      AUDIT_INGESTION_TENANT_RATE_LIMIT_BURST: "20000"
