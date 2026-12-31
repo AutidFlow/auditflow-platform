@@ -1,6 +1,6 @@
 // Auditors at work during a measured run with AUDITORS=1. Some export slowly, one
 // of them gives up each time, some preview rules, and the others search.
-// 'tokens' runs in the loader, which has the signing key. 'run' reads its
+// 'tokens' runs in the loader, which has the signing key. 'run' and 'hold' read its
 // output in a client with an address of its own.
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
@@ -12,6 +12,8 @@ import {percentile} from './percentiles.mjs';
 const EXPORTERS = 5, PREVIEWERS = 4;
 // A slow line. The reports of the default load take several seconds to minutes with it.
 const BYTES_PER_SECOND = 2 * 1048576;
+// For a report that is held as long as the gateway allows. It needs about 40 MB for ten minutes.
+const HELD_BYTES_PER_SECOND = 65536;
 const LIST_LIMIT_MS = 2000;
 // One searcher makes a request in this time, so that all of them stay below the limit for one address.
 const SEARCH_PAUSE_MS = 400;
@@ -19,6 +21,28 @@ const SEARCH_PAUSE_MS = 400;
 if (process.argv[2] === 'tokens') {
   const {token, tenants, from, to} = await import('./fixture.mjs');
   console.log(JSON.stringify({from, to, customers: tenants.map(name => ({name, token: token(name, ['customer-analysts'])}))}));
+} else if (process.argv[2] === 'hold') {
+  // One report of the largest customer, read so slowly that it is still under way when its time is up.
+  const {from, to, customers: [{name, token}]} = JSON.parse(readFileSync(0, 'utf8'));
+  const start = Date.now(), end = start + 1000 * Number(process.argv[3]);
+  const response = await fetch(gateways[0] + '/reports/soc2?format=text&from=' + from + '&to=' + to, {headers: {Authorization: 'Bearer ' + token}});
+  assert.equal(response.status, 200);
+  const report = exported(name), decoder = new TextDecoder();
+  let read = 0, ended = 'complete';
+  try {
+    for await (const chunk of response.body) {
+      read += chunk.length;
+      report.add(decoder.decode(chunk, {stream: true}));
+      if (Date.now() > end) { ended = 'given up'; break; }
+      await sleep(Math.max(0, start + 1000 * read / HELD_BYTES_PER_SECOND - Date.now()));
+    }
+  } catch (error) {
+    if (error instanceof assert.AssertionError) throw error;
+    ended = 'cut by the gateway';
+  }
+  report.cut();
+  console.log(JSON.stringify({heldSeconds: Math.round((Date.now() - start) / 1000), megabytes: Math.round(read / 1e6), ended}));
+  assert.notEqual(ended, 'complete', 'the report was too short to be held');
 } else {
   const {from, to, customers} = JSON.parse(readFileSync(0, 'utf8'));
   const end = Date.now() + 1000 * Number(process.argv[3]);

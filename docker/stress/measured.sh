@@ -19,6 +19,8 @@ enrichment_copies=${ENRICHMENT_COPIES:-1} alerting_copies=${ALERTING_COPIES:-1} 
 containers_expected=$((containers_expected + ${INTAKE_COPIES:-1} + enrichment_copies + alerting_copies + gateway_copies - 4))
 auditors=${AUDITORS:-0}
 [[ "$auditors" =~ ^[01]$ ]] || { echo "AUDITORS must be 0 or 1" >&2; exit 2; }
+hold_report=${HOLD_REPORT:-0}
+[[ "$hold_report" =~ ^(0|[1-9][0-9]{0,3})$ ]] || { echo "HOLD_REPORT must be a second of the load, or 0" >&2; exit 2; }
 [[ "${DATABASE_MEMORY_MB:-384}" =~ ^(384|1536)$ ]] || { echo "DATABASE_MEMORY_MB must be 384 or 1536" >&2; exit 2; }
 lose=${LOSE:-}
 if (( diagnose )); then files+=(-f docker/stress/diagnosis.yml); fi
@@ -82,6 +84,14 @@ work_of_auditors() {
   seconds=$(planned 's.warmupSeconds + s.steadySeconds - 15')
   until_load 5
   loader auditors.mjs tokens | separate_reader "${project}_default" auditors.mjs run "$seconds"
+}
+
+# One download that its reader holds as long as the gateway allows, or until shortly before the end of the load.
+held_report() {
+  local seconds
+  seconds=$(planned "s.warmupSeconds + s.steadySeconds + s.burstSeconds + s.afterBurstSeconds - 5 - $hold_report")
+  until_load "$hold_report"
+  loader auditors.mjs tokens | separate_reader "${project}_default" auditors.mjs hold "$seconds"
 }
 
 # Ends copies at once, as a crash does, and starts them again after a while. The
@@ -195,6 +205,11 @@ start_measurement() {
     work_of_auditors > "$results/auditors.json" &
     auditors_job=$!
   fi
+  held_job=
+  if (( hold_report )); then
+    held_report > "$results/held.json" &
+    held_job=$!
+  fi
   : > "$results/losses.txt"
   losses_job=
   if [[ -n "$lose" ]]; then
@@ -245,6 +260,10 @@ finish_measurement() {
   if [[ -n "$auditors_job" ]]; then
     wait "$auditors_job" || { echo "A check of the auditors failed. See $results/auditors.json" >&2; exit 1; }
     echo "Auditors at work: $(cat "$results/auditors.json")"
+  fi
+  if [[ -n "$held_job" ]]; then
+    wait "$held_job" || { echo "The held report failed. See $results/held.json" >&2; exit 1; }
+    echo "Held report: $(cat "$results/held.json")"
   fi
   if (( diagnose )); then
     end_sessions stress-diagnosis

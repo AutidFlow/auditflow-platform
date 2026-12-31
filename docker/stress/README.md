@@ -164,6 +164,7 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `QUALIFICATION` | 0 | 1 also judges the burst, the first alerts and repeated attempts, see [below](#qualify-a-build) |
 | `LIVE_READER` | warmup | When the live reader runs: `off`, `warmup` or `scored`. It takes the whole warm-up or the whole scored time. |
 | `AUDITORS` | 0 | 1 lets [auditors](auditors.mjs) work during the load, see [below](#let-auditors-work-during-the-load) |
+| `HOLD_REPORT` | 0 | The second of the load at which one slow download begins, see [below](#hold-a-report). 0 for none. |
 | `DIAGNOSE` | 0 | 1 explains [the publication queue](#explain-the-publication-queue) and [the delivery of alerts](#explain-the-delivery-of-alerts). This costs time. |
 | `ANALYZE_AT`, `ANALYZE_TABLES` | none, both tables | Refresh the statistics of `event_publications`, `audit_events` or both with `ANALYZE`, this many seconds after the load began |
 | `PAUSE_STAGE`, `PAUSE_AT`, `PAUSE_SECONDS` | none | Stop `storage` or `publication` on purpose, this long after the load began. Zero seconds, the default, lasts until the result is taken. |
@@ -368,6 +369,18 @@ With more than one gateway each request goes to the next copy. If one of them is
 ask the other one again. `broken` in the file counts the requests without an answer. Any that a lost copy does not
 explain fails the run. A searcher then waits twice as long between requests, because
 one gateway alone allows an address 20 requests per second.
+
+### Hold a report
+
+```bash
+HOLD_REPORT=120 WARMUP_SECONDS=60 MEASURE_SECONDS=720 bash docker/stress/run.sh --measured
+```
+
+A download reads from one snapshot of the database. While it lasts, PostgreSQL cannot remove the older versions of any row,
+also not of the few rows that change with every batch. This option lets one auditor read a report of the largest
+customer at 64 KB per second, until the gateway cuts it after `audit.database.report-timeout` or the load ends.
+`held.json` says how long that was. Give the report time to grow first. It needs about 40 MB for ten minutes.
+Compare the result with that of a run without it.
 
 ### Run several copies
 
