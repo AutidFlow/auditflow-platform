@@ -21,7 +21,9 @@ An acknowledgement confirms broker acceptance. It says nothing about alert match
 | Dead letter sent, before its receipt commits | The offset stays. The record comes again and leaves a second, identical dead letter. Replay sends one of them. |
 | Upload receipt committed | Retry storage with the original source identity. Reconcile any extra immutable object separately. |
 | Storage commit | Start enrichment with its own runtime login. Workers read pending receipts even if the raw offset advanced. |
-| Claim or partial send, and the worker was killed | The lease of the claim expires at most ten seconds after the claim, and the next worker retries the entire batch. A worker still holding the row lock must finish or disconnect first. PostgreSQL notices the end of a killed process at once. If a whole host disappears, it notices when TCP keepalive gives up, so set `tcp_keepalives_idle` and the settings around it in the database. |
+| Claim or partial send, and the worker was killed | The lease of the claim expires at most ten seconds after the claim, and the next worker retries the entire batch. PostgreSQL notices the end of a killed process at once. |
+| Claim or partial send, and the worker or its whole host stands still or vanished | PostgreSQL ends its session, and with it the hold on the batch, 15 seconds after the last statement: `ack-timeout` and five more. The next worker then retries the entire batch. Nothing was settled. If the first worker goes on later, it sends nothing more of that batch and cannot settle it. |
+| Any step of a storage transaction, and the copy stands still | PostgreSQL ends the session after 10 seconds, or another copy does after at most 15 if it stopped in the middle of sending a statement. Nothing of the transaction is stored and the raw offset has not moved, so whoever gets the partition from Kafka stores the same events. See [all these limits](DATABASE.md#a-copy-that-stands-still). |
 | Any step, and the whole copy of the service was killed | Kafka gives its raw partitions to another copy ten seconds after its last sign of life. Until then their customers wait. If it is killed while the copies still share out the partitions, for example just after another one started, that can take twice as long. A consumer that has already joined the new round is kept until the round ends, and only then do its ten seconds begin. |
 | A send that Kafka did not acknowledge | The batch rests for 30 seconds, because the first send may still arrive. Then the next worker retries all of it. |
 | A check of the batch that failed | The database marks the batch in `refused_at`, and it is tried again every 30 seconds. See [below](#a-batch-that-fails-its-check). |
@@ -53,6 +55,8 @@ stored events wait for publication. All copies ask the same table.
 | `max-waiting` | 100,000 | Waiting events of all customers together. At least twice the share of one customer. |
 | `max-age` | 15 seconds | Nothing more of a customer is stored behind an event that waits longer |
 | `max-batches-after-failed-check` | 10,000 | Waiting batches of a customer with a batch that failed its check |
+| `max-waiting-per-customer-after-failed-check` | 5,000,000 | Waiting events of such a customer |
+| `max-waiting-after-failed-check` | 10,000,000 | Waiting events of all such customers together. At least twice the share of one. |
 
 No customer gets more room than would be left for one more customer. So when several have a
 backlog, each is stopped before all the room is used, and customers with nothing
@@ -79,12 +83,14 @@ is down, what is stored already waits as long as that lasts.
 
 If the database does not say how much waits, nothing is stored until it does.
 
-These gauges have no customer in them. Create alarms for the last two and for a high age:
+These gauges have no customer in them. Create alarms for `held` and `unverified` and for a high `oldest`:
 
 | Gauge | Meaning |
 | --- | --- |
 | `auditflow.enrichment.publication.waiting` | Stored events that wait for publication, without those of a customer with a batch that failed its check, until it caught up |
 | `auditflow.enrichment.publication.oldest` | Seconds that the oldest of them has waited |
+| `auditflow.enrichment.publication.blocked` | Stored events of the customers that `waiting` leaves out. Compare it with the limits after a failed check. |
+| `auditflow.enrichment.publication.blocked.oldest` | Seconds that the oldest of those has waited |
 | `auditflow.enrichment.publication.held` | Raw partitions of this task that wait. `kafka.consumer.fetch.manager.records.lag.max` does not see the backlog of such a partition. |
 | `auditflow.enrichment.publication.unverified` | Batches that failed their check |
 
@@ -96,9 +102,20 @@ The database keeps the time of the first failure in `refused_at`, also after a l
 error with the ID of the publication every 30 seconds, and `publication.unverified` stays above zero.
 
 Only a repair helps, and that can take long. So the limits above do not apply to this customer, and its events
-take no room from the others. They are still stored and searchable, but cause no alerts. The customers on its
-partition go on as usual until `max-batches-after-failed-check` batches wait. Then the partition waits as
-described above. After the repair the backlog is published in order. More is stored meanwhile, so the usual limits return only when
+take no room from the others. They are still stored and searchable, but cause no alerts. The gauges `blocked` and
+`blocked.oldest` show how many there are and how long the first has waited.
+
+The customers on its partition go on as usual until the first of the three limits after a failed check is reached. **From then on the
+whole raw partition waits**, as described above: nothing more of any customer in it is stored, searchable or
+alerted, and intake refuses their events with 429 once the partition has no room left. That lasts until the
+repair. Nothing that was accepted is dropped, as long as the raw topic keeps it. Customers on other partitions are not affected, except others with a
+failed batch, who share the total. As with the usual limits, no customer gets more of it than would be left for one more.
+
+These limits protect the disk of the database, because the payload of every waiting batch is kept until it is published, and the
+time that it takes to count and skip the batches. A customer with 2,000 events per second reaches 5,000,000 events
+after about 40 minutes, and 10,000 batches as well if each has 500 events. Smaller batches are used up sooner. So repair a failed batch at once.
+
+After the repair the backlog is published in order. More is stored meanwhile, so the usual limits return only when
 what waits is within them again. Other customers keep their turns during all this. A copy of enrichment that
 starts after the repair does not know about it. It applies the limits as soon as what
 came before the repair is gone, and the partition of this customer may then wait until the rest is published.

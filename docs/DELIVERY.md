@@ -125,6 +125,12 @@ many alerts the others have.
 A dead instance also leaves behind the partitions of the enriched topic that it read.
 Kafka gives them to another instance after 15 seconds without a heartbeat. Until then
 nobody records new alerts for the customers in them, whatever their receivers do.
+An instance that stands still while it records alerts also has the rules of those customers locked.
+PostgreSQL ends its session after 10 seconds, or another instance does after at most 15 if it stopped in the middle
+of sending a statement. So the next reader of the partition finds the rules free, and records the same alerts
+once. A change of one of these rules waits as long, and fails if that takes more than 10 seconds.
+The other way round, a gateway that stands still while it changes a rule holds up the alerts of
+that partition for at most 10 seconds.
 
 The lease and the poll interval are `audit.alerting.delivery.lease` and
 `poll-interval`. A longer lease makes customers wait longer after a crash. It does

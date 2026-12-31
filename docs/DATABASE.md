@@ -279,7 +279,8 @@ V20 adds `event_publications.refused_at`, the time at which the check of a batch
 [failed first](PUBLICATION.md#a-batch-that-fails-its-check). It is null in every existing row. The trigger
 now lets the holder of a claim extend its lease by at most a minute, and set that mark once. It
 still refuses every other change, and no login can take the mark away or change it later.
-Enrichment sets it, and the reconciliation role can read it. The migration
+Enrichment sets it, and the reconciliation role can read it. V20 also adds `event_count`, so that the events that
+wait can be counted without reading their IDs. It is null in rows from before. The migration
 builds one small index and locks `event_publications` for that long. It reads the whole
 table, so allow for its size. Enrichment of the release before works with V20, but it neither
 limits what waits nor marks a batch.
@@ -314,6 +315,39 @@ The migration locks `alert_history` against writing while it builds an index of 
 are waiting. It reads the table once for that. Customers can read their alerts except for a
 moment at the end. Pending alerts stay as they are and get their turn. Their earlier
 attempts are marked `not recorded`.
+
+## A copy that stands still
+
+A process that is killed loses its connections at once, and PostgreSQL ends its transactions. One that stands still, for
+example because its host is overloaded or paused, keeps them, and a host that vanished says nothing either.
+What such a transaction has locked would then stop others for as long as that lasts. So every service gives its sessions
+these limits when they connect, and the database keeps them even if the service does nothing any more:
+
+| Where the copy stands still | Who may wait for it | At most |
+| --- | --- | --- |
+| Between two statements of a transaction, or with an answer that it does not take | See the rows below | 10 seconds |
+| Enrichment while it stores a batch | Whoever has its raw partitions next. During a purge every writer of events, because the purge waits for the batch and they for the purge | 10 seconds |
+| Enrichment while it publishes a batch | That customer's later batches | 15 seconds: `ack-timeout` and 5 |
+| Enrichment or alerting while it sets a record aside | Whoever has its partition next | 15 seconds: `delivery-timeout` and 5 |
+| Alerting while it records alerts | Whoever has its partition next, and changes of the same rules | 10 seconds |
+| Alerting while it sends an alert | [That customer's other alerts](DELIVERY.md#fairness-between-customers) | 10 seconds for the lock, 27 in all |
+| Enrichment or alerting in the middle of sending a statement | As above | 15 seconds, if another copy is running |
+| Enrichment during the retention purge | Every writer of events | 10 seconds after the statement that deletes a batch |
+| Gateway while it changes a rule | Other changes of this customer's rules, and alerting for the partition | 10 seconds |
+| Gateway with a large request | [One place](SECURITY.md#verification-and-incident-response) | 40 seconds |
+| Ingestion | Nobody. Each of its statements is a transaction of its own and gives up after a second at a lock. | |
+
+PostgreSQL has no limit for a copy that stops in the middle of sending a statement. So each copy of enrichment and
+alerting looks every five seconds for sessions of its own login that have been in that state for ten, and ends them. If there is
+only one copy, nobody does. Then only the changes of rules can wait for it.
+
+Kafka hands over the partitions of such a copy as if it had been killed, after 10 seconds for enrichment and 15 for alerting.
+Both times run side by side. An ended session has committed nothing. Its events were not acknowledged in Kafka either, so
+the next reader gets them again. When the copy goes on, its next statement fails and it starts over.
+
+The functions for the owner, such as `accept_replaced_topic`, lock tables that all copies of intake or enrichment write.
+Run each as a statement of its own, as the runbooks show. Then the locks end with the statement, whatever becomes
+of the terminal. Inside a `BEGIN` they would last until the `COMMIT`, and the owner's sessions have no limit.
 
 ## Connections
 
