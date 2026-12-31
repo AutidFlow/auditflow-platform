@@ -373,13 +373,13 @@ one gateway alone allows an address 20 requests per second.
 ### Hold a report
 
 ```bash
-HOLD_REPORT=120 WARMUP_SECONDS=60 MEASURE_SECONDS=720 bash docker/stress/run.sh --measured
+RATE=5000 LARGEST_PERCENT=40 BATCH=500 HOLD_REPORT=180 MEASURE_SECONDS=780 bash docker/stress/run.sh --measured
 ```
 
 A download reads from one snapshot of the database. While it lasts, PostgreSQL cannot remove the older versions of any row,
 also not of the few rows that change with every batch. This option lets one auditor read a report of the largest
-customer at 64 KB per second, until the gateway cuts it after `audit.database.report-timeout` or the load ends.
-`held.json` says how long that was. Give the report time to grow first. It needs about 40 MB for ten minutes.
+customer at 160 KB per second, until the gateway cuts it after `audit.database.report-timeout` or the load ends.
+`held.json` says how long that was. Give the report time to grow first. It needs about 100 MB for ten minutes.
 Compare the result with that of a run without it.
 
 ### Run several copies

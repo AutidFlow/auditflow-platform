@@ -12,8 +12,9 @@ import {percentile} from './percentiles.mjs';
 const EXPORTERS = 5, PREVIEWERS = 4;
 // A slow line. The reports of the default load take several seconds to minutes with it.
 const BYTES_PER_SECOND = 2 * 1048576;
-// For a report that is held as long as the gateway allows. It needs about 40 MB for ten minutes.
-const HELD_BYTES_PER_SECOND = 65536;
+// For a report that is held as long as the gateway allows. It needs about 100 MB for ten minutes. The gateway
+// gives up after 20 seconds without progress, and with less speed the buffers on the way take that long to have room again.
+const HELD_BYTES_PER_SECOND = 163840;
 const LIST_LIMIT_MS = 2000;
 // One searcher makes a request in this time, so that all of them stay below the limit for one address.
 const SEARCH_PAUSE_MS = 400;
