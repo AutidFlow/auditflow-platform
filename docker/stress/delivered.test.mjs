@@ -11,7 +11,7 @@ const customers = ['load-01', 'load-02', 'load-03', 'load-04'];
 // published after 1.5 s. Every alert is recorded at 1.6 s, confirmed at 1.7 s
 // and settled at 1.71 s after the first attempt.
 function fixture(change = () => {}, env = {}) {
-  const s = settings({DELIVERY: '1', MEASURE_SECONDS: '60', WARMUP_SECONDS: '1', ...env});
+  const s = {...settings({DELIVERY: '1', MEASURE_SECONDS: '60', WARMUP_SECONDS: '1', ...env}), customers: customers.length};
   const run = {startedAtMs: START, endMs: 26000, batches: [], lookupsByGateway: [2]};
   const stored = [], alerts = [['taken', START + 40000 + DATABASE]], receipts = [{violations: {}, forgotten: 0}];
   for (const customer of customers) {
@@ -108,6 +108,21 @@ test('an alert that was never recorded is a miss', () => {
   assert.equal(r.delivery.customers['load-04'].notRecorded, 1);
   assert.equal(r.delivery.waiting, 1);
   assert.equal(r.verdict, 'missed');
+});
+
+test('an alert that was never recorded is a miss for every kind of customer', () => {
+  const gone = (customer, env) => fixture(({alerts, receipts, alert, receipt, lose}) => {
+    if (env) for (let i = 0; i < 25; i++) lose(customer, i, 'PENDING');
+    alerts.splice(alerts.indexOf(alert(customer, 3)), 1);
+    if (receipt(customer, 3)) receipts.splice(receipts.indexOf(receipt(customer, 3)), 1);
+  }, env);
+  for (const r of [gone('load-02'), gone('load-03', {RECEIVERS: 'hang=3'})]) {
+    assert.deepEqual([r.verdict, r.missed.slice(0, 1), r.emptyAfterMs], ['missed', ['1 required alerts did not finish before the drain deadline'], null]);
+  }
+});
+
+test('an alert that is in the database twice stops the scoring', () => {
+  assert.throws(() => fixture(({alerts, alert}) => alerts.push(alert('load-03', 3).with(3, 'another'))), /holds an alert twice/);
 });
 
 test('a late alert misses the limit, and the limit is a setting', () => {
@@ -392,4 +407,10 @@ test('the alerts of a loss are judged by themselves', () => {
     for (const field of [2, 3, 5]) receipt('load-03', 22)[field] += 7000;
   });
   assert.deepEqual(late.missed, ['load-03, while copy 1 of alerting was lost: 95% of required alerts delivered within 8700 ms, limit 5000 ms']);
+  // Neither rule for a loss allows that an alert is never recorded, also if nobody would have received it.
+  const {lossRules} = run(({alerts, alert}) => alerts.splice(alerts.indexOf(alert('load-02', 3)), 1));
+  for (const {verdict, missed} of Object.values(lossRules)) {
+    assert.equal(verdict, 'missed');
+    assert.ok(missed.includes('1 required alerts did not finish before the drain deadline'));
+  }
 });

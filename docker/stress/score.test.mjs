@@ -22,7 +22,7 @@ test('an unfinished event is slower than any other', () => {
 // Two customers with ten batches of 100 each. Everything takes 100 ms to accept,
 // 1 s to store and 1.5 s to publish, unless a test changes it.
 function fixture(change = () => {}, env = {}) {
-  const s = settings({MEASURE_SECONDS: '10', WARMUP_SECONDS: '1', ...env});
+  const s = {...settings({MEASURE_SECONDS: '10', WARMUP_SECONDS: '1', ...env}), customers: 2};
   const batches = [];
   const stored = [];
   for (const customer of ['load-01', 'load-02']) {

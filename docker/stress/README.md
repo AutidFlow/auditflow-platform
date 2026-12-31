@@ -280,7 +280,8 @@ The other files are the samples behind the result.
   other containers used too much of the machine, if the host withheld more than
   5% of the CPU time, or if measurements are missing. That includes a gap of
   more than 10 seconds between samples of waiting events, or 30 seconds between
-  samples of hardware use. Programs outside Docker
+  samples of hardware use, a customer that is not in the records, and a record
+  without a valid value where one is needed ([records.mjs](records.mjs)). Programs outside Docker
   are visible only through the last two effects on the loader. Close them.
 - The hardware lines cover the scored time and any burst. 100% is one processor.
   Several copies of a service are added together.
@@ -317,6 +318,17 @@ The calculations are tested without the stack in [schedule.test.mjs](schedule.te
 [compare.test.mjs](compare.test.mjs).
 Every run of `run.sh` starts with them, and with one of them as a separate client of the pair checks.
 So do those of the [collector run](#measure-the-enrolled-mysql-collector).
+Two more are for changes to the scoring. They take a few minutes, so no run starts them.
+[qualified.test.mjs](qualified.test.mjs) and [qualified-collector.test.mjs](qualified-collector.test.mjs) build the records of a sound run for each line of
+[qualification.list](qualification.list), break one thing at a time and expect that no run passes with it. A new field of the result, a new limit or a new value
+in the records fails them until it has a case or a reason why it needs none. This runs all tests:
+
+```bash
+docker build --tag auditflow-stress-tests docker/stress
+docker run --rm --network none auditflow-stress-tests sh -c 'node --test --test-reporter=dot *.test.mjs'
+docker rmi auditflow-stress-tests
+```
+
 `bash docker/stress/exit-codes.test.sh` checks without Docker that a tool that fails cannot look like a verdict or like invalid settings.
 
 ### Check the commit times
@@ -555,7 +567,8 @@ Each run keeps its settings in `settings`. If they changed since a finished run,
 stops before its first run. Take another name or folder then. A run with invalid settings ends the series and is not kept as finished.
 
 The table shows the median and the range. Times are those of the slowest customer. Only runs
-with exit code 0 or 3 count. The others are listed below the table with the reason.
+with exit code 0 or 3 count. The others are listed below the table with the reason. So is a run whose exit code
+and result contradict each other, for example a pass with alerts that never arrived.
 An event that never finished counts as `never`, which is slower than any time.
 A configuration whose runs used different settings gets no figures, and the exit code is 1.
 Two configurations with the same settings are pointed out. For runs that lost a copy a line below the table says
@@ -603,9 +616,11 @@ receivers beside the rules, because their alerts are not judged. `QUALIFICATION=
   customer may be 30 seconds behind the schedule.
 - **The first alerts** of the new deployment, those of the warm-up and of the first minute, have the limit for alerts.
 - **Repeated attempts** count from two minutes after the start, apart from losses. In steady load a customer may need 1% more
-  attempts than it has batches, in the burst and after it 5%. No batch may be accepted later than 10 seconds after its first
+  attempts than it has batches, in the burst 5%. What the largest customer sends after the burst belongs to the burst until its queue
+  is empty. The rest is steady load again. No batch may be accepted later than 10 seconds after its first
   attempt. These are working values, and a miss says so. A small customer has few batches, so a single refusal can be more than 1%.
   A run is unfit if a customer has no batch that counts.
+- **The loader itself** may not be late in the burst and after it either.
 
 Acceptance, search and the start of sending in the first minutes are reported and not judged.
 
@@ -641,7 +656,8 @@ Workers, attempts and waits between attempts are those of the product.
   approved destination. One event in 100 raises an alert. The runner refuses
   a scored time in which a customer would have fewer than 20, because a 95%
   figure would then be only the slowest one. If a cooldown leaves fewer,
-  the run is unfit.
+  the run is unfit. It is also unfit if a customer has none in a part of the run that is judged by itself.
+- **Every alert has to be recorded**, also for the customer without approval and for faulty receivers. Otherwise the limits count as missed.
 - **Delivered** ends when the receiver confirmed the alert and the platform
   recorded it. The time starts at the first attempt to send the event.
 - Failed, partly delivered and waiting alerts, and alerts that were never
@@ -775,7 +791,9 @@ left at the drain deadline, or that the scored rows took longer than
 - If the collector is behind when it is stopped, the times of the scored rows
   include the stop. To search for a rate, use `STOP_SECONDS=0`.
 - A run is unfit for the reasons of a measured run that apply here, and if the
-  collector was stopped or started again more than 11 seconds after the scheduled time.
+  collector was not stopped, or was stopped or started again more than 11 seconds after the scheduled time.
+- `QUALIFICATION=1` also applies the limit for search to the rows from just before the stop, during it and after the restart, each part by itself.
+  In each of them the client has to keep the rate.
 
 ### What one collector sustained on 29 December 2026
 

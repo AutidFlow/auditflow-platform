@@ -56,8 +56,27 @@ test('repeated attempts are counted after two minutes, apart from losses', () =>
     // Refused during a loss. What is allowed then has not been agreed.
     again(200000, 9), batch('load-01', 'burst', 300000, {attempts: 2}), batch('load-01', 'afterBurst', 301000)];
   const r = retries(batches, [{fromMs: 190000, toMs: 250000}]);
-  assert.deepEqual(r.customers['load-01'], {steady: {batches: 100, repeatedPercent: 2, slowestMs: 11500}, burst: {batches: 2, repeatedPercent: 50, slowestMs: 100}});
+  assert.deepEqual(r.customers['load-01'], {steady: {batches: 100, repeatedPercent: 2, slowestMs: 11500}, burst: {batches: 1, repeatedPercent: 100, slowestMs: 100}, afterBurst: {batches: 1, repeatedPercent: 0, slowestMs: 100}});
   assert.deepEqual(r.missed, ['load-01: 2% more attempts in steady load, working value 1%', 'load-01: a batch was accepted 11500 ms after its first attempt, working value 10000 ms',
-    'load-01: 50% more attempts in the burst and after it, working value 5%']);
+    'load-01: 100% more attempts in the burst, working value 5%']);
   assert.deepEqual(retries([again(5, 9)], []), {fromMs: 120000, customers: {}, missed: []});
+});
+
+test('once the queue of the burst is empty, repeated attempts are judged as in steady load', () => {
+  // 240 batches in each part, as in the qualification. The queue of the largest customer lasts ten seconds longer than the burst.
+  const part = (customer, phase, from, step, again) => Array.from({length: 240}, (_, i) =>
+    batch(customer, phase, from + i * step, {attempts: i >= 240 - again ? 2 : 1, ...customer === 'load-01' && phase === 'afterBurst' && i < 40 && {accepted: 220000}}));
+  const run = (customer, during, after) => retries(['load-01', 'load-02'].flatMap(c => [...part(c, 'steady', 120000, 250, 0),
+    ...part(c, 'burst', 180000, 125, c === customer ? during : 0), ...part(c, 'afterBurst', 210000, 250, c === customer ? after : 0)]), [], {largest: 'load-01', burstEndMs: 210000});
+  for (const customer of ['load-01', 'load-02']) {
+    // 24 batches would be 5% of the burst and the time after it together.
+    assert.deepEqual(run(customer, 0, 24).missed, [`${customer}: ${customer === 'load-01' ? 12.06 : 10}% more attempts in steady load after the burst, working value 1%`]);
+    assert.deepEqual(run(customer, 12, 0).missed, []);
+  }
+  const {customers} = run('load-01', 0, 0);
+  // The batch that is due as the queue becomes empty still waits behind it.
+  assert.deepEqual([customers['load-01'].burst.batches, customers['load-01'].afterBurst.batches, customers['load-02'].burst.batches], [281, 199, 240]);
+  // 1.004% is more than 1%, also if it is shown as 1%.
+  const many = Array.from({length: 996}, (_, i) => batch('load-01', 'steady', 130000 + i, {attempts: i < 10 ? 2 : 1}));
+  assert.deepEqual(retries(many, []).missed, ['load-01: 1% more attempts in steady load, working value 1%']);
 });

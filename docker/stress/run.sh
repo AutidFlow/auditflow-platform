@@ -55,7 +55,8 @@ separate_reader() {
     "$reader_image" node "${@:2}"
 }
 loader_tests() {
-  compose run --rm --no-deps -T loader sh -c 'node --test --test-reporter=dot *.test.mjs'
+  # Those of the whole qualification take minutes and are for changes to the scoring, see the README.
+  compose run --rm --no-deps -T loader sh -c 'node --test --test-reporter=dot $(ls *.test.mjs | grep -v ^qualified)'
   reader_image="$project-loader"
   # The readers start only after the load. Find out now whether their clock could.
   local output

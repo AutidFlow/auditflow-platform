@@ -198,6 +198,7 @@ start_measurement() {
     analyze_job=$!
   fi
   auditors_job=
+  : > "$results/auditors.json"
   if [[ "$(planned 's.auditors ? 1 : 0')" = 1 ]]; then
     work_of_auditors > "$results/auditors.json" &
     auditors_job=$!
@@ -270,7 +271,7 @@ finish_measurement() {
     for file in diagnosis plans; do into_loader "$file.txt" < "$results/$file.txt"; done
   fi
   for file in stages queues stats analyzed losses; do into_loader "$file.txt" < "$results/$file.txt"; done
-  into_loader held.json < "$results/held.json"
+  for file in held auditors; do into_loader "$file.json" < "$results/$file.json"; done
   loader report.mjs || verdict=$?
   loader -e 'process.stdout.write(require("fs").readFileSync("/tmp/result.json"))' > "$results/result.json"
   loader -e 'process.stdout.write(JSON.stringify(require("/tmp/run.json").batches))' > "$results/batches.json"

@@ -2,7 +2,7 @@
 // I/O, so tests need no stack. The result times are on the clock of the loader.
 import {reliable} from './delivery.mjs';
 import {ALLOWANCE_LIMIT_MS, GAP_LIMIT_MS, track} from './drift.mjs';
-import {highest, plus, round, sum, waiting} from './percentiles.mjs';
+import {highest, plus, round, sum, waiting, within} from './percentiles.mjs';
 import {EVENTS_PER_ALERT, FIRST_MINUTE_MS, MIN_ALERTS} from './schedule.mjs';
 
 // The sender records a confirmation in a statement that may take this long.
@@ -57,6 +57,7 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
   const rows = new Map(), byId = new Map();
   for (const [kind, customer, eventId, id, state, attempts, recorded, settled] of alerts) {
     if (kind !== 'alert') continue;
+    if (rows.has(customer + ' ' + eventId)) throw Error('The database holds an alert twice');
     const row = {customer, state, attempts, at: recorded, recorded: toLoader(recorded), settled};
     rows.set(customer + ' ' + eventId, row);
     byId.set(id, row);
@@ -127,7 +128,7 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
   const missed = [], unfit = [], customers = {};
   const judged = parts.map(({name}) => ({name, worst: null}));
   function judge(customer, {required, delivered: {fromFirstAttempt: {p95}}}) {
-    if (required && (p95 === null || p95 > limitMs)) {
+    if (required && !within(p95, limitMs)) {
       missed.push(`${customer}: 95% of required alerts delivered ${p95 === null ? 'never' : `within ${p95} ms`}, limit ${limitMs} ms`);
     }
   }
@@ -150,7 +151,11 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
     if (scored) judge(customer, phases.steady);
     parts.forEach((part, i) => {
       const measured = measure(own.filter(part.alerts)), {p95} = measured.delivered.fromFirstAttempt;
-      if (!measured.required) return;
+      if (!measured.required) {
+        // A check that saw nothing must not look like one that was passed.
+        if (!part.canBeEmpty?.(customer)) unfit.push(`${customer}${part.name}: no required alert, so the limit for alerts was not checked`);
+        return;
+      }
       judge(customer + part.name, measured);
       if ((p95 ?? Infinity) > (judged[i].worst ? judged[i].worst.p95 ?? Infinity : -1)) judged[i].worst = {customer, p95};
     });
@@ -164,6 +169,7 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
   if (undelivered) missed.push(`${undelivered} required alerts were not delivered to a healthy receiver`);
   const unexplained = count(expected, 'wronglySuppressed');
   if (unexplained) missed.push(`${unexplained} alerts were suppressed without a cooldown that explains it`);
+  if (healthy.delivered && !check.compared && !check.unchecked) unfit.push('No recorded delivery was compared with its receiver');
   if (check.contradicted) unfit.push(`${check.contradicted} deliveries were recorded before the receiver confirmed them`);
   const {summary} = clock;
   const apart = summary.highestOffsetMs - summary.lowestOffsetMs;
@@ -175,7 +181,7 @@ export function scoreDelivery({settings, joined, alerts, receipts, clockSamples,
     if (!clock.covers(firstArrival, readAt)) unfit.push(compared + 'not compared from the first alert to the reading of the database');
     if (check.unchecked) unfit.push(`${check.unchecked} deliveries cannot be checked, because a clock moved too far near them or was not compared`);
   }
-  if (apart > settings.limits.clockMs) unfit.push(`The clocks of receivers and database moved ${round(apart)} ms apart`);
+  if (summary.samples && !within(apart, settings.limits.clockMs)) unfit.push(`The clocks of receivers and database moved ${round(apart)} ms apart`);
 
   // The run waits for these. An unreliable receiver can keep its alerts waiting for the whole retry time.
   const waitsFor = expected.filter(a => a.outcome === 'notRecorded' || a.outcome === 'pending' && reliable(kindOf(a.customer)));

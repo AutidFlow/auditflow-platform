@@ -8,5 +8,5 @@ const TOLERANCE_SECONDS = 10;
 export function heldProblem({plannedSeconds, heldSeconds, ended}) {
   if (ended === 'complete') return 'The report was too short to be held';
   const needed = Math.min(plannedSeconds, GATEWAY_LIMIT_SECONDS);
-  return heldSeconds < needed - TOLERANCE_SECONDS ? `The report was held for ${heldSeconds} s instead of ${needed} s` : null;
+  return !(heldSeconds >= needed - TOLERANCE_SECONDS) ? `The report was held for ${heldSeconds} s instead of ${needed} s` : null;
 }

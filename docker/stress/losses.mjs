@@ -47,11 +47,12 @@ export const lossRule = (rule, limits) => rule === 'strict' ? limits
 // which shares its clock with the loader. `askedMs` is just before the copy was killed. Its connections break
 // a moment before the engine notes that it has ended, so nothing that a broken connection shows can be compared with `fromMs`.
 export function happened(planned, lostSeconds, rows, startedAtMs) {
-  const time = text => text ? round(Date.parse(text) - startedAtMs) : null;
+  // A text that is no time says as little as none.
+  const time = text => Number.isNaN(Date.parse(text)) ? null : round(Date.parse(text) - startedAtMs);
   const lost = [], problems = [];
   planned.forEach((plan, i) => {
     const row = rows[i], name = lossName(plan);
-    if (!row || row.service !== plan.service || row.copy !== plan.copy || !row.killedAt) {
+    if (!row || row.service !== plan.service || row.copy !== plan.copy || time(row.killedAt) === null) {
       problems.push(`${capital(name)} was not lost as planned`);
       return;
     }

@@ -1,5 +1,5 @@
 // Scores a measured run inside the loader and prints a summary. The full
-// result stays in /tmp/result.json until the runner copies it.
+// result stays in /tmp/result.json until the runner copies it. Tests give another folder.
 import {existsSync, readFileSync, writeFileSync} from 'node:fs';
 import {describe} from './compare.mjs';
 import {reliable} from './delivery.mjs';
@@ -7,7 +7,8 @@ import {lossName} from './losses.mjs';
 import {settings} from './schedule.mjs';
 import {exitCode, score} from './score.mjs';
 
-const read = name => readFileSync('/tmp/' + name, 'utf8');
+const file = name => `${process.argv[2] ?? '/tmp'}/${name}`;
+const read = name => readFileSync(file(name), 'utf8');
 const rows = name => read(name).split('\n').filter(line => /^[[{]/.test(line)).map(line => JSON.parse(line));
 const s = settings(process.env);
 const run = JSON.parse(read('run.json'));
@@ -20,18 +21,17 @@ const deliveries = s.delivery && {
   alerts: rows('alerts.txt'), receipts: rows('receipts.txt'),
   clockSamples: read('receiver-clock.txt').split('\n').filter(Boolean).map(sample)
 };
-const optional = name => existsSync('/tmp/' + name);
+const optional = name => existsSync(file(name)) && read(name).trim() ? JSON.parse(read(name)) : null;
 const result = {
   revision: process.env.REVISION, takenAt: new Date(run.startedAtMs).toISOString(), settings: s,
   ...score({settings: s, run, stored, aside, samples: rows('queues.txt'), stats: read('stats.txt'), project: process.env.PROJECT,
     clocks: {before: JSON.parse(read('clock-before.json')), after: JSON.parse(read('clock-after.json'))},
     machine: run.machine, lookups: run.lookups, losses: rows('losses.txt'), ...deliveries,
-    // The reader leaves its file only when all its checks passed.
-    held: optional('held.json') && read('held.json').trim() ? JSON.parse(read('held.json')) : null,
-    reader: optional('reader.json') ? JSON.parse(read('reader.json')) : null, analyzed: rows('analyzed.txt'),
+    // Each of them leaves its file only when all its checks passed.
+    held: optional('held.json'), reader: optional('reader.json'), auditors: optional('auditors.json'), analyzed: rows('analyzed.txt'),
     ...s.diagnose && {diagnosis: {samples: rows('diagnosis.txt'), records: rows('plans.txt')}}})
 };
-writeFileSync('/tmp/result.json', JSON.stringify(result, null, 1));
+writeFileSync(file('result.json'), JSON.stringify(result, null, 1));
 
 const seconds = ms => ms === null ? 'never' : (ms / 1000).toFixed(2);
 const three = w => [w.p50, w.p95, w.p99].map(seconds).join(' / ').padEnd(24);

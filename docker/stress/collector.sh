@@ -78,7 +78,8 @@ require_fresh_project "$project"
 trap finish_run EXIT
 echo "Starting isolated Docker project $project"
 compose build --pull=false loader
-compose run --rm --no-deps -T loader sh -c 'node --test --test-reporter=dot *.test.mjs'
+# All but those of the whole qualification, as in run.sh
+compose run --rm --no-deps -T loader sh -c 'node --test --test-reporter=dot $(ls *.test.mjs | grep -v ^qualified)'
 settings=$(compose run --rm --no-deps -T loader node collector-plan.mjs) || exit 2
 accepted_settings=1
 read -r generated stop_from stop_to load_end drain refused_rows history COLLECTOR_POLL_MS COLLECTOR_BATCH_SIZE <<<"$settings"

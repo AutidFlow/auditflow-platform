@@ -1,11 +1,12 @@
 // Scores a collector run inside the loader and prints a summary. The full
-// result stays in /tmp/result.json until the runner copies it.
+// result stays in /tmp/result.json until the runner copies it. Tests give another folder.
 import {availableParallelism} from 'node:os';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {settings} from './collector-plan.mjs';
 import {exitCode, score} from './collector-score.mjs';
 
-const read = name => readFileSync('/tmp/' + name, 'utf8');
+const file = name => `${process.argv[4] ?? '/tmp'}/${name}`;
+const read = name => readFileSync(file(name), 'utf8');
 const lines = name => read(name).split('\n').filter(Boolean);
 const s = settings(process.env);
 const final = JSON.parse(read('final.json'));
@@ -22,7 +23,7 @@ const result = {
     drained: process.argv[3] === '1', finalReport: complete?.status ?? null, refusedReport: JSON.parse(read('refused.json')),
     stats: read('stats.txt'), cpus: availableParallelism()})
 };
-writeFileSync('/tmp/result.json', JSON.stringify(result, null, 1));
+writeFileSync(file('result.json'), JSON.stringify(result, null, 1));
 
 const seconds = ms => ms === null ? 'never' : (ms / 1000).toFixed(1);
 const three = w => [w.p50, w.p95, w.p99].map(seconds).join(' / ').padEnd(23);
@@ -68,5 +69,5 @@ for (const reason of result.violations) console.log('Check failed.', reason);
 for (const reason of result.unfit) console.log('Unfit to score.', reason);
 for (const reason of result.missed) console.log('Missed.', reason);
 console.log({pass: 'The collector kept up, its rows were searchable in time, and every row is accounted for.', failed: 'A check failed.',
-  missed: 'A limit was missed. Every row is accounted for.', unfit: 'This run cannot be scored.'}[result.verdict]);
+  missed: 'A limit was missed. ' + (result.unfinished || result.unpublished ? 'Not every row arrived.' : 'Every row is accounted for.'), unfit: 'This run cannot be scored.'}[result.verdict]);
 process.exitCode = exitCode(result.verdict);

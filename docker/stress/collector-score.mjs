@@ -2,7 +2,8 @@
 // every generated row and a verdict. No I/O, so tests need no stack. Every time
 // is in milliseconds. All containers read the clock of one kernel.
 import {PAGES_PER_POLL, plan} from './collector-plan.mjs';
-import {percentile} from './percentiles.mjs';
+import {percentile, within} from './percentiles.mjs';
+import {damagedCollectorRecords} from './records.mjs';
 import {hardware} from './score.mjs';
 
 const LATE_SHARE = 0.01;
@@ -11,6 +12,7 @@ const STOLEN_PERCENT = 5;
 const LOOKUP_TOLERANCE_MS = 250;
 const SAMPLE_GAP_MS = 10000;
 const HARDWARE_GAP_MS = 30000;
+const WHERE = {steady: '', margin: ' just before the stop', stopped: ' during the stop', after: ' after the restart'};
 // Docker gives the collector ten seconds to end.
 const STOP_LATE_MS = 11000;
 const SERIES_STEP_MS = 2000;
@@ -53,10 +55,11 @@ export function cycles(requests, pollMs) {
 export function score(input) {
   const {settings: s, load, rows: log, stored, samples, stop, reports} = input;
   const p = plan(s);
-  const violations = [], unfit = [], missed = [];
+  const violations = [], unfit = damagedCollectorRecords(input), missed = [];
   if (input.sentUnexpected) {
     violations.push(`${input.sentUnexpected} times the collector sent something unexpected, or intake answered so`);
   }
+  if (!Number.isFinite(load.startedAt)) throw Error('The records do not say when the load began');
   const requests = [...input.requests].sort((a, b) => a.arrived - b.arrived);
 
   // One record for each generated row, in the order of the log. The history in front of it is not in the records.
@@ -127,14 +130,14 @@ export function score(input) {
   const reconciled = {end: account(input.finalPosition, Infinity)};
   if (stop) {
     const lateBy = [stop.stoppedAt - load.startedAt - p.of('stopped').from, stop.resumedAt - load.startedAt - p.of('stopped').to];
-    if (Math.max(...lateBy) > STOP_LATE_MS) {
+    if (!within(Math.max(...lateBy), STOP_LATE_MS)) {
       unfit.push(`The collector was stopped ${round(lateBy[0] / 1000)} s and started again ${round(lateBy[1] / 1000)} s after the scheduled time`);
     }
     const held = samples.filter(x => x.at > stop.stoppedAt && x.at < stop.resumedAt);
     if (!held.length || new Set(held.map(x => x.position)).size > 1) {
       violations.push('The checkpoint was not at rest while the collector was stopped');
     } else reconciled.stopped = account(held[0].position, stop.resumedAt);
-  }
+  } else if (s.stopSeconds) unfit.push('The collector was not stopped as planned');
   for (const [when, c] of Object.entries(reconciled)) {
     if (c.lost) violations.push(`${c.lost} rows before the checkpoint have no receipt (${when})`);
     if (c.generated !== c.accepted + c.refused + c.waiting + c.lost) violations.push(`The account does not add up (${when})`);
@@ -146,6 +149,9 @@ export function score(input) {
     violations.push(`${refused.length} rows were refused and ${kept.size} are in quarantine`);
   }
   if (refused.some(r => r.n !== null)) violations.push('Intake refused a row of the load');
+  if (everything.some(r => r.n === null && r.accepted !== null)) violations.push('Intake accepted a row that it had to refuse');
+  // Without a full drain the runner does not send them.
+  if (input.drained && input.issued < s.refusedRows) unfit.push(`${input.issued} of ${s.refusedRows} rows that intake has to refuse were sent`);
 
   // A claim says that everything before its end was delivered. A report also needs it to be stored.
   const ordered = [...rows].sort((a, b) => a.time - b.time);
@@ -164,17 +170,27 @@ export function score(input) {
   for (const {name, from, to} of p.phases) {
     const part = own(name);
     if (!part.length) continue;
-    const within = field => rows.filter(r => r[field] !== null && r[field] >= load.startedAt + from && r[field] < load.startedAt + to).length;
-    phases[name] = {rows: part.length, generatedPerSecond: tenth(within('time') * 1000 / (to - from)),
-      acceptedPerSecond: tenth(within('accepted') * 1000 / (to - from)),
+    const during = field => rows.filter(r => r[field] !== null && r[field] >= load.startedAt + from && r[field] < load.startedAt + to).length;
+    phases[name] = {rows: part.length, generatedPerSecond: tenth(during('time') * 1000 / (to - from)),
+      acceptedPerSecond: tenth(during('accepted') * 1000 / (to - from)),
       accepted: waits(part, 'accepted'), searchable: waits(part, 'stored'),
       storedAfterAccepted: waits(part.filter(r => r.accepted !== null), 'stored', 'accepted')};
   }
 
   // The pause of the collector decides how old a row is when it is accepted. The limit for search begins there.
-  const slowest = phases.steady?.storedAfterAccepted.p95;
-  if (own('steady').some(r => r.accepted !== null) && (slowest === null || slowest > s.limits.searchMs)) {
-    missed.push(`95% searchable ${slowest === null ? 'never' : `within ${slowest} ms`} of their acceptance, limit ${s.limits.searchMs} ms`);
+  // A qualification judges everything after the warm-up, each part by itself. The other runs only report the rest.
+  const judged = p.phases.filter(({name, to, from}) => to > from && (name === 'steady' || s.qualification && name !== 'warmup')).map(({name}) => name);
+  for (const name of judged) {
+    const where = WHERE[name];
+    if (!phases[name]) unfit.push(`No row was generated${where || ' in the scored time'}`);
+    else if (own(name).some(r => r.accepted !== null)) {
+      const {p95: slowest} = phases[name].storedAfterAccepted;
+      if (!within(slowest, s.limits.searchMs)) {
+        missed.push(`95% searchable ${slowest === null ? 'never' : `within ${slowest} ms`} of their acceptance${where}, limit ${s.limits.searchMs} ms`);
+      }
+    }
+    const late = own(name).filter(r => !within(r.time - load.startedAt - p.due(r.n), s.limits.lateMs)).length;
+    if (late > LATE_SHARE * own(name).length) unfit.push(`${late} scored rows were logged too late to keep the rate${where}`);
   }
 
   const all = cycles(requests, s.pollMs).map(c => ({...c, fromMs: round(c.start - load.startedAt), busyMs: round(c.end - c.start),
@@ -198,6 +214,8 @@ export function score(input) {
   const unfinished = everything.filter(r => r.refused === null && r.stored === null).length;
   if (!input.drained) missed.push('Not every row was accounted for and stored by the drain deadline');
   if (unfinished) missed.push(`${unfinished} rows were not stored when the run ended`);
+  const unpublished = stored.filter(([, , , , acknowledged]) => acknowledged === null).length;
+  if (unpublished) missed.push(`${unpublished} stored events were not published when the run ended`);
 
   let catchUp = null;
   if (stop) {
@@ -239,12 +257,10 @@ export function score(input) {
   const most = {waitingRows: highest(series.map(q => q.waiting.count)), oldestMs: highest(series.map(q => q.waiting.oldestMs)),
     checkpointAgeMs: highest(series.map(q => q.checkpointAgeMs ?? 0)), acceptedNotStored: highest(series.map(q => q.acceptedNotStored))};
 
-  const late = own('steady').filter(r => r.time - load.startedAt - p.due(r.n) > s.limits.lateMs).length;
-  if (late > LATE_SHARE * own('steady').length) unfit.push(`${late} scored rows were logged too late to keep the rate`);
   // Every container has the same clock. It must not have been set meanwhile.
   const drift = samples.map(x => x.at - x.monotonic);
   const step = samples.length ? highest(drift) + highest(drift.map(d => -d)) : null;
-  if (!(step <= s.limits.clockMs)) unfit.push(`The clock moved by ${round(step)} ms against itself`);
+  if (samples.length && !within(step, s.limits.clockMs)) unfit.push(`The clock moved by ${round(step)} ms against itself`);
   const window = [load.startedAt + steady.from, load.startedAt + steady.to];
   const gap = (times, from, to) => {
     let last = from, longest = 0;
@@ -252,14 +268,14 @@ export function score(input) {
     return longest;
   };
   const unsampled = gap(samples.map(x => x.at), load.startedAt, load.startedAt + p.endMs);
-  if (unsampled > SAMPLE_GAP_MS) unfit.push(`The checkpoint was not read for ${round(unsampled / 1000)} s`);
+  if (!within(unsampled, SAMPLE_GAP_MS)) unfit.push(`The checkpoint was not read for ${round(unsampled / 1000)} s`);
   const usage = hardware(input.stats, input.project, ...window);
   const readings = samples.filter(x => x.at >= window[0] && x.at <= window[1] && x.busy !== null);
   const other = tenth((usage.services.other?.cpuPercentMean ?? 0) / input.cpus);
   const stolen = readings.length ? tenth(mean(readings.map(x => x.stolen))) : null;
-  if (!usage.samples || usage.longestGapMs > HARDWARE_GAP_MS || !readings.length) unfit.push('Hardware use was not recorded');
-  if (other > s.limits.otherCpuPercent) unfit.push(`Other containers used ${other}% of the machine`);
-  if (stolen > STOLEN_PERCENT) unfit.push(`The host withheld ${stolen}% of the CPU time`);
+  if (!usage.samples || !within(usage.longestGapMs, HARDWARE_GAP_MS) || !readings.length || !within(gap(readings.map(x => x.at), ...window), HARDWARE_GAP_MS)) unfit.push('Hardware use was not recorded');
+  if (!within(other, s.limits.otherCpuPercent)) unfit.push(`Other containers used ${other}% of the machine`);
+  if (readings.length && !within(stolen, STOLEN_PERCENT)) unfit.push(`The host withheld ${stolen}% of the CPU time`);
 
   // The gateway lists the newest event first. Compare it with what had been committed.
   const occurred = stored.map(([id, , time, commit]) => ({id, time, commit})).sort((x, y) => x.commit - y.commit);
@@ -277,7 +293,7 @@ export function score(input) {
     verdict: violations.length ? 'failed' : unfit.length ? 'unfit' : missed.length ? 'missed' : 'pass',
     violations, unfit, missed, reconciled,
     stop: stop && {askedMs: round(stop.askedAt - load.startedAt), stoppedMs: round(stop.stoppedAt - load.startedAt),
-      resumedMs: round(stop.resumedAt - load.startedAt)}, unfinished, repeated, otherRows, phases, most, catchUp,
+      resumedMs: round(stop.resumedAt - load.startedAt)}, unfinished, unpublished, repeated, otherRows, phases, most, catchUp,
     impliedRowsPerSecond: tenth(p.impliedRowsPerSecond), capacityRowsPerSecond: full.length ? tenth(mean(full)) : null,
     capacityPerCycle: full.map(tenth), keptUp: !left && scored.length >= 2, logRows: s.historyRows + log.length,
     checks: {claims: claims.length, reports: reports.length, confirming: answers.length, lookups: seen, contradicted},
@@ -288,4 +304,5 @@ export function score(input) {
   };
 }
 
-export const exitCode = verdict => ({pass: 0, failed: 1, missed: 3, unfit: 4})[verdict];
+// Anything that is no verdict counts as a failed check.
+export const exitCode = verdict => ({pass: 0, failed: 1, missed: 3, unfit: 4})[verdict] ?? 1;

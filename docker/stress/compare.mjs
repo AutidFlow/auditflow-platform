@@ -79,6 +79,23 @@ export function figures(r) {
   };
 }
 
+// The codes that are a verdict, as score.mjs and collector-score.mjs give them.
+const VERDICTS = {0: 'pass', 3: 'missed', 4: 'unfit'};
+const none = list => Array.isArray(list) && list.length === 0;
+// Whether everything arrived. If not, the runner has skipped the final checks, and no rule allows that.
+const finished = r => r.tool === 'collector' ? r.unfinished === 0 && r.unpublished === 0
+  : r.unfinished?.total === 0 && Number.isFinite(r.emptyAfterMs) && (!r.settings.delivery || r.delivery?.waiting === 0);
+const met = (r, {verdict, missed, unfit}) => verdict === 'pass' && none(missed) && none(unfit) && finished(r) && (r.tool !== 'collector' || none(r.violations));
+
+// How the exit code of a run and its result contradict each other, or null. Such a run counts nowhere.
+function contradiction({exit, result: r}) {
+  const verdict = VERDICTS[exit];
+  if (!verdict || !r) return null;
+  if (r.verdict !== verdict) return `its result says ${r.verdict}`;
+  if (r.lossRules && r.lossRules[r.rules?.loss]?.verdict !== verdict) return 'its result says something else for the rule that was chosen';
+  return verdict === 'pass' && !met(r, r) ? 'its result does not show that it met all limits' : null;
+}
+
 export function spread(values) {
   const sorted = [...values].sort((a, b) => a === b ? 0 : a - b);
   const middle = sorted.length / 2;
@@ -95,20 +112,21 @@ export function compare(runs) {
     .filter(names => names.length > 1);
   const rows = [...Map.groupBy(runs, r => r.name)].map(([name, own]) => {
     // Anything but met and missed limits says nothing about the speed.
-    const scored = own.filter(r => r.result && [0, 3].includes(r.exit));
+    const scored = own.filter(r => r.result && [0, 3].includes(r.exit) && !contradiction(r));
     for (const r of own.filter(r => !scored.includes(r))) {
-      const reason = !r.result ? 'no result' : r.exit === 4 ? r.result.unfit.join(', ') : 'a check failed';
+      const wrong = contradiction(r);
+      const reason = !r.result ? 'no result' : wrong ? 'but ' + wrong : r.exit === 4 ? r.result.unfit.join(', ') : 'a check failed';
       excluded.push(`${name}, run ${r.n}: exit ${r.exit}, ${reason}`);
     }
     // Figures of different loads have no common median.
     const all = mixed.includes(name) ? [] : scored.map(r => figures(r.result));
-    const column = key => all.map(f => f[key]).filter(v => v !== undefined);
+    const column = key => all.map(f => f[key]).filter(v => v !== undefined && v !== null);
     const tool = own.find(r => r.result)?.result.tool ?? 'platform';
     // What a lost copy means is not decided by the figures, so both rules are applied to the same runs. A run
     // can be unfit with one rule and scored with the other. A failed check counts for neither.
-    const either = own.filter(r => r.result?.lossRules && [0, 3, 4].includes(r.exit)).map(r => r.result.lossRules);
+    const either = own.filter(r => r.result?.lossRules && VERDICTS[r.exit] && !contradiction(r)).map(r => r.result);
     return {name, tool, rules: [...new Set(own.filter(r => r.result).map(r => rulesOf(r.result)))].join(' or ') || 'unknown', runs: own.length, scored: scored.length, met: scored.filter(r => r.exit === 0).length,
-      lossRules: either.length ? Object.fromEntries(LOSS_RULES.map(loss => [loss, either.filter(rules => rules[loss].verdict === 'pass').length])) : null,
+      lossRules: either.length ? Object.fromEntries(LOSS_RULES.map(loss => [loss, either.filter(r => met(r, r.lossRules[loss])).length])) : null,
       notes: [...new Set(scored.flatMap(r => r.result.notes ?? []))],
       figures: Object.fromEntries(columnsOf({tool}).map(([key]) => [key, column(key).length ? spread(column(key)) : null]))};
   });

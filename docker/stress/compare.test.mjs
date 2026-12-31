@@ -7,11 +7,12 @@ const phase = (accepted, searchable) => ({steady: {accepted: {fromFirstAttempt: 
   searchable: {fromFirstAttempt: {p95: searchable}}, storedToPublished: {p95: 700}}});
 const queue = (count, oldestMs) => ({unpublished: {count, oldestMs}});
 const result = (search, change = {}) => ({
-  verdict: 'pass', revision: 'abc', settings: {rate: 1000, delivery: null}, notes: [], unfit: [], unfinished: {total: 0}, emptyAfterMs: 500,
+  revision: 'abc', settings: {rate: 1000, delivery: null}, notes: [], missed: [], unfit: [], unfinished: {total: 0}, emptyAfterMs: 500,
   customers: {'load-01': {refusals: {'429-event-capacity': 2}, ...phase(40, search)}, 'load-02': {refusals: {}, ...phase(90, 300)}},
   queues: [queue(10, 100), queue(900, 4000), queue(3, 6000)], hardware: {services: {postgres: {cpuPercentMean: 120}}}, ...change
 });
-const run = (name, n, exit, r) => ({name, n, exit, result: r});
+// With the verdict that belongs to the exit code.
+const run = (name, n, exit, r) => ({name, n, exit, result: r && {verdict: {0: 'pass', 3: 'missed', 4: 'unfit'}[exit], ...r}});
 
 test('a run is reduced to the figures of its slowest customer', () => {
   assert.deepEqual(figures(result(800)), {started: undefined, lostStarted: undefined, lostSearchable: undefined, lostDelivered: undefined, accepted: 90, searchable: 800, published: 700, delivered: undefined,
@@ -74,7 +75,8 @@ test('runs with and without auditors or a held report are not the same configura
 });
 
 test('the table counts the runs that pass with either rule for a lost copy', () => {
-  const lossRules = (strict, relaxed) => ({lossRules: {strict: {verdict: strict}, relaxed: {verdict: relaxed}}});
+  const outcome = verdict => ({verdict, missed: verdict === 'missed' ? ['late'] : [], unfit: verdict === 'unfit' ? ['open'] : []});
+  const lossRules = (strict, relaxed) => ({rules: {loss: 'strict'}, lossRules: {strict: outcome(strict), relaxed: outcome(relaxed)}});
   const {rows} = compare([run('lost', 1, 3, result(10, lossRules('missed', 'pass'))), run('lost', 2, 0, result(10, lossRules('pass', 'pass'))),
     // The records left the strict rule open.
     run('lost', 3, 4, result(10, lossRules('unfit', 'pass'))), run('lost', 4, 3, result(10, lossRules('missed', 'missed'))),
@@ -83,7 +85,7 @@ test('the table counts the runs that pass with either rule for a lost copy', () 
   assert.deepEqual(rows.map(r => r.lossRules), [{strict: 1, relaxed: 3}, null]);
 });
 
-const collected = (searchable, change) => ({tool: 'collector', revision: 'abc', verdict: 'pass', unfit: [], missed: [],
+const collected = (searchable, change) => ({tool: 'collector', revision: 'abc', violations: [], unfit: [], missed: [], unfinished: 0, unpublished: 0,
   settings: {rate: 250, pollMs: 15000, pageRows: 500, qualification: true, limits: {searchMs: 10000}},
   phases: {steady: {accepted: {p95: 800}, searchable: {p95: searchable}, storedAfterAccepted: {p95: 300}}},
   most: {waitingRows: 9000}, catchUp: {ms: 42000}, capacityRowsPerSecond: null, ...change});
@@ -96,6 +98,25 @@ test('runs of the collector have figures and rules of their own', () => {
   assert.deepEqual(rows[1].figures.searchable, {median: Infinity, low: 8000, high: Infinity});
   assert.deepEqual([rows[1].figures.caughtUp.median, rows[1].figures.waitingRows.median, rows[1].figures.capacity], [42000, 9000, null]);
   assert.deepEqual([excluded, same], [['collector, run 3: exit 4, The source was late'], []]);
+});
+
+test('a run whose exit code and result contradict each other counts nowhere', () => {
+  const lost = (chosen, change) => result(10, {rules: {loss: 'strict'}, lossRules: {strict: {verdict: chosen, missed: chosen === 'missed' ? ['late'] : [], unfit: []}, relaxed: {verdict: 'pass', missed: [], unfit: []}}, ...change});
+  const none = (exit, r, reason) => {
+    const {rows: [row], excluded} = compare([run('base', 1, exit, r)]);
+    assert.deepEqual([row.scored, row.met, row.lossRules && Object.values(row.lossRules)], [0, 0, null]);
+    assert.match(excluded.join(), reason);
+  };
+  none(0, result(10, {verdict: 'missed'}), /exit 0, but its result says missed/);
+  none(3, result(10, {verdict: 'pass'}), /exit 3, but its result says pass/);
+  none(0, result(10, {missed: ['late']}), /does not show that it met all limits/);
+  none(0, result(10, {emptyAfterMs: null}), /does not show/);
+  none(0, collected(10, {unfinished: 1}), /does not show/);
+  none(3, lost('pass'), /something else for the rule that was chosen/);
+  // An alert that never arrived counts against either rule, whatever the result says about them.
+  const settled = {settings: {delivery: {}}, delivery: {waiting: 0, customers: {}}};
+  assert.deepEqual(compare([run('base', 1, 3, lost('missed', settled))]).rows[0].lossRules, {strict: 0, relaxed: 1});
+  assert.deepEqual(compare([run('base', 1, 3, lost('missed', {...settled, delivery: {waiting: 1, customers: {}}}))]).rows[0].lossRules, {strict: 0, relaxed: 0});
 });
 
 test('a configuration without a scored run has no figures', () => {
