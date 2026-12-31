@@ -55,7 +55,7 @@ class PublicationTakeoverIntegrationTest {
     private static final int EVENTS = 600;
 
     @Container
-    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.1");
+    static final KafkaContainer KAFKA = new KafkaContainer("apache/kafka:3.7.1").withStartupTimeout(Duration.ofMinutes(2));
 
     @Container
     static final PostgreSQLContainer POSTGRES = TestDatabase.container();
