@@ -49,6 +49,14 @@ watch_clock() {
   wait "$pid" || true
 }
 into_loader() { loader -e 'require("fs").writeFileSync("/tmp/" + process.argv[1], require("fs").readFileSync(0), {mode:0o600})' "$1"; }
+# What only the loader has of a run. With it and the other files a run can be scored again, see the README.
+# A file that is not there, such as that of a live reader that did not finish, stays empty.
+keep_records() {
+  local name
+  for name; do
+    loader -e 'const {existsSync, readFileSync} = require("fs"), file = "/tmp/" + process.argv[1]; if (existsSync(file)) process.stdout.write(readFileSync(file))' "$name" > "$results/$name"
+  done
+}
 end_sessions() {
   db -qtA -c "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = '$1'" >/dev/null
 }
@@ -226,6 +234,9 @@ start_measurement() {
 finish_measurement() {
   local left until receipts stored waiting told
   # First of all, so that a check that fails later cannot lose them.
+  keep_records run.json clock-before.json reader.json
+  # The settings as the loader has them, with the project and the revision.
+  loader -e 'for (const [name, value] of Object.entries(process.env)) if (value && !/^(PATH|HOME|HOSTNAME|\w+_VERSION)$/.test(name)) console.log(name + "=" + value)' > "$results/scoring.env"
   loader -e 'const {startedAtMs, lookups} = require("/tmp/run.json"); process.stdout.write(JSON.stringify({startedAtMs, lookups}))' > "$results/lookups.json"
   wait "$pairs_job"
   left=$(loader -e 'console.log(Math.max(0, Math.ceil((require("/tmp/started.json").deadlineMs - Date.now()) / 1000)))')
@@ -245,6 +256,7 @@ finish_measurement() {
   db -qtA -v batch="${BATCH:-100}" -f - < docker/stress/stages.sql > "$results/stages.txt"
   if (( delivery )); then collect_deliveries; fi
   check_clock loader after
+  keep_records clock-after.json
   stop_samplers
   kill -0 "$queues_job" 2>/dev/null || echo "The sampling of waiting events ended early. See $results/queues.err" >&2
   end_sessions stress-queues

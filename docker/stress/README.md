@@ -212,7 +212,20 @@ The runner prints a summary and writes `result.json`. `batches.json` has one
 record per batch with its schedule, first attempt, acceptance, attempts and
 the kinds of refusal. `lookups.json` has every request of the look-ups, with
 its times, its answer and the copy of the gateway, but nothing that the answer contained.
-The other files are the samples behind the result.
+The other files are the samples and records behind the result. The runner saves those of the loader first, so
+they are there even if a later check fails. `run.json` has the batches, the look-ups and the use of the machine,
+`clock-before.json` and `clock-after.json` the comparisons with the clock of the database, `reader.json` the live
+reader and `scoring.env` the settings. They contain no token and no content of an event.
+
+With them a run can be scored again, for example after a change of the scoring. The saved files stay as they are, and
+the exit code is the verdict. `run` is the folder of the run. Add `-e LOSS_RULE=relaxed` before the name of the image to choose the other rule.
+
+```bash
+docker build --tag auditflow-stress-score docker/stress
+tar -C "$run" -c . | docker run --rm -i --network none --env-file "$run/scoring.env" auditflow-stress-score \
+  sh -c 'mkdir /tmp/run && tar -x -C /tmp/run && node report.mjs /tmp/run'
+docker rmi auditflow-stress-score
+```
 
 | Exit code | Meaning |
 | ---: | --- |
@@ -330,6 +343,7 @@ docker rmi auditflow-stress-tests
 ```
 
 `bash docker/stress/exit-codes.test.sh` checks without Docker that a tool that fails cannot look like a verdict or like invalid settings.
+`bash docker/stress/records.test.sh` checks in the same way that a run keeps everything that its score needs.
 
 ### Check the commit times
 
