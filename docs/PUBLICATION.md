@@ -125,6 +125,11 @@ SELECT id, customer_id, refused_at, attempts, cardinality(event_ids) FROM event_
  WHERE refused_at IS NOT NULL AND acknowledged_at IS NULL;
 ```
 
+**A release can cause this too.** The check also writes each event again with the code of the running release and expects the same bytes.
+So before a release that changes how SQL is redacted or how an event is written as JSON, let `publication.waiting` and
+`blocked` reach zero with intake stopped. Otherwise batches that the older release stored can fail the check. Their evidence is
+intact then. Going back to the older release publishes them.
+
 ## Resuming from storage
 
 Everything below `processing_progress.next_offset` of a raw partition is

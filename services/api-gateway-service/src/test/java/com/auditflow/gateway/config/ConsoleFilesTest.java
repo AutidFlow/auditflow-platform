@@ -38,7 +38,11 @@ class ConsoleFilesTest extends DatabaseTest {
             assertThat(shell.statusCode()).as(page).isEqualTo(200);
             assertThat(new String(shell.body(), StandardCharsets.UTF_8)).contains("test shell");
             assertThat(header(shell, "Cache-Control")).as(page).isEqualTo("no-cache");
-            assertThat(get(page, "If-Modified-Since", header(shell, "Last-Modified")).statusCode()).as(page).isEqualTo(304);
+            assertThat(get(page, "If-None-Match", header(shell, "ETag")).statusCode()).as(page).isEqualTo(304);
+            assertThat(get(page, "If-None-Match", "W/\"the previous release\"").statusCode()).as(page).isEqualTo(200);
+            // Every file in the image has the same date, in every release. So a date must not decide.
+            assertThat(header(shell, "Last-Modified")).as(page).isEmpty();
+            assertThat(get(page, "If-Modified-Since", "Fri, 01 Jan 2100 00:00:00 GMT").statusCode()).as(page).isEqualTo(200);
         }
         // a file of the previous release: not the page with a 200, which a browser would try to run
         assertThat(get("/assets/app-00000000.js").statusCode()).isEqualTo(404);

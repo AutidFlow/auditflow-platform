@@ -285,7 +285,8 @@ Beyond a limit a request
 gets 429, and the console asks once more after two seconds. The answer is the same
 whether the customer's own limit was reached or the one for all. Only the metric
 `auditflow.gateway.refused` tells them apart, with the tag `limit`: `customer`, `shared`, or `unavailable` if
-the places could not be counted. Create an alarm for the last one. Because the
+the places could not be counted. The last one needs an alarm. The gateway does not export its metrics to
+CloudWatch yet, unlike the three other services, so add an export first. Because the
 limits are fixed, a customer can still draw conclusions from its own 429s. If it has
 nothing under way, others fill all the room at that moment. With the default limits
 they are at least two. If it does have something under way, it can also work out

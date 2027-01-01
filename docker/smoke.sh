@@ -62,6 +62,9 @@ check "every port is published on this machine only" localhost_only
 check "ingestion refuses an event without a token" \
   answers 401 ingestion-service "-H 'Content-Type: application/json' -d '{}' http://localhost:8081/api/v1/events"
 check "the gateway serves the console" inside api-gateway-service "curl -fsS http://localhost:8080/ | grep 'id=\"root\"'"
+# The date that every file in the image has, so a browser may hold the page of an older release with it
+check "a browser with the page of an older release gets the new one" \
+  answers 200 api-gateway-service "-H 'If-Modified-Since: Thu, 01 Jan 2026 00:00:00 GMT' http://localhost:8080/"
 api=http://localhost:8080/api/v1
 customer="-H 'X-Customer-Id: helios-payments'"
 validate="-H 'Content-Type: application/json' -d '{}' $api/alert-rules/validate"
