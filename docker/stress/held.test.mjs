@@ -15,4 +15,6 @@ test('a report that broke off early was not held', () => {
   assert.equal(held(655, 209), 'The report was held for 209 s instead of 600 s');
   assert.equal(held(300, 209), 'The report was held for 209 s instead of 300 s');
   assert.equal(held(655, 600, 'complete'), 'The report was too short to be held');
+  // It lasted long enough, but nothing of it arrived any more.
+  assert.equal(held(300, 300, 'ended by the client'), 'The report stood still until its client ended it');
 });

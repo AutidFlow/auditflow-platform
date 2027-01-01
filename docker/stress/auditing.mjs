@@ -3,9 +3,11 @@
 // What they ask for, with its name in a sentence.
 export const KINDS = {search: 'searches', statistics: 'requests for statistics', summary: 'report summaries', list: 'ordinary lists', preview: 'previews of a rule', export: 'exports'};
 export const LIST_LIMIT_MS = 2000;
+// The slow line over which they read a report. At the end of a long run the largest one takes several minutes.
+export const REPORT_BYTES_PER_SECOND = 2 * 1048576;
 
 // Nobody agreed to a limit for the time of anything but ordinary lists, so the other times only have to be there.
-export function checkAuditors({exports, abandoned, answered = {}, stillRefused = {}, p95Ms = {}, copies = [], unexplained}, gateways) {
+export function checkAuditors({exports, abandoned, answered = {}, stillRefused = {}, p95Ms = {}, copies = [], unexplained, waitedInVain}, gateways) {
   const missed = [], unfit = [];
   for (const [kind, name] of Object.entries(KINDS)) {
     const served = answered[kind], refused = stillRefused[kind];
@@ -22,5 +24,6 @@ export function checkAuditors({exports, abandoned, answered = {}, stillRefused =
   }
   if (copies.filter(n => n > 0).length !== gateways) unfit.push('A gateway answered nothing to the auditors');
   if (unexplained !== 0) unfit.push(`${unexplained ?? 'An unknown number of'} connections of the auditors broke, and no lost copy explains it`);
+  if (waitedInVain !== 0) unfit.push(`${waitedInVain ?? 'An unknown number of'} requests of the auditors were ended by their own client, which waited in vain, and no lost copy explains it`);
   return {missed, unfit};
 }

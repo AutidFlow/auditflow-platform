@@ -153,6 +153,12 @@ if (auditors) {
     console.log(`  ${name.padEnd(23)}`, String(auditors.answered?.[kind]).padStart(8), String(auditors.refused?.[kind]).padStart(8),
       String(auditors.stillRefused?.[kind]).padStart(14), (Number.isFinite(auditors.p95Ms?.[kind]) ? seconds(auditors.p95Ms[kind]) : 'none').padStart(9));
   }
+  const {longestExport: longest, cutAtEnd, broken, endedByClient} = auditors;
+  if (longest?.events) console.log(`  The report that took longest had ${longest.events} events, ${longest.megabytes} MB, and was complete after ${seconds(longest.ms)} s.`);
+  if (cutAtEnd) console.log(`  ${cutAtEnd} reports were still under way after the auditors stopped and were given up.`);
+  for (const [what, kinds] of [['broke', broken], ['were ended by their client, which waited in vain', endedByClient]]) {
+    if (Object.keys(kinds ?? {}).length) console.log(`  Requests that ${what}: ${Object.entries(kinds).map(([kind, n]) => `${n} of ${KINDS[kind]}`).join(', ')}.`);
+  }
 }
 if (q) {
   console.log('\nPublication queue');

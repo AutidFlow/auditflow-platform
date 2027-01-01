@@ -247,6 +247,7 @@ function* cases(run) {
     yield unfit('auditors', 'no report was given up', /No auditor gave up a report/, put => put(auditors, 'abandoned', 0));
     yield unfit('auditors', 'a gateway answered no auditor', /A gateway answered nothing to the auditors/, put => put(auditors.copies, 0, 0));
     yield unfit('auditors', 'a connection of an auditor broke', /connections of the auditors broke/, put => put(auditors, 'unexplained', 1));
+    yield unfit('auditors', 'an auditor waited in vain', /ended by their own client/, put => put(auditors, 'waitedInVain', 1));
   }
   for (let copy = 0; copy < s.copies.intake; copy++) {
     const name = `Copy ${copy + 1} of intake`, others = b => (b.copy + 1) % s.copies.intake;
@@ -288,8 +289,8 @@ const FIELDS = [
   ['unanswered.**', 'the final checks allow repeated records only for these'],
   ['retries.fromMs', SETTING], ['retries.customers.*.{steady,burst,afterBurst}.{repeatedPercent,slowestMs}', ['repeated']], ['retries.customers.*.*.batches', ['roster']],
   ['reader.{toMs,requests}', ['reader']], ['reader.{fromMs,retries}', REPORTED], ['reader.byGateway.*', ['gateway']],
-  ['auditors', 'nothing was planned'], ['auditors.{answered,stillRefused}.*', ['auditors']], ['auditors.p95Ms.list', ['auditors']], ['auditors.{exports,abandoned,unexplained}', ['auditors']], ['auditors.copies.*', ['auditors']],
-  ['auditors.{refused,p95Ms,slowestMs}.*', REPORTED], ['auditors.{exportedEvents,longestExportMs,broken}', REPORTED],
+  ['auditors', 'nothing was planned'], ['auditors.{answered,stillRefused}.*', ['auditors']], ['auditors.p95Ms.list', ['auditors']], ['auditors.{exports,abandoned,unexplained,waitedInVain}', ['auditors']], ['auditors.copies.*', ['auditors']],
+  ['auditors.{refused,p95Ms,slowestMs}.*', REPORTED], ['auditors.{exportedEvents,cutAtEnd,broken,endedByClient}', REPORTED], ['auditors.longestExport.*', REPORTED],
   ['copies.intake.*.{firstSentPercent,answered,refused,acceptedEvents,acceptedPercent}', ['intake']], ['copies.intake.*.tried', REPORTED], ['copies.gateway.*.{answered,percent}', ['gateway']],
   ['customers.*.events', ['unfinished', 'roster']], ['customers.*.refusals', REPORTED], ['customers.*.longestRefusals', REPORTED], ['customers.*.mostAttempts', ['repeated']],
   ['customers.*.atStart.**', REPORTED],
@@ -401,7 +402,7 @@ const HARMLESS = Object.entries({
   'lookups.*.asked.*.*': 'only explains a broken look-up', 'lookups.*.{lastMissing,found}': 'one look-up can find its event at once or give up. The cases above break all of them, and one that takes too long',
   'losses.*.askedAt': 'the time at which the copy ended is used instead', 'run.service.*': 'a lost copy that never left the balancer is found, see above',
   'clocks.{before,after}.at': REPORTED, 'machine.disk.*': REPORTED, 'machine.samples.*.disk.*': REPORTED, 'reader.retries': REPORTED,
-  'auditors.{exportedEvents,longestExportMs,broken}': REPORTED, 'auditors.{refused,slowestMs}.*': REPORTED, '{auditors,analyzed,held,aside}': 'nothing was planned or set aside', 'project': 'without it every container counts as another one', 'stats': 'the cases above break it'
+  'auditors.{exportedEvents,cutAtEnd,broken,endedByClient}': REPORTED, 'auditors.longestExport.*': REPORTED, 'auditors.{refused,slowestMs}.*': REPORTED, '{auditors,analyzed,held,aside}': 'nothing was planned or set aside', 'project': 'without it every container counts as another one', 'stats': 'the cases above break it'
 });
 
 test('no value of the records can be null, missing or not a number in a run that passes', () => {

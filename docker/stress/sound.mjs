@@ -112,11 +112,11 @@ export function records(env) {
     ...s.delivery && {alerts, receipts, clockSamples: every(1000, -1000, readAt + 3000).map(at => ({at: START + RECEIVER + at, offsetMs: DATABASE - RECEIVER, uncertaintyMs: 0.5}))},
     reader: s.reader && {fromMs: s.reader.atSeconds * 1000 + 200, toMs: (s.reader.atSeconds + s.reader.seconds) * 1000 - 3000, requests: 800, retries: 0,
       byGateway: Array(copies.gateway).fill(800 / copies.gateway)},
-    auditors: s.auditors && {exports: 300, exportedEvents: 6000000, longestExportMs: 60000, abandoned: 120,
+    auditors: s.auditors && {exports: 300, exportedEvents: 6000000, longestExport: {ms: 60000, events: 350000, megabytes: 120}, abandoned: 116, cutAtEnd: 4,
       answered: {search: 838, statistics: 838, summary: 838, list: 1676, preview: 690, export: 420},
       refused: {search: 0, statistics: 2, summary: 1, list: 0, preview: 121, export: 88}, stillRefused: {search: 0, statistics: 0, summary: 0, list: 0, preview: 20, export: 15},
       p95Ms: {search: 19, statistics: 53, summary: 34, list: 22, preview: 290, export: 45000}, slowestMs: {search: 127, statistics: 666, summary: 347, list: 248, preview: 588, export: 60000},
-      copies: Array(copies.gateway).fill(2650), broken: {}, unexplained: 0}
+      copies: Array(copies.gateway).fill(2650), broken: {}, unexplained: 0, endedByClient: {}, waitedInVain: 0}
   };
 }
 

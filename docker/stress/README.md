@@ -310,7 +310,7 @@ RATE=1000 PAUSE_STAGE=publication DRAIN_SECONDS=30 bash docker/stress/run.sh --m
 ```
 
 The calculations are tested without the stack in [schedule.test.mjs](schedule.test.mjs),
-[score.test.mjs](score.test.mjs), [auditing.test.mjs](auditing.test.mjs), [refusal.test.mjs](refusal.test.mjs),
+[score.test.mjs](score.test.mjs), [auditing.test.mjs](auditing.test.mjs), [auditors.test.mjs](auditors.test.mjs), [refusal.test.mjs](refusal.test.mjs),
 [clock.test.mjs](clock.test.mjs), [drift.test.mjs](drift.test.mjs), [lookups.test.mjs](lookups.test.mjs),
 [backlog.test.mjs](backlog.test.mjs), [exported.test.mjs](exported.test.mjs), [disk.test.mjs](disk.test.mjs), [held.test.mjs](held.test.mjs), [delivery.test.mjs](delivery.test.mjs),
 [delivered.test.mjs](delivered.test.mjs), [receiver.test.mjs](receiver.test.mjs),
@@ -393,6 +393,16 @@ that was read of one that was given up. `auditors.json` has the numbers.
 How often a request was refused at first is only reported. That depends on how many are under way at the same time.
 Such a run can miss the limit for the start of sending, because
 [the database has little memory](../../docs/DATABASE.md#memory) here. Repeat it before you compare two builds.
+
+**How long a report may take.** An auditor reads 2 MB per second. At the end of `complete` in [the qualification](#qualify-a-build) the
+largest customer has about 1.2 million events. Its report then has about 400 MB and takes more than three minutes. The gateway allows 10 minutes,
+and ends a report earlier if it can send nothing for 20 seconds. The client waits longer than that, so that it does
+not end what the gateway still sends: 120 seconds for the beginning of an answer, 60 seconds for
+the next part of a report and 11 minutes for a whole one ([patience.mjs](patience.mjs)). Everything except a report has to be complete within the 120 seconds.
+If the client has waited in vain, it ends the request and says so. `endedByClient` counts these by kind, apart from
+the connections that the gateway broke. Any that a lost copy does not explain fails the run too.
+A report that is still under way 30 seconds after the auditors stopped is given up, which frees its place at the gateway.
+`cutAtEnd` counts these, and `abandoned` the ones that were given up on purpose. `longestExport` is the report that took longest to read to its end.
 
 With more than one gateway each request goes to the next copy. If one of them is [lost](#lose-a-copy), the auditors
 ask the other one again. `broken` in the file counts the requests without an answer. Any that a lost copy does not
