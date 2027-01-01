@@ -376,6 +376,8 @@ starts alerting first and verifies both consumer groups before ingestion.
 
 ### Manage a growing queue
 
+[Supported load](CAPACITY.md) has the load that was measured, its limits and the settings that it needs.
+
 Base Compose runs six enrichment workers, one per partition. The service default
 outside Compose remains two workers per instance. Each worker needs space
 for a batch, an evidence write and a database connection. Count all replicas
@@ -456,6 +458,7 @@ coverage claims per source. One customer or address can use its part of each cop
 **Set the rate for your largest customer.** The defaults stay at 2,000 events/s and a burst of 20,000. They refuse a customer
 who sends 4,000/s for 30 seconds after about ten seconds. The rate and the burst together must cover it:
 `events-per-second: 3000` and `burst: 60000` admit 2,000/s without end and 4,000/s for a minute.
+The [supported load](CAPACITY.md#what-this-load-needs) was measured with these two values.
 The setting holds for every customer. Raise it only as far as [the partitions](#partitions) store events.
 
 **Why was a request refused?** The metric `auditflow.ingestion.refused` counts the events by the limit, without a customer.

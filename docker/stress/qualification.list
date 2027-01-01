@@ -1,6 +1,6 @@
 # The qualification of a build at the agreed load, for series.sh. The README explains it under "Qualify a build".
 # Two rules are not set here on purpose: LOSS_RULE and DATABASE_MEMORY_MB. Give them in the environment.
-# One repeat takes about 80 minutes on the PC of the README, so the default of three takes about four hours.
+# One repeat takes a little more than an hour on the PC of docs/CAPACITY.md, and the default of three more than three hours.
 
 # The agreed steady load and burst, with auditors at work until the end of the burst.
 agreed: RATE=5000 LARGEST_PERCENT=40 BATCH=500 DELIVERY=1 QUALIFICATION=1 CUSTOMER_RATE_LIMIT=3000 CUSTOMER_BURST=60000 INTAKE_COPIES=3 ENRICHMENT_COPIES=2 ALERTING_COPIES=2 GATEWAY_COPIES=2 AUDITORS=1 MEASURE_SECONDS=120 BURST_RATE=10000 BURST_SECONDS=30 AFTER_BURST_SECONDS=60

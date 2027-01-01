@@ -302,5 +302,5 @@ told with what is stored after each one.
 For a larger test, [run the isolated workload](../docker/stress/README.md).
 Follow one shared ID such as `evt-0` through each customer. Compare the
 customer-specific user, resource, evidence key and alert. A successful
-intake receipt can precede the corresponding dashboard count by minutes.
+intake receipt precedes the corresponding dashboard count. [Supported load](CAPACITY.md) says by how much at the agreed load.
 Check consumer lag and reconcile the stored data after both consumers drain.

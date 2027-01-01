@@ -370,12 +370,14 @@ It was measured at 5,000 events per second, 40% of them from one customer, with 
 | Searchable, 95% of the slowest customer | 0.83 s | 1.00 s |
 
 All limits held, also in a burst of 10,000 per second for 30 seconds eight minutes into the download.
+This compares the same load with and without a download. [Supported load](CAPACITY.md) has the results of the whole platform.
 Two minutes after its end the times were as before. The tables keep the size that they reached
 and use the room again. With a longer `audit.database.report-timeout` more versions pile up, so measure that before you raise it.
 
 ## Connections
 
 Every service has a limit for its connections, and all of them together fit into the limit that PostgreSQL has by default.
+The copies in this table are those of the [supported load](CAPACITY.md#what-this-load-needs).
 
 | Who | Copies | Each | Together |
 | --- | --- | --- | --- |
@@ -403,9 +405,9 @@ Give the database enough memory for the events that are read often, which are us
 make room, and while events pour in, much of what it holds is not yet on the disk. It then writes that first, and
 every commit waits behind it, also those of intake.
 
-Local runs show the difference. They had 5,000 events per second for two minutes, 40% of them from one customer,
-three copies of ingestion and two of every other service. In the second minute that customer may be at most 2,000 ms behind its schedule
-for 95% of its events. [Auditors](../docker/stress/README.md#let-auditors-work-during-the-load) exported,
+Local runs of earlier builds on 30 December 2026 compare two sizes. They had 5,000 events per second for two minutes, 40% of them from one customer,
+three copies of ingestion and two of every other service, but no burst and no lost copy. The table shows how far that customer was behind its schedule in the second minute,
+for 95% of its events. The limit is 2,000 ms. [Auditors](../docker/stress/README.md#let-auditors-work-during-the-load) exported,
 previewed and searched all the time.
 
 | Memory of the database | Auditors | Runs within the limit | Median | Highest |
@@ -414,8 +416,9 @@ previewed and searched all the time.
 | 384 MB | At work | **8 of 10** | 382 ms | 2,464 ms |
 | 1.5 GB, with four `heavy-requests` | At work | 3 of 3 | 5 ms | 11 ms |
 
-**So 384 MB are not enough for this load while auditors work.** All other limits held in each of these runs. The results are from one
-PC and no promise for another database. If the database reads much from the disk during exports while
+**So with 384 MB this load missed a limit in some runs while auditors worked.** All other limits held in each of these runs. The results for
+the [supported load](CAPACITY.md), with its burst and with lost copies, are all from 1,536 MB and three `heavy-requests`, the default. Which size the
+database must have [is not decided](CAPACITY.md#not-decided-yet). The results are from one PC and no promise for another database. If the database reads much from the disk during exports while
 intake is slow, add memory before you raise `audit.database.heavy-requests`.
 To repeat such a run, set `DATABASE_MEMORY_MB` to 384 or 1536 in a [measured run](../docker/stress/README.md#measure-how-long-each-customer-waits).
 Its result names the value.

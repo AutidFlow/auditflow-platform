@@ -7,7 +7,7 @@ event, trace notification delivery and export evidence for an audit. The
 covers SOC 2, HIPAA, GDPR and NIST 800-53. A match identifies possible
 evidence. An auditor still needs to assess whether the control is effective.
 
-**Start here** · [Code tour](docs/CODE-TOUR.md) · [Security and operations](docs/SECURITY.md) · [Architecture graph](docs/graph.md) · [Graph data](.ua/knowledge-graph.json)
+**Start here** · [Code tour](docs/CODE-TOUR.md) · [Security and operations](docs/SECURITY.md) · [Supported load](docs/CAPACITY.md) · [Architecture graph](docs/graph.md) · [Graph data](.ua/knowledge-graph.json)
 
 For the [interactive guide](docs/auditflow.html), open the local copy of
 `docs/auditflow.html` in a browser.
@@ -162,6 +162,8 @@ system. The demo provides no production isolation or retention guarantees.
   Nonempty `rawLog` values are rejected. Default Kafka retention
   is seven days. The 400-day event purge leaves alerts, access records, backups,
   evidence objects and downloaded copies on their own retention schedules.
+- [Supported load](docs/CAPACITY.md) has the agreed load, its limits, the settings that it needs and what was not
+  tested. It was measured on one PC and is no promise for other hardware. The default settings are for less.
 - A customer's event rate and the room for waiting events hold for
   [all copies of ingestion together](docs/SECURITY.md#limits-that-copies-of-intake-share).
   Copies of enrichment share the limit on
@@ -203,6 +205,7 @@ and 16,000 replays across 32 customers. Use `bash docker/stress/run.sh --10m-100
 for 10 million events plus 50,000 replays across 100 customers. Both use
 the [fresh-broker settings](docker/throughput.yml). The [interactive timeline](docs/auditflow.html#load)
 compares the completed runs, including storage time and sampled Kafka lag.
+These runs check that a volume gets through intact. They do not show the [supported load](docs/CAPACITY.md).
 See [queue controls](docs/SECURITY.md#manage-a-growing-queue) for the tradeoff
 between broker lag and client wait time. `bash docker/stress/collector.sh`
 [measures the enrolled MySQL collector](docker/stress/README.md#measure-the-enrolled-mysql-collector)

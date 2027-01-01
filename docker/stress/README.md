@@ -27,6 +27,9 @@ The `--10m-100` preset uses 100, 97086 and 42. Customer IDs run from
 `load-01` through `load-100`. In particular, `load-10` and `load-100`
 have distinct credentials, alert rules and evidence folders.
 
+**[Supported load](../../docs/CAPACITY.md) has the results for the agreed load**, its limits, and what was not tested.
+This page explains the tests.
+
 [run.sh](run.sh) creates a fresh Compose project, runs the checks and
 removes its test volumes on exit. Build dependencies may require downloads.
 At runtime both Docker networks are internal. There are no published ports.
@@ -410,7 +413,7 @@ Such a run can miss the limit for the start of sending, because
 
 **How long a report may take.** An auditor reads 2 MB per second. At the end of `complete` in [the qualification](#qualify-a-build) the
 largest customer has about 1.2 million events. Its report then has about 400 MB and takes more than three minutes. The gateway allows 10 minutes,
-and ends a report earlier if it can send nothing for 20 seconds. The client waits longer than that, so that it does
+and ends a report earlier if it can send nothing for 20 seconds. [The longest one so far](../../docs/CAPACITY.md#results-without-a-lost-copy) was read in 137 seconds. The client waits longer than that, so that it does
 not end what the gateway still sends: 120 seconds for the beginning of an answer, 60 seconds for
 the next part of a report and 11 minutes for a whole one ([patience.mjs](patience.mjs)). Everything except a report has to be complete within the 120 seconds.
 If the client has waited in vain, it ends the request and says so. `endedByClient` counts these by kind, apart from
@@ -621,24 +624,25 @@ MySQL collector with 250 rows per second, which was agreed separately.
 
 | Configuration | What it adds | Minutes for one run |
 | --- | --- | ---: |
-| `agreed` | A burst of 10,000 per second for 30 seconds, and auditors at work until the end of the burst or later | 10 |
-| `complete` | The same, with the loss of a copy of each service | 20 |
-| `customers-100` | 100 customers, without auditors | 13 |
-| `collector` | One collector at 250 rows per second in a stack of its own, stopped for 30 seconds and started again. It has to keep up, to catch up and to store 95% of the rows within 10 seconds of their acceptance. | 8 |
-| `headroom` | 6,500 events per second, without auditors. This load is a working value that nobody has agreed to yet. | 9 |
-| `hanging` | 40 customers. 20 receivers never answer and one is slow. Without auditors. | 15 |
+| `agreed` | A burst of 10,000 per second for 30 seconds, and auditors at work until the end of the burst or later | 9 |
+| `complete` | The same, with the loss of a copy of each service | 15 |
+| `customers-100` | 100 customers, without auditors | 12 |
+| `collector` | One collector at 250 rows per second in a stack of its own, stopped for 30 seconds and started again. It has to keep up, to catch up and to store 95% of the rows within 10 seconds of their acceptance. | 7 |
+| `headroom` | 6,500 events per second, without auditors. This load is a working value that nobody has agreed to yet. | 7 |
+| `hanging` | 40 customers. 20 receivers never answer and one is slow. Without auditors. | 14 |
 
 ```bash
 LOSS_RULE=strict DATABASE_MEMORY_MB=384 REPEATS=3 bash docker/stress/series.sh docker/stress/qualification.list target/stress/qualification
 ```
 
-These times are estimates from shorter and slower runs. Three repeats take about four hours. Close other programs,
-and keep the PC awake. Every run builds the checkout as it is then, so do not change it before the series ends. Two rules are not in the list,
+These are the times on the PC of [the last qualification](../../docs/CAPACITY.md#where-and-how-it-was-measured), with the layers of the build already in the cache.
+Three repeats take more than three hours. Close other programs, and keep the PC awake. Every run builds the checkout as it is then, so do not change it before the series ends. Two rules are not in the list,
 because they decide what a pass means: the limits [during a loss](#lose-a-copy) and the
 [memory of the database](../../docs/DATABASE.md#memory). Without them the runs use the strict rule and 384 MB.
 Take another folder for other rules. A build is qualified only for the rules that the table names, and
 only if every run of every configuration has met its limits, the collector included. The rule for a loss decides only about `complete`,
 and the output [answers for both](#lose-a-copy), so one series is enough for either. The memory needs a series for each value.
+The last qualification had 1,536 MB. [Which memory and which rule a build has to meet](../../docs/CAPACITY.md#not-decided-yet) is not decided.
 Neither rule applies to the collector. Its stack has one copy of each service, 384 MB for the database and the limits that intake ships with.
 
 The runs use `QUALIFICATION=1`. For a line with it `series.sh` takes only `LOSS_RULE` and `DATABASE_MEMORY_MB` from the environment.
@@ -784,6 +788,7 @@ on, starts it again and lets it catch up. Then it waits for the rows that are le
 
 The agreed rate is 250 rows per second. [The qualification of a build](#qualify-a-build) includes it, and
 `RATE=250 QUALIFICATION=1 MEASURE_SECONDS=120 bash docker/stress/collector.sh` runs it alone.
+See [its results](../../docs/CAPACITY.md#one-mysql-collector).
 
 Settings of measured runs that are still in the shell do not apply here, and intake has the limits that it
 ships with. `bash docker/stress/collector-settings.test.sh` checks both without starting anything.
@@ -839,7 +844,8 @@ One PC with Docker Desktop, eight CPUs and 16 GB of memory for Docker, one
 short statement per row from one client, one customer, revisions `264180c` and
 `c7e492e`, which do not differ for a new log. The agent had its shipped settings and
 256 MB of memory. The first run and the one at 800 had the default times. The others
-had 90 scored seconds and no stop. These are observations and not a guarantee.
+had 90 scored seconds and no stop. These are observations and not a guarantee. They show where this collector reached its limit.
+The agreed rate is lower, 250 rows per second.
 
 20 pages of 500 rows and a pause of 15 seconds allow 666.7 rows per second if
 reading took no time. It does take time, and the time grows with the log. MySQL has
@@ -904,6 +910,8 @@ collector, a network with delay, and more than one collector.
 The measurements below predate V16 and V17. The earlier pipeline published
 replays to the enriched topic and recorded no durable publication receipts
 or alert evidence snapshots. Those counts describe earlier builds only.
+Their rates are how fast a fixed volume got through while senders waited for each answer. They say nothing about
+how long a customer waits and are not the [supported load](../../docs/CAPACITY.md).
 
 ### Customer role checks, 26 December 2026 UTC
 
@@ -1197,7 +1205,7 @@ Postgres application schema, the S3-compatible volume and signed gateway
 routes. It does not certify isolation for every input or deployment. Cloud
 permissions, real notification destinations, provider configuration
 and browser history need separate checks. So does the behavior of several copies
-beyond a [measured run with copies](#run-several-copies). The
+beyond a [measured run with copies](#run-several-copies). [Supported load](../../docs/CAPACITY.md#not-tested) lists what was not tested. The
 [collector run](#measure-the-enrolled-mysql-collector) covers one MySQL collector.
 Use a dedicated MySQL instance for each collector customer because
 the general log spans the server. The [interactive guide](../../docs/auditflow.html)
