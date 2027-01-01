@@ -32,7 +32,8 @@ const never = ms => ms ?? Infinity;
 // Nobody has agreed to these limits of a qualification, nor to a load above the steady rate. A pass has to say so.
 const AGREED_RATE = 5000;
 const WORKING_VALUES = `repeated attempts at most ${RETRY_PERCENT.steady}% in steady load and ${RETRY_PERCENT.burst}% in the burst, ` +
-  `acceptance at most ${LAST_ACCEPT_MS / 1000} s after the first attempt, at most half of the auditors' requests refused again`;
+  `acceptance at most ${LAST_ACCEPT_MS / 1000} s after the first attempt, at most half of the auditors' requests refused again, ` +
+  'the first two without the first two minutes and the batches that a loss affected';
 
 // The rules that decide what a result means. They stand beside every figure and every verdict.
 export const describe = rules => rules ? `loss ${rules.loss}, database ${rules.databaseMemoryMb} MB, ` +

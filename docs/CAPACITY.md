@@ -8,7 +8,7 @@ They are no promise for other hardware, for a cloud or for a longer time. Before
 - **While every copy of every service runs**, all agreed limits held for every customer in every valid run.
 - **While a copy is lost**, no event was lost or stored twice, but after the loss of a copy of enrichment some
   customers wait for 10 to 15 seconds. Whether that is acceptable [is not decided](#not-decided-yet).
-- **The database had 1,536 MB of memory.** That is the size of the measurement and not yet an agreed requirement.
+- **The database had 1,536 MB of memory**, and 384 MB in the separate runs of the collector. That is the size of the measurement and not yet an agreed requirement.
 
 ## The agreed load and its limits
 
@@ -48,6 +48,7 @@ The defaults of the product are for less. The measurement had these settings, an
 | `audit.ingestion.backlog.sample-ms` | 250 | 100 |
 | `audit.enrichment.concurrency` for each copy | 2 | 8 |
 | `audit.enrichment.max-poll-records` | 500 | 1,000 |
+| `audit.alerting.cooldown` | 5 minutes | 0, so that every required alert is sent |
 | Memory of the database | 384 MB in the local Compose file | 1,536 MB |
 
 - **The rate for one customer** holds for all copies and every customer. The default refuses
@@ -146,8 +147,12 @@ Whether the two bold values are a miss depends on the rule for a lost copy. Both
 
 | Rule | Limits in the minute after a loss | Runs within all limits |
 | --- | --- | --- |
-| `strict` | The same as always | **0 of 4** |
+| `strict` | The same as always, apart from the working values below | **0 of 4** |
 | `relaxed` | 30 seconds for search and for the time behind the schedule. 2 seconds for acceptance and 30 for alerts stay. | **4 of 4** |
+
+**Single requests waited longer.** The table shows 95% of the events. After the loss of the copy of enrichment the slowest request took 6.2 to 13.6 seconds until it was accepted, and in
+three of the four runs two requests took more than 10 seconds, one of the largest customer and one of a small one. That small customer needed up to 16.7% more attempts
+in this minute. Both rules leave requests that a loss affected out of [the working values](#not-decided-yet) for repeated attempts and the latest acceptance, so none of this counts as a miss.
 
 Under `strict` all misses of these four runs come from the loss of the copy of enrichment. The time behind the schedule was over 2 seconds in all four runs, and search was
 over 10 seconds in two. In two runs the whole steady load of the largest customer was over the limit too, with 4.78 and 5.90 seconds,
@@ -162,7 +167,7 @@ behind its schedule after the loss of a copy of ingestion, which happened in no 
 ## One MySQL collector
 
 One collector at 250 rows per second met its limits in three of three runs. It had a stack of its own with one copy of each service, 384 MB for the database and
-the default settings of intake and of the agent. Each run logged 67,505 rows and stopped the collector for 30 seconds.
+the default rate and burst of a customer. Intake checked its backlog as in the local Compose file and took events of at most 12 hours, and enrichment had six consumers. Each run logged 67,505 rows and stopped the collector for 30 seconds.
 
 - 95% of the rows were searchable 0.72 seconds after their acceptance. The limit is 10 seconds.
 - Counted from the source row it took 14.4 seconds, because the collector pauses for 15 seconds between two readings. No limit applies to that.
@@ -178,10 +183,10 @@ The first three are open decisions of the maintainer. The last three are working
 
 | Question | State |
 | --- | --- |
-| Which limits hold while a copy is lost? | Measured with [both rules](#while-a-copy-is-lost). The test uses `strict` unless told otherwise. |
+| Which limits hold while a copy is lost? | Measured with [both rules](#while-a-copy-is-lost). The test uses `strict` unless told otherwise. Neither rule limits how long a single affected request may take. |
 | How much memory must the database have? | Measured with 1,536 MB. |
 | May events of a customer with [a batch that failed its check](PUBLICATION.md#a-batch-that-fails-its-check) wait for any length of time? | Today only their number has a limit, and not their age. |
-| How often may a sender be refused? | Working value: at most 1% more attempts for each customer in steady load and 5% in a burst, and no batch accepted later than 10 seconds after its first attempt. Apart from losses, the most was 4.17% in a burst, which was a single refusal of a small customer, and the slowest batch took 3.2 seconds. |
+| How often may a sender be refused? | Working value: at most 1% more attempts for each customer in steady load and 5% in a burst, and no batch accepted later than 10 seconds after its first attempt. Counted from two minutes after the start and without requests that a loss affected. So counted, the most was 4.17% in a burst, which was a single refusal of a small customer, and the slowest batch took 3.2 seconds. |
 | How much headroom must a build have? | Working value: 6,500 events per second, 30% above the steady load. |
 | How often may an auditor be refused? | Working value: at most half of the requests of a kind after one more attempt. |
 
@@ -192,7 +197,7 @@ The first three are open decisions of the maintainer. The last three are working
 - The loss of two copies at once, or of any copy during a burst.
 - A copy of enrichment that dies while it publishes a batch, under this load. That happened in none of the four runs.
   [A test without this load](../services/enrichment-service/src/test/java/com/auditflow/enrichment/PublicationTakeoverIntegrationTest.java) covers it.
-- These builds with less than 1,536 MB for the database. Only earlier builds had [shorter runs with 384 MB](DATABASE.md#memory).
+- The 5,000 events per second on these builds with less than 1,536 MB for the database. Only earlier builds had [shorter runs with 384 MB](DATABASE.md#memory).
 - Lost copies, auditors or a burst together with 100 customers, with hanging receivers or with 6,500 events per second.
 - More than 100 customers, or more copies than in the table above.
 - Larger events, smaller requests, or more than one alert in 100 events.

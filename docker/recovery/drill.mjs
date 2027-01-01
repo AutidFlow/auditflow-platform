@@ -4,7 +4,7 @@
 import {appendFileSync, existsSync, readFileSync, writeFileSync} from 'node:fs';
 import {setTimeout as sleep} from 'node:timers/promises';
 import {answer, bearer, check, customers, expected, gateway, intake, readReport, request, requests} from './client.mjs';
-import {account, readEvidence} from './reconcile.mjs';
+import {account, micros, readEvidence} from './reconcile.mjs';
 
 const [, , mode, ...args] = process.argv;
 const read = name => JSON.parse(readFileSync('/tmp/' + name + '.json', 'utf8'));
@@ -134,16 +134,17 @@ async function same(name, from, to, ...list) {
 /** Read everything as each customer, then ask for what belongs to each of the others. */
 async function pairs(stage, from, to, ...list) {
   const snapshot = read('snapshot');
-  const at = new Map(readEvidence().map(line => [line.key + line.digest, Date.parse(line.event.timestamp)]));
+  const at = new Map(readEvidence().map(line => [line.key + line.digest, micros(line.event.timestamp)]));
   let compared = 0;
   for (const [t, wanted] of expectations(list)) {
     const owned = snapshot.canonical.filter(row => row.customer === t);
     const within = owned.filter(row => {
       const time = at.get(row.key + row.digest);
-      return time >= Date.parse(from) && time < Date.parse(to);
+      return time >= micros(from) && time < micros(to);
     });
     const found = await summary(t, from, to);
-    check(!difference(found, wanted) && found.events === within.length, stage + ' summary mismatch');
+    check(!difference(found, wanted), stage + ' summary has another coverage');
+    check(found.events === within.length, stage + ' summary counts ' + found.events + ' events instead of ' + within.length);
     check(found.coverage.sources.every(source => source.sourceId.endsWith('-' + t)), 'Foreign source in a summary');
 
     const {body:csv, headers} = await answer(gateway + '/reports/soc2?format=csv&' + period(from, to), 200, t, bearer(t, 'analysts'));

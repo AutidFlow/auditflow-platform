@@ -221,7 +221,8 @@ they are there even if a later check fails. `run.json` has the batches, the look
 reader and `scoring.env` the settings. They contain no token and no content of an event.
 
 With them a run can be scored again, for example after a change of the scoring. The saved files stay as they are, and
-the exit code is the verdict. `run` is the folder of the run. Add `-e LOSS_RULE=relaxed` before the name of the image to choose the other rule.
+the exit code is the verdict on the limits alone. It says nothing about the checks for isolation, evidence and order, because
+their failures are not in these files. For them the exit code of the run itself counts, in `exit` of a series or in `run.log`. `run` is the folder of the run. Add `-e LOSS_RULE=relaxed` before the name of the image to choose the other rule.
 
 ```bash
 docker build --tag auditflow-stress-score docker/stress

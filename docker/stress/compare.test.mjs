@@ -128,7 +128,8 @@ test('a configuration without a scored run has no figures', () => {
 test('the table names the rules of each configuration', () => {
   // Nobody has agreed to some of the limits, so a pass must not claim that.
   const limits = 'all limits of the qualification (working values, not agreed: repeated attempts at most 1% in steady load and 5% in the burst, '
-    + "acceptance at most 10 s after the first attempt, at most half of the auditors' requests refused again)";
+    + "acceptance at most 10 s after the first attempt, at most half of the auditors' requests refused again, "
+    + 'the first two without the first two minutes and the batches that a loss affected)';
   const rules = {loss: 'relaxed', databaseMemoryMb: 1536, customerEventsPerSecond: 3000, customerBurst: 60000, qualification: true};
   const {rows} = compare([run('new', 1, 0, result(10, {rules})), run('old', 1, 0, result(10)), run('none', 1, 1, null)]);
   assert.deepEqual(rows.map(r => r.rules), ['loss relaxed, database 1536 MB, customer 3000/s and 60000 at once, ' + limits, 'unknown', 'unknown']);
@@ -140,7 +141,7 @@ test('the table names the receivers whose alerts are not judged', () => {
   const ruleOf = env => compare([run('new', 1, 0, result(10, {rules, settings: settings({DELIVERY: '1', TENANTS: '40', BATCH: '500', MEASURE_SECONDS: '120', ...env})}))]).rows[0].rules;
   // load-02 has no approved destination in any run.
   assert.match(ruleOf({}), /, all limits of the qualification \(working values, not agreed: [^()]+\)$/);
-  assert.match(ruleOf({RECEIVERS: 'hang=3-22 slow=23'}), / refused again\), but alerts not judged for load-03 to load-22 \(hang\), load-23 \(slow\)$/);
+  assert.match(ruleOf({RECEIVERS: 'hang=3-22 slow=23'}), / a loss affected\), but alerts not judged for load-03 to load-22 \(hang\), load-23 \(slow\)$/);
   assert.match(ruleOf({RECEIVERS: 'refuse=1,4,5,9'}), /not judged for load-01 \(refuse\), load-04 to load-05 \(refuse\), load-09 \(refuse\)$/);
   // The load of the headroom was not agreed either.
   assert.match(ruleOf({RATE: '6500'}), /\), 6500 events\/s as a working value for the headroom$/);
