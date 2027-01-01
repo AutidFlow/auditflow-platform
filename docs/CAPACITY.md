@@ -8,7 +8,7 @@ They are no promise for other hardware, for a cloud or for a longer time. Before
 - **While every copy of every service runs**, all agreed limits held for every customer in every valid run.
 - **While a copy is lost**, no event was lost or stored twice, but after the loss of a copy of enrichment some
   customers wait for 10 to 15 seconds. Whether that is acceptable [is not decided](#not-decided-yet).
-- **The database had 1,536 MB of memory**, and 384 MB in the separate runs of the collector. That is the size of the measurement and not yet an agreed requirement.
+- **The database needs at least 1.5 GB of memory (1,536 MB)** for this load. The separate runs of the collector had 384 MB.
 
 ## The agreed load and its limits
 
@@ -56,7 +56,7 @@ The defaults of the product are for less. The measurement had these settings, an
 - **Set 24 partitions only on a fresh broker.** On a topic in use this can change the order of a customer's events. See
   [how to manage a growing queue](SECURITY.md#manage-a-growing-queue).
 - **These copies need 97 connections**, which is all that PostgreSQL offers by default. See [the budget](DATABASE.md#connections).
-- **Less memory for the database** was tried only in shorter runs of earlier builds. With 384 MB and auditors at work
+- **1.5 GB of memory for the database is a requirement.** The maintainer decided that on 1 January 2027. Less was tried only in shorter runs of earlier builds. With 384 MB and auditors at work
   [2 of 10 missed a limit](DATABASE.md#memory).
 - All other settings of the services were the defaults, such as
   [three downloads and dry runs at a time](SECURITY.md#verification-and-incident-response) and
@@ -111,6 +111,9 @@ customer's events were accepted within 4.5 seconds and searchable within 7.1, an
 **Auditors** got 95% of their ordinary lists within about 0.03 seconds. The limit is 2. The gateway refuses downloads and previews while others use
 their places. After one more attempt 5 to 8% of the previews and 4 to 7% of the exports were still refused in `agreed`, and 15 to 20% and 14 to 24% in `complete`.
 The longest report had 868,289 events and took 137 seconds over a line of 2 MB per second.
+
+**An exception to the times.** Events of a customer with [a batch that failed its check](PUBLICATION.md#a-batch-that-fails-its-check) can wait for publication, and so for
+their alerts, until the batch is repaired. Only their number has a limit, and not their age. An age limit would stop the customers on the same partition too. The maintainer agreed to that on 1 January 2027.
 
 **Customers on the same raw partition wait together.** One of the 16 shared its partition with the largest customer, and it
 was often the slowest. See [how much may wait](PUBLICATION.md#how-much-may-wait).
@@ -179,13 +182,11 @@ the default rate and burst of a customer. Intake checked its backlog as in the l
 
 ## Not decided yet
 
-The first three are open decisions of the maintainer. The last three are working values, with which the runs were judged. Nobody has agreed to any of them.
+The first is an open decision of the maintainer. The last three are working values, with which the runs were judged. Nobody has agreed to any of them.
 
 | Question | State |
 | --- | --- |
 | Which limits hold while a copy is lost? | Measured with [both rules](#while-a-copy-is-lost). The test uses `strict` unless told otherwise. Neither rule limits how long a single affected request may take. |
-| How much memory must the database have? | Measured with 1,536 MB. |
-| May events of a customer with [a batch that failed its check](PUBLICATION.md#a-batch-that-fails-its-check) wait for any length of time? | Today only their number has a limit, and not their age. |
 | How often may a sender be refused? | Working value: at most 1% more attempts for each customer in steady load and 5% in a burst, and no batch accepted later than 10 seconds after its first attempt. Counted from two minutes after the start and without requests that a loss affected. So counted, the most was 4.17% in a burst, which was a single refusal of a small customer, and the slowest batch took 3.2 seconds. |
 | How much headroom must a build have? | Working value: 6,500 events per second, 30% above the steady load. |
 | How often may an auditor be refused? | Working value: at most half of the requests of a kind after one more attempt. |

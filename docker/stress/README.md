@@ -633,7 +633,7 @@ MySQL collector with 250 rows per second, which was agreed separately.
 | `hanging` | 40 customers. 20 receivers never answer and one is slow. Without auditors. | 14 |
 
 ```bash
-LOSS_RULE=strict DATABASE_MEMORY_MB=384 REPEATS=3 bash docker/stress/series.sh docker/stress/qualification.list target/stress/qualification
+LOSS_RULE=strict DATABASE_MEMORY_MB=1536 REPEATS=3 bash docker/stress/series.sh docker/stress/qualification.list target/stress/qualification
 ```
 
 These are the times on the PC of [the last qualification](../../docs/CAPACITY.md#where-and-how-it-was-measured), with the layers of the build already in the cache.
@@ -643,7 +643,7 @@ because they decide what a pass means: the limits [during a loss](#lose-a-copy) 
 Take another folder for other rules. A build is qualified only for the rules that the table names, and
 only if every run of every configuration has met its limits, the collector included. The rule for a loss decides only about `complete`,
 and the output [answers for both](#lose-a-copy), so one series is enough for either. The memory needs a series for each value.
-The last qualification had 1,536 MB. [Which memory and which rule a build has to meet](../../docs/CAPACITY.md#not-decided-yet) is not decided.
+A build has to pass with 1,536 MB, which the supported load [requires](../../docs/CAPACITY.md#what-this-load-needs). Which rule for a loss it has to meet [is not decided](../../docs/CAPACITY.md#not-decided-yet).
 Neither rule applies to the collector. Its stack has one copy each of ingestion, enrichment and the gateway, 384 MB for the database and the default rate and burst of a customer.
 
 The runs use `QUALIFICATION=1`. For a line with it `series.sh` takes only `LOSS_RULE` and `DATABASE_MEMORY_MB` from the environment.
