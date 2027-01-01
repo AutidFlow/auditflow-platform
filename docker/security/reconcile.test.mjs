@@ -189,7 +189,10 @@ test('an object from before a restore is explained only if it was listed and eve
 test('times in the same millisecond keep their order, in every precision', () => {
   const from = '2026-12-31T22:10:00.123457Z';
   assert.ok(micros('2026-12-31T22:10:00.123456Z') < micros(from));
-  assert.equal(micros('2026-12-31T22:10:00.123457999Z'), micros(from));
+  // The product keeps the nanoseconds in the evidence and rounds what it stores.
+  assert.equal(micros('2026-12-31T22:10:00.123456500Z'), micros(from));
+  assert.equal(micros('2026-12-31T22:10:00.123457499Z'), micros(from));
+  assert.equal(micros('2026-12-31T22:10:00.999999500Z'), micros('2026-12-31T22:10:01Z'));
   assert.ok(micros('2026-12-31T22:10:00.124Z') > micros(from));
   assert.equal(micros('2026-12-31T22:10:00Z'), Date.parse('2026-12-31T22:10:00Z') * 1000);
   assert.equal(micros('2026-12-31T17:10:00.123457-05:00'), micros(from));

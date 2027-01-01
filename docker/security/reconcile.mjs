@@ -3,16 +3,16 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-// The loader mounts the test evidence volume read-only. Never echo file names,
-// JSON parser diagnostics or event identifiers from the manifest.
-/** Microseconds since 1970. The gateway compares them, and Date.parse drops everything below a millisecond. */
+/** Microseconds since 1970, rounded like the stored time of an event. Date.parse drops everything below a millisecond. */
 export function micros(time) {
   const [, seconds, fraction = '', zone] = /^(.+:\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:\d\d)$/.exec(time) ?? [];
   const at = Date.parse(seconds + zone);
   if (Number.isNaN(at)) throw Error('Not a time with a zone');
-  return at * 1000 + Number(fraction.padEnd(6, '0').slice(0, 6));
+  return at * 1000 + Math.round(Number(fraction.padEnd(9, '0')) / 1000);
 }
 
+// The loader mounts the test evidence volume read-only. Never echo file names,
+// JSON parser diagnostics or event identifiers from the manifest.
 export function readEvidence(root = '/data/auditflow-events') {
   const lines = [];
   for (const file of readdirSync(root, {recursive:true, withFileTypes:true})) {
@@ -106,9 +106,8 @@ export function reconcile(snapshot, lines) {
 }
 
 // Java leaves out trailing zeros and Postgres stores microseconds
-const precise = time => time.replace(/(?:\.(\d+))?Z$/, (_, fraction = '') => '.' + fraction.padEnd(6, '0').slice(0, 6) + 'Z');
 const submission = event => JSON.stringify([event.customerId, event.eventId, event.sourceId, event.type, event.action,
-  event.resource, event.userId, precise(event.occurredAt ?? event.timestamp)]);
+  event.resource, event.userId, micros(event.occurredAt ?? event.timestamp)]);
 const columns = row => submission({customerId:row.customer, eventId:row.id, sourceId:row.source, type:row.type,
   action:row.action, resource:row.resource, userId:row.user, occurredAt:row.at});
 

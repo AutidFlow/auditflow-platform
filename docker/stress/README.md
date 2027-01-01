@@ -222,7 +222,7 @@ reader and `scoring.env` the settings. They contain no token and no content of a
 
 With them a run can be scored again, for example after a change of the scoring. The saved files stay as they are, and
 the exit code is the verdict on the limits alone. It says nothing about the checks for isolation, evidence and order, because
-their failures are not in these files. For them the exit code of the run itself counts, in `exit` of a series or in `run.log`. `run` is the folder of the run. Add `-e LOSS_RULE=relaxed` before the name of the image to choose the other rule.
+their failures are not in these files. For them the exit code of the run itself counts. A series saves it in `exit`. After a single run, note it yourself. `run` is the folder of the run. Add `-e LOSS_RULE=relaxed` before the name of the image to choose the other rule.
 
 ```bash
 docker build --tag auditflow-stress-score docker/stress
@@ -644,7 +644,7 @@ Take another folder for other rules. A build is qualified only for the rules tha
 only if every run of every configuration has met its limits, the collector included. The rule for a loss decides only about `complete`,
 and the output [answers for both](#lose-a-copy), so one series is enough for either. The memory needs a series for each value.
 The last qualification had 1,536 MB. [Which memory and which rule a build has to meet](../../docs/CAPACITY.md#not-decided-yet) is not decided.
-Neither rule applies to the collector. Its stack has one copy of each service, 384 MB for the database and the limits that intake ships with.
+Neither rule applies to the collector. Its stack has one copy each of ingestion, enrichment and the gateway, 384 MB for the database and the default rate and burst of a customer.
 
 The runs use `QUALIFICATION=1`. For a line with it `series.sh` takes only `LOSS_RULE` and `DATABASE_MEMORY_MB` from the environment.
 Any other setting that is still in the shell and not in the line ends the series before its first run, so

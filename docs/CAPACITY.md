@@ -166,7 +166,7 @@ behind its schedule after the loss of a copy of ingestion, which happened in no 
 
 ## One MySQL collector
 
-One collector at 250 rows per second met its limits in three of three runs. It had a stack of its own with one copy of each service, 384 MB for the database and
+One collector at 250 rows per second met its limits in three of three runs. It had a stack of its own with one copy each of ingestion, enrichment and the gateway, without alerting, 384 MB for the database and
 the default rate and burst of a customer. Intake checked its backlog as in the local Compose file and took events of at most 12 hours, and enrichment had six consumers. Each run logged 67,505 rows and stopped the collector for 30 seconds.
 
 - 95% of the rows were searchable 0.72 seconds after their acceptance. The limit is 10 seconds.
