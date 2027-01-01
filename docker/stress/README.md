@@ -161,7 +161,7 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `LOSS_RULE` | strict | Which limits hold while a copy is lost: `strict` or `relaxed`, see [below](#lose-a-copy) |
 | `DATABASE_MEMORY_MB` | 384 | Memory of the database container, 384 or 1536. See [what it changes](../../docs/DATABASE.md#memory). |
 | `CUSTOMER_RATE_LIMIT`, `CUSTOMER_BURST` | 6000, 20000 | Events per second that intake allows one customer, and how many at once |
-| `QUALIFICATION` | 0 | 1 also judges the burst, the first alerts and repeated attempts, and refuses other limits than the agreed ones and settings that would take a check away, see [below](#qualify-a-build) |
+| `QUALIFICATION` | 0 | 1 also judges the burst, the first alerts and repeated attempts, and refuses other limits than those of the qualification and settings that would take a check away, see [below](#qualify-a-build) |
 | `LIVE_READER` | warmup | When the live reader runs: `off`, `warmup` or `scored`. It takes the whole warm-up or the whole scored time. |
 | `AUDITORS` | 0 | 1 lets [auditors](auditors.mjs) work during the load, see [below](#let-auditors-work-during-the-load) |
 | `HOLD_REPORT` | 0 | The second of the load at which one slow download begins, at least 65 before its end, see [below](#hold-a-report). 0 for none. |
@@ -625,7 +625,7 @@ MySQL collector with 250 rows per second, which was agreed separately.
 | `complete` | The same, with the loss of a copy of each service | 20 |
 | `customers-100` | 100 customers, without auditors | 13 |
 | `collector` | One collector at 250 rows per second in a stack of its own, stopped for 30 seconds and started again. It has to keep up, to catch up and to store 95% of the rows within 10 seconds of their acceptance. | 8 |
-| `headroom` | 6,500 events per second, without auditors | 9 |
+| `headroom` | 6,500 events per second, without auditors. This load is a working value that nobody has agreed to yet. | 9 |
 | `hanging` | 40 customers. 20 receivers never answer and one is slow. Without auditors. | 15 |
 
 ```bash
@@ -643,10 +643,10 @@ Neither rule applies to the collector. Its stack has one copy of each service, 3
 
 The runs use `QUALIFICATION=1`. For a line with it `series.sh` takes only `LOSS_RULE` and `DATABASE_MEMORY_MB` from the environment.
 Any other setting that is still in the shell and not in the line ends the series before its first run, so
-it cannot relax the result. The run itself accepts no other limits than the agreed ones and needs alert delivery without a cooldown.
+it cannot relax the result. The run itself accepts no other limits than those of the qualification and needs alert delivery without a cooldown.
 It also refuses what would take a check away: another drain deadline, another time for which a copy is lost,
 no live reader, refreshed statistics, or a load that ends before repeated attempts count. The table names faulty
-receivers beside the rules, because their alerts are not judged. `QUALIFICATION=1` adds limits that a run otherwise only reports:
+receivers beside the rules, because their alerts are not judged. It also names the working values, because a pass then rests on limits that nobody has agreed to yet. `QUALIFICATION=1` adds limits that a run otherwise only reports:
 
 - **The burst and the time after it** have the same limits as the steady load. Until its queue is empty, the largest
   customer may be 30 seconds behind the schedule.

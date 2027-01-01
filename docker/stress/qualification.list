@@ -14,7 +14,7 @@ customers-100: TENANTS=100 RATE=5000 LARGEST_PERCENT=40 BATCH=500 DELIVERY=1 QUA
 # One MySQL collector with the agreed 250 rows per second, a stop and a restart. The two rules above do not apply to it.
 collector: COLLECTOR=1 RATE=250 QUALIFICATION=1 MEASURE_SECONDS=120
 
-# 30% above the agreed steady load.
+# 30% above the agreed steady load. Nobody has agreed to this rate yet, it is a working value.
 headroom: RATE=6500 LARGEST_PERCENT=40 BATCH=500 DELIVERY=1 QUALIFICATION=1 CUSTOMER_RATE_LIMIT=3000 CUSTOMER_BURST=60000 INTAKE_COPIES=3 ENRICHMENT_COPIES=2 ALERTING_COPIES=2 GATEWAY_COPIES=2 MEASURE_SECONDS=120
 
 # The agreed steady load while 20 of 40 receivers never answer and one is slow.

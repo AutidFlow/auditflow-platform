@@ -7,9 +7,9 @@ import {FIRST_MINUTE_MS, RETRIES_FROM_MS} from './schedule.mjs';
 // Until its queue is empty after a burst, the largest customer may be this far behind its schedule.
 const BURST_BEHIND_MS = 30000;
 // The limits for repeated attempts. They are working values that nobody has agreed to yet.
-const RETRY_PERCENT = {steady: 1, burst: 5, afterBurst: 1};
+export const RETRY_PERCENT = {steady: 1, burst: 5, afterBurst: 1};
 const LOAD = {steady: 'steady load', burst: 'the burst', afterBurst: 'steady load after the burst'};
-const LAST_ACCEPT_MS = 10000;
+export const LAST_ACCEPT_MS = 10000;
 
 // The first moment after `from` at which nothing of one customer waited to be accepted.
 export function emptiedAt(batches, from) {

@@ -94,7 +94,7 @@ test('runs of the collector have figures and rules of their own', () => {
   const {rows, excluded, same} = compare([run('base', 1, 0, result(10)), run('collector', 1, 0, collected(8000)), run('collector', 2, 3, collected(null, {catchUp: null})),
     run('collector', 3, 4, collected(1, {unfit: ['The source was late']}))]);
   assert.deepEqual(rows.map(r => [r.name, r.tool, r.scored, r.met]), [['base', 'platform', 1, 1], ['collector', 'collector', 2, 1]]);
-  assert.equal(rows[1].rules, '250 rows/s, 95% searchable within 10 s of acceptance, pages of 500 rows every 15 s, all agreed limits');
+  assert.equal(rows[1].rules, '250 rows/s, 95% searchable within 10 s of acceptance, pages of 500 rows every 15 s, all limits of the qualification');
   assert.deepEqual(rows[1].figures.searchable, {median: Infinity, low: 8000, high: Infinity});
   assert.deepEqual([rows[1].figures.caughtUp.median, rows[1].figures.waitingRows.median, rows[1].figures.capacity], [42000, 9000, null]);
   assert.deepEqual([excluded, same], [['collector, run 3: exit 4, The source was late'], []]);
@@ -126,9 +126,12 @@ test('a configuration without a scored run has no figures', () => {
 });
 
 test('the table names the rules of each configuration', () => {
+  // Nobody has agreed to some of the limits, so a pass must not claim that.
+  const limits = 'all limits of the qualification (working values, not agreed: repeated attempts at most 1% in steady load and 5% in the burst, '
+    + "acceptance at most 10 s after the first attempt, at most half of the auditors' requests refused again)";
   const rules = {loss: 'relaxed', databaseMemoryMb: 1536, customerEventsPerSecond: 3000, customerBurst: 60000, qualification: true};
   const {rows} = compare([run('new', 1, 0, result(10, {rules})), run('old', 1, 0, result(10)), run('none', 1, 1, null)]);
-  assert.deepEqual(rows.map(r => r.rules), ['loss relaxed, database 1536 MB, customer 3000/s and 60000 at once, all agreed limits', 'unknown', 'unknown']);
+  assert.deepEqual(rows.map(r => r.rules), ['loss relaxed, database 1536 MB, customer 3000/s and 60000 at once, ' + limits, 'unknown', 'unknown']);
   assert.equal(describe({...rules, loss: 'strict', qualification: false}), 'loss strict, database 1536 MB, customer 3000/s and 60000 at once, limits of the steady load only');
 });
 
@@ -136,9 +139,12 @@ test('the table names the receivers whose alerts are not judged', () => {
   const rules = {loss: 'strict', databaseMemoryMb: 384, customerEventsPerSecond: 3000, customerBurst: 60000, qualification: true};
   const ruleOf = env => compare([run('new', 1, 0, result(10, {rules, settings: settings({DELIVERY: '1', TENANTS: '40', BATCH: '500', MEASURE_SECONDS: '120', ...env})}))]).rows[0].rules;
   // load-02 has no approved destination in any run.
-  assert.match(ruleOf({}), /, all agreed limits$/);
-  assert.match(ruleOf({RECEIVERS: 'hang=3-22 slow=23'}), /, all agreed limits, but alerts not judged for load-03 to load-22 \(hang\), load-23 \(slow\)$/);
+  assert.match(ruleOf({}), /, all limits of the qualification \(working values, not agreed: [^()]+\)$/);
+  assert.match(ruleOf({RECEIVERS: 'hang=3-22 slow=23'}), / refused again\), but alerts not judged for load-03 to load-22 \(hang\), load-23 \(slow\)$/);
   assert.match(ruleOf({RECEIVERS: 'refuse=1,4,5,9'}), /not judged for load-01 \(refuse\), load-04 to load-05 \(refuse\), load-09 \(refuse\)$/);
+  // The load of the headroom was not agreed either.
+  assert.match(ruleOf({RATE: '6500'}), /\), 6500 events\/s as a working value for the headroom$/);
+  assert.doesNotMatch(ruleOf({RATE: '5000'}), /headroom/);
 });
 
 test('the slowest part of a run that lost a copy is a figure of its own', () => {

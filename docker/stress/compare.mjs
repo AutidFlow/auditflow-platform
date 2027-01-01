@@ -3,6 +3,7 @@
 // except for that, so tests need no stack.
 import {createInterface} from 'node:readline';
 import {pathToFileURL} from 'node:url';
+import {LAST_ACCEPT_MS, RETRY_PERCENT} from './judge.mjs';
 import {LOSS_RULES} from './losses.mjs';
 import {highest, sum} from './percentiles.mjs';
 
@@ -28,12 +29,17 @@ const columnsOf = row => row.tool === 'collector' ? COLLECTOR_COLUMNS : COLUMNS;
 
 const never = ms => ms ?? Infinity;
 
+// Nobody has agreed to these limits of a qualification, nor to a load above the steady rate. A pass has to say so.
+const AGREED_RATE = 5000;
+const WORKING_VALUES = `repeated attempts at most ${RETRY_PERCENT.steady}% in steady load and ${RETRY_PERCENT.burst}% in the burst, ` +
+  `acceptance at most ${LAST_ACCEPT_MS / 1000} s after the first attempt, at most half of the auditors' requests refused again`;
+
 // The rules that decide what a result means. They stand beside every figure and every verdict.
 export const describe = rules => rules ? `loss ${rules.loss}, database ${rules.databaseMemoryMb} MB, ` +
-  `customer ${rules.customerEventsPerSecond}/s and ${rules.customerBurst} at once, ${rules.qualification ? 'all agreed limits' : 'limits of the steady load only'}` : 'unknown';
+  `customer ${rules.customerEventsPerSecond}/s and ${rules.customerBurst} at once, ${rules.qualification ? `all limits of the qualification (working values, not agreed: ${WORKING_VALUES})` : 'limits of the steady load only'}` : 'unknown';
 
 const describeCollector = s => `${s.rate} rows/s, 95% searchable within ${s.limits.searchMs / 1000} s of acceptance, pages of ${s.pageRows} rows every ${s.pollMs / 1000} s, ` +
-  (s.qualification ? 'all agreed limits' : 'limits as set');
+  (s.qualification ? 'all limits of the qualification' : 'limits as set');
 
 // Only the alerts of healthy receivers are judged, so the others stand beside the rules. One customer is unapproved in every run.
 function faulty(receivers) {
@@ -48,7 +54,8 @@ function faulty(receivers) {
 function rulesOf(r) {
   if (r.tool === 'collector') return describeCollector(r.settings);
   const notJudged = faulty(r.settings.delivery?.receivers ?? {});
-  return describe(r.rules) + (notJudged && `, but alerts not judged for ${notJudged}`);
+  const headroom = r.rules?.qualification && r.settings.rate > AGREED_RATE ? `, ${r.settings.rate} events/s as a working value for the headroom` : '';
+  return describe(r.rules) + headroom + (notJudged && `, but alerts not judged for ${notJudged}`);
 }
 
 function collectorFigures({phases: {steady}, most, catchUp, capacityRowsPerSecond}) {
