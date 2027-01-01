@@ -84,9 +84,9 @@ public class AccessLog {
         log.info("access entry={} action={}", entry, Action.VIEWED);
     }
 
-    /** A report is about to leave. */
+    /** A report is about to leave. Stored when this returns, also inside the transaction that reads the report. */
     public void downloaded(String customerId, String report, Map<String, ?> detail) {
-        tenant.write(customerId, jdbc -> {
+        tenant.writeApart(customerId, jdbc -> {
             record(jdbc, customerId, Action.REPORT_DOWNLOADED, report, detail);
             return null;
         });

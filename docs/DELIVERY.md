@@ -2,7 +2,7 @@
 
 ## Before enabling traffic
 
-Run the schema job through V19 or later before starting the new sender.
+Run the schema job through V22 or later before starting the new sender.
 Drain old workers first. Reconcile existing receipts and pending attempts
 after migration. Start enrichment and alerting with separate runtime
 logins. Only the trusted provisioning process may change destination approvals.
@@ -87,23 +87,106 @@ does not automatically resend a settled alert.
 `audit.alerting.log-only=true` suppresses outbound calls and records
 non-delivery. It cannot serve as evidence that a recipient was told.
 Review `notified_channels` before any recovery action. Each attempt locks
-one pending row during a single channel's approval check and send. A competing
-worker skips that row even after lease expiry. The lookup has a two-second
-statement timeout and each outbound call a five-second timeout. Budget one
-database connection per active sender plus room for claims, recording and
-rule refresh. Keep the default one-minute lease unless recovery requirements
-demand a different delay.
+one pending alert and the turn of its customer during a single channel's
+approval check and send. A competing worker skips them even after lease expiry.
+The lookup has a two-second statement timeout and each outbound call a
+five-second timeout. Budget one database connection per active sender plus
+room for claims, recording and rule refresh.
 
 A successful channel commits before the next channel starts. Remaining work
 gets a fresh lease. A replacement worker checks the attempt number and sends
 only outstanding channels. V14 prevents the runtime from erasing completed
 channels or reopening `SENT`, `PARTIAL`, `FAILED` and `SUPPRESSED` rows.
-After a worker failure, release its failed database session and let its lease
-expire. A crash or lost database session after remote acceptance and before
+After a worker failure the lease has to expire. PostgreSQL ends the session of
+an instance that vanished or stands still after 10 seconds. A crash or lost database session after remote acceptance and before
 the channel commit can still produce a duplicate. So can an answer that is
 lost or takes longer than the timeout, because the channel is then tried
-again. Reconcile uncertain sends
+again. `alert_history.failures` has the reason for every further attempt, in the
+order of the attempts: what each channel answered, such as `slack: HTTP 503`, or
+`interrupted` if the attempt left no result. `not recorded` stands for
+attempts from before V22. Reconcile uncertain sends
 with receiver records before any manual recovery.
+
+## Fairness between customers
+
+A customer has one alert on its way at a time, in all instances of the alerting
+service together. `alert_turns` has one row for each customer that ever had an
+alert to send. It names the alert on its way and the time from which the next one may
+be claimed. Whoever has waited longest since its last turn is next, however
+many alerts the others have.
+
+| What happens to an alert | How long the customer's other alerts wait for it |
+| --- | --- |
+| The receiver refuses it or answers with an error | No longer than the attempt. The alert itself is tried again later, at most six times in about half an hour. |
+| The receiver hangs or approvals cannot be read | At most 7 seconds for each channel of the alert: 2 for the approval and 5 for the answer |
+| The instance dies or stands still | At most 27 seconds: an attempt for a first channel, the lease of 15 seconds and the poll interval of 5 |
+| The receiver answers 429 with `Retry-After` | As long as it asked for, at most 10 minutes, in all instances |
+
+A dead instance also leaves behind the partitions of the enriched topic that it read.
+Kafka gives them to another instance after 15 seconds without a heartbeat. Until then
+nobody records new alerts for the customers in them, whatever their receivers do.
+An instance that stands still while it records alerts also has the rules of those customers locked.
+PostgreSQL ends its session after 10 seconds, or another instance does after at most 15 if it stopped in the middle
+of sending a statement. So the next reader of the partition finds the rules free, and records the same alerts
+once. A change of one of these rules waits as long, and fails if that takes more than 10 seconds.
+The other way round, a gateway that stands still while it changes a rule holds up the alerts of
+that partition for at most 10 seconds.
+
+The lease and the poll interval are `audit.alerting.delivery.lease` and
+`poll-interval`. A longer lease makes customers wait longer after a crash. It does
+not protect an active send, because the lock does that.
+
+A customer whose last attempt kept a worker for more than a second counts as slow.
+All slow customers together get at most half of the workers of each instance,
+4 of 8 by default. The rest is left to the others, however many receivers hang.
+The next quick answer ends that, whether it is a success or an error.
+
+Among the slow customers, those whose receiver answered late take turns with those whose
+receiver gave no answer at all. So a receiver that works but was late once does not wait
+for all that hang. Its next alert is claimed when one or two of the workers for slow
+customers are free again, usually within 10 seconds.
+
+An instance with a single worker gives slow customers half of its time instead. After each
+of their attempts the worker is free for the others for as long as the attempt took.
+
+Three limits follow from this:
+
+- A receiver that begins to hang holds a normal worker once, for up to 7 seconds for each
+  channel. If many begin at the same moment, the others wait for that first round. With 8 workers
+  in each of two instances and 48 such receivers with one channel, that is about 15 seconds.
+- Customers whose receivers hang wait for each other. That also holds for a working receiver
+  that missed a single answer. A round takes 5 seconds for each of these customers, divided by the workers
+  for slow customers in all instances: 30 seconds for 48 of them and 8 such workers. It takes up to
+  twice as long while receivers that answer late have alerts too.
+- Customers whose receivers always answer late wait for each other as well, and for every second
+  turn of those that hang.
+
+### Are alerts late?
+
+Two gauges of the alerting service say so, for all customers together and without naming one. Every instance reports the same value.
+
+| Gauge | Meaning |
+| --- | --- |
+| `auditflow.alerting.pending` | Alerts that are not settled, also those that will be tried again later |
+| `auditflow.alerting.oldest` | Seconds since the oldest alert that waits was recorded. Left out are alerts whose next attempt is planned for later, and those of a receiver that asked us to wait. |
+
+Create an alarm for an `oldest` above 30 seconds for longer than a minute. A retry that is due counts again with the full age of its
+alert until the attempt is over, so a receiver that fails causes short peaks. If the value stays high, look for the customers,
+as the database owner:
+
+```sql
+SELECT h.customer_id, count(*), min(h.triggered_at)
+  FROM alert_history h JOIN alert_turns t ON t.customer_id = h.customer_id
+ WHERE h.delivery = 'PENDING' AND h.evidence_sha256 IS NOT NULL AND h.customer_id <> ''
+   AND (h.alert_id = t.alert_id OR h.next_attempt_at <= now() AND (t.alert_id IS NOT NULL OR t.free_at <= now()))
+ GROUP BY 1 ORDER BY 3 LIMIT 20;
+```
+
+It counts the same alerts as the gauge: also the one that is on its way, and none of a receiver that asked us to wait.
+
+A few customers mean receivers that hang or answer slowly, and [only they wait](#fairness-between-customers). Many mean that
+the service itself is behind. The gauge begins when an alert is recorded. What waits before that shows up in the
+[raw stage](RECOVERY.md#first-checks-in-any-incident), in the [queue for publication](PUBLICATION.md#how-much-may-wait) and in the consumer lag of the enriched topic.
 
 ## Dead letters and legacy evidence
 

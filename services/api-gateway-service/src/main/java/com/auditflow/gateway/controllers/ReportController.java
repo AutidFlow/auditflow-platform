@@ -33,8 +33,9 @@ import java.util.Locale;
  *
  * <pre>GET /api/v1/reports/soc2?format=csv&amp;from=2026-08-01T00:00:00Z&amp;to=2026-09-01T00:00:00Z</pre>
  *
- * The window defaults to the last 30 days and may be as long as it needs
- * to be; see {@link EvidenceReports} for why that is not a problem.
+ * The window defaults to the last 30 days and has no limit of its own. The
+ * length of a report takes no memory, see {@link EvidenceReports}, but a download
+ * that is not complete after {@code audit.database.report-timeout} breaks off.
  */
 @RestController
 @RequestMapping("/api/v1/reports")

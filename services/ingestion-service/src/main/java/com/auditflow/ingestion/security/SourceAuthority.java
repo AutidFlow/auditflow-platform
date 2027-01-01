@@ -2,15 +2,19 @@ package com.auditflow.ingestion.security;
 
 import com.auditflow.ingestion.intake.AcceptedBatch;
 import com.auditflow.ingestion.intake.AcceptedLedger;
+import com.auditflow.ingestion.intake.SharedLimits;
 import com.auditflow.ingestion.intake.Source;
 import org.jspecify.annotations.Nullable;
 
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 
 /** A credential proves either one approved binding or nothing. */
-public interface SourceAuthority extends AcceptedLedger.Registry, AutoCloseable {
+public interface SourceAuthority extends AcceptedLedger.Registry, SharedLimits.Registry, AutoCloseable {
 
     Optional<Source> resolve(@Nullable String presented) throws SQLException;
 
@@ -33,6 +37,22 @@ public interface SourceAuthority extends AcceptedLedger.Registry, AutoCloseable 
     @Override
     default void recordAccepted(String credential, String topic, String topicId, AcceptedBatch batch) throws SQLException {
         throw new SQLException("No ledger of accepted events");
+    }
+
+    /** Synthetic local sources share no limits. */
+    @Override
+    default OffsetDateTime time() throws SQLException {
+        throw new SQLException("No shared limits");
+    }
+
+    @Override
+    default SharedLimits.Answer claim(SharedLimits.Request request) throws SQLException {
+        throw new SQLException("No shared limits");
+    }
+
+    @Override
+    default void renewClaims(Set<UUID> finished, Set<UUID> sending) throws SQLException {
+        throw new SQLException("No shared limits");
     }
 
     default void checkAvailable() throws SQLException {

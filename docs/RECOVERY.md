@@ -59,7 +59,7 @@ repository does not configure them. Prove each one in the target environment.
 1. Take a restorable database backup. Save the collectors' checkpoints and the
    position of the `alerting-service` consumer group.
 2. Stop enrichment and alerting, then run the [schema job](DATABASE.md)
-   through V19. This release refuses to start without it. Stop ingestion and the
+   through V22. This release refuses to start without it. Stop ingestion and the
    gateway too, or expect errors from them: V19 [builds indexes and locks
    tables](DATABASE.md#what-v19-locks) until it is through.
 3. Start ingestion of this release **before any collector**, and leave no older
@@ -82,8 +82,10 @@ repository does not configure them. Prove each one in the target environment.
    alerting and the gateway, and upgrade the collectors one at a time. The
    alerting identity must be allowed to describe the enriched topic, or it
    cannot set a failed event aside. The gateway does not start with an
-   `AUDIT_DATABASE_POOL` below 9, unless you
-   [lower its two limits](SECURITY.md#verification-and-incident-response).
+   `AUDIT_DATABASE_POOL` below 8, unless you
+   [lower its two limits](SECURITY.md#verification-and-incident-response). No service starts
+   if the database accepts [fewer connections](DATABASE.md#connections) than all of them need. An older gateway beside
+   a new one counts its large requests for itself.
 6. Check one report per customer. Coverage starts at the upgrade. Earlier
    periods are unverified and stay so.
 

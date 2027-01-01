@@ -182,6 +182,31 @@ describe('reports', () => {
     expect(requests[0].searchParams.get('format')).toBe(format);
   });
 
+  // The gateway cuts the connection when a report fails or takes too long after it has begun.
+  it('says that a download broke off and saves nothing of it', async () => {
+    const user = userEvent.setup();
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    let sent = false;
+    const body = new ReadableStream({
+      pull(controller) {
+        if (sent) controller.error(new TypeError('network error'));
+        else controller.enqueue(new TextEncoder().encode('record,occurred_at\r\n'));
+        sent = true;
+      },
+    });
+    renderApp('/reports', {
+      'GET /api/v1/reports': () => jsonResponse(FRAMEWORKS),
+      'GET /api/v1/reports/SOC2/summary': () => jsonResponse(SOC2),
+      'GET /api/v1/reports/SOC2': () => new Response(body, { headers: {
+        'Content-Type': 'text/csv; charset=UTF-8', 'Content-Disposition': 'attachment; filename="soc2-resistance-2026-09-01.csv"' } }),
+    }, { me: ANALYST });
+    await screen.findByText('Logical access');
+    await user.click(screen.getByRole('button', { name: 'Download CSV' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('The report could not be downloaded. Try again.');
+    expect(screen.getByRole('button', { name: 'Download CSV' })).toBeEnabled();
+    expect(click).not.toHaveBeenCalled();
+  });
+
   it('keeps downloads disabled until a failed summary is retried successfully', async () => {
     const user = userEvent.setup();
     let calls = 0;

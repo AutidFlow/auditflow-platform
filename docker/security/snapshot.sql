@@ -1,4 +1,4 @@
--- Disposable, fresh V19 gate only. Pipe the result directly to the verifier.
+-- Disposable, fresh V22 gate only. Pipe the result directly to the verifier.
 -- The fixture owner compares all tenants to catch stray writes and reads
 -- only the checksum of a pending payload. Never export payloads or queries.
 BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;

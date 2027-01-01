@@ -22,6 +22,9 @@ spring:
     username: ${AURORA_USERNAME:}
     password: ${AURORA_PASSWORD:}
     hikari:
+      # Two copies are supported. ConnectionBudget adds up all services and
+      # keeps this one from starting if the database accepts fewer.
+      maximum-pool-size: ${AUDIT_DATABASE_POOL:10}
       data-source-properties:
         logServerErrorDetail: false
   # Migrations run only in the dedicated schema job, before this service starts.
@@ -92,11 +95,15 @@ audit:
     # 0 tells people about every single one.
     cooldown: 5m
     delivery:
-      # Alerts on their way at the same time, never two of one customer.
+      # Alerts on their way at the same time in this instance, and never two
+      # of one customer in all instances. Customers whose last attempt took
+      # longer than a second share half of the workers, or half of the time
+      # of a single one.
       workers: 8
-      # Recovery delay if the worker dies. Other workers skip an active send
-      # even if the lease expires before the channel responds.
-      lease: 1m
+      # If the instance dies, the other alerts of a customer wait this long
+      # too, plus one poll-interval. It can be short, because others skip an
+      # active send even if the lease expires before the channel responds.
+      lease: 15s
       # A new alert is sent at once. This finds the others: the ones to be
       # tried again, and those of an instance that died.
       poll-interval: 5s

@@ -98,6 +98,8 @@ public final class AuditDeadLetters {
         // Negative when the record has none
         String sentAt = record.timestamp() < 0 ? null : timeOrNull(Instant.ofEpochMilli(record.timestamp()));
         Owner owner = transaction.execute(status -> {
+            // Other sessions are ended after less time without a statement, but this one waits for Kafka
+            jdbc.execute("SET LOCAL idle_in_transaction_session_timeout = " + timeout.plusSeconds(5).toMillis());
             Owner known = proven != null && Identifiers.isValid(proven.getEventId()) ? null : ownerOfDamaged(record, from, sentAt);
             Owner found = proven == null ? known
                     : new Owner(proven.getCustomerId(), validOrNull(proven.getEventId()), validOrNull(proven.getSourceId()),

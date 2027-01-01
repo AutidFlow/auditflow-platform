@@ -8,6 +8,10 @@ server:
     # are never counted. They wait for nothing.
     threads:
       max: 200
+    # The longest wait for somebody who sends nothing more, or takes nothing more of
+    # an answer. A download that nobody reads fails after that.
+    connection-timeout: 20s
+    keep-alive-timeout: 60s
   # Lists of events shrink to about a tenth. Compressing a response is only
   # dangerous when another site can make a signed-in browser request it, and
   # here it cannot: the token travels in a header, not in a cookie.
@@ -31,6 +35,8 @@ spring:
     username: ${AURORA_USERNAME:}
     password: ${AURORA_PASSWORD:}
     hikari:
+      # Two copies are supported. ConnectionBudget adds up all services and
+      # keeps this one from starting if the database accepts fewer.
       maximum-pool-size: ${AUDIT_DATABASE_POOL:10}
       data-source-properties:
         # Even outside controller error handling, driver diagnostics should not quote customer rows.
@@ -82,12 +88,17 @@ audit:
     # run, and how long a transaction may sit idle (a download read slowly).
     statement-timeout: 10s
     idle-timeout: 30s
-    # How many reports and dry runs, all customers together, may hold a
-    # connection at the same time.
-    heavy-requests: 4
+    # How many reports and dry runs, all customers and gateways together, may
+    # hold a connection at the same time. One customer can take two of them, so fewer
+    # than three can leave the others none. More read more from the database while
+    # intake writes to it, see "Memory" in docs/DATABASE.md.
+    heavy-requests: 3
     # The same for report summaries, statistics and searches that no index
     # serves, beside those above. The gateway does not start unless both together are fewer than the pool has.
+    # Changes of rules can wait for alerting. Those of one gateway take half of its look-ups at most.
     look-ups: 4
+    # A report that is still being downloaded after this breaks off.
+    report-timeout: 10m
     # How many events a dry run looks at before it says how far back it got.
     dry-run-events: 50000
   auth:

@@ -5,11 +5,13 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.CacheControl;
+import org.springframework.util.DigestUtils;
 import org.springframework.web.servlet.config.annotation.ResourceHandlerRegistry;
 import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
 import org.springframework.web.servlet.resource.PathResourceResolver;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.time.Duration;
 
 /**
@@ -28,6 +30,8 @@ import java.time.Duration;
  * <p>Vite puts a hash of the content in the name of everything under
  * {@code /assets}, so a browser may keep those for good. The shell names
  * them, so it is checked on every visit; that is how a release arrives.
+ * The check compares the content. The date cannot tell two releases apart,
+ * because the image gives every file the same one.
  */
 @Configuration
 public class SpaConfig implements WebMvcConfigurer {
@@ -42,6 +46,8 @@ public class SpaConfig implements WebMvcConfigurer {
         registry.addResourceHandler("/**")
                 .addResourceLocations("classpath:/static/")
                 .setCacheControl(CacheControl.noCache())
+                .setUseLastModified(false)
+                .setEtagGenerator(SpaConfig::contentTag)
                 .resourceChain(true)
                 .addResolver(new PathResourceResolver() {
                     @Override
@@ -60,5 +66,14 @@ public class SpaConfig implements WebMvcConfigurer {
                         return shell.exists() ? shell : null;
                     }
                 });
+    }
+
+    /** Weak, because Tomcat does not compress a file with a strong one. */
+    private static String contentTag(Resource file) {
+        try {
+            return "W/\"" + DigestUtils.md5DigestAsHex(file.getContentAsByteArray()) + '"';
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 }

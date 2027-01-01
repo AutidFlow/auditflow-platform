@@ -87,6 +87,8 @@ docker compose -p auditflow-demo --profile demo down
 
 1. **Intake, port 8081.** `IngestTokenFilter` binds `X-Audit-Token` to a tenant and source.
    `RequestThreads` keeps slow clients from taking the threads of other customers, also in the gateway.
+   `SharedLimits` counts a customer's rate and the room in a partition for all copies
+   in PostgreSQL. Without its answer nothing gets in. The public refusal never says which limit it was.
    `EventReader` bounds request size, `InFlight` bounds memory and
    `EventIntake` validates timestamps, checks identity and redacts SQL.
    `EventPublisher` waits for Kafka acknowledgements on `audit-events`
@@ -101,14 +103,16 @@ docker compose -p auditflow-demo --profile demo down
    [control catalogue](shared/common-lib/src/main/resources/compliance/controls.json).
    Batch sinks run in Spring order. S3 evidence comes first, followed by
    Postgres rows with object keys and line digests, then
-   `audit-events-enriched` without `rawLog`. Preserve tenant and event IDs
+   `audit-events-enriched` without `rawLog`. `PublicationGate` stops reading a raw
+   partition when [too many stored events wait](docs/PUBLICATION.md#how-much-may-wait). Preserve tenant and event IDs
    together on every join and deduplication key. Positions belong to one
    topic ID. Never store from another topic of the same name. Check every
    implementer when changing a `shared/common-lib` interface.
 3. **Alerting, port 8083.** `matching/RuleBook` refreshes enabled rules from
    Postgres. `recording/AlertOutbox` records deterministic alerts, snapshots
    and cooldowns. `delivery/AlertDispatcher` leases pending alerts and retries
-   outstanding channels. A successful send followed by a crash can duplicate
+   outstanding channels. `alert_turns` lets a customer have one alert on its way in all
+   instances, and slow receivers share half of the workers. A successful send followed by a crash can duplicate
    the notification. Check [per-customer approvals](docs/DELIVERY.md)
    before each send. Never substitute another route.
 4. **Gateway, port 8080.** `SecurityConfig` protects decoded API paths before
@@ -142,6 +146,8 @@ Rehearse a change to positions, coverage or set-aside records with
 Check counter triggers, retention deletes, role permissions and row policies
 together. The migration principal must be able to create and grant the tenant
 role. Keep credentials and service-wide permissions out of clients.
+A transaction that locks what others need must also end when its copy
+[stands still](docs/DATABASE.md#a-copy-that-stands-still).
 
 Customer conditions use the shared `Condition` parser and `RuleMatcher`.
 Preserve the read-only SpEL context, method allowlist, 512-character limit,
@@ -151,11 +157,12 @@ dry runs and actual delivery for changes to these semantics.
 `EventCounts` reads rollups and partial windows. `Query.olderThan` uses time
 and ID. Keep those cursors stable for tied timestamps. `EvidenceReports`
 streams text or CSV from one database snapshot. `HeavyWork` limits concurrent
-downloads and dry runs per gateway, and separately summaries, statistics and
-searches that no index serves. A customer changes one rule at a time.
-Both together must stay below the pool size. Preserve incomplete dry-run metadata.
+downloads and dry runs for all gateways together, and separately summaries,
+statistics and searches that no index serves. Both limits together must stay
+below the pool size of one gateway. Changes of rules are limited per gateway:
+one for each customer, and half of the look-ups in total. Preserve incomplete dry-run metadata.
 The browser still creates a Blob for downloads. Check database timeouts,
-connection budgets, Kafka partition skew and per-instance quotas before
+connection budgets, Kafka partition skew and which quotas are per instance before
 making capacity claims.
 
 ## Agent skills

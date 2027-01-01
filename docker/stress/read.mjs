@@ -4,15 +4,22 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { now } from './clock.mjs';
+import { gateways, share } from './copies.mjs';
+import { consistent } from './delivery.mjs';
+import { READER_ENDS_EARLY_MS, READER_REQUEST_MS, settings } from './schedule.mjs';
 
 const mode = process.argv[2] ?? 'final';
 // A separate pair reader has neither a signing key nor a fixture clock.
 const fixture = mode === 'pairs' ? receiveShard() : await import('./fixture.mjs');
 const { token, tenants, countFor, from, to, totalEvents } = fixture;
 const live = mode === 'live';
-const api = 'http://api-gateway-service:8080/api/v1';
 const windowQuery = new URLSearchParams({ from, to });
 const start = performance.now();
+// A measured run gives the live reader its time in the schedule.
+const scheduled = live && process.argv[3] === 'scheduled' ? settings(process.env).reader : null;
+let liveUntil = start + 60_000;
+const turns = share(gateways.length);
 const metrics = { mode, requests: 0, retries: 0, denials: 0, eventSamples: 0, alerts: 0, csvRows: 0, csvBytes: 0, pairs: 0 };
 const expected = tenant => countFor(tenant) + 1;
 const exportsFor = tenant => Math.ceil(countFor(tenant) / 100) + 1;
@@ -24,6 +31,9 @@ const admin = ['customer-admins'];
 const operator = ['operators'];
 const adminOperator = [...admin, ...operator];
 const afterDrain = ['final', 'owners', 'reports'].includes(mode);
+// Without this option nothing may be delivered. With it, one customer still has no approval.
+const receivers = afterDrain && settings(process.env).delivery?.receivers;
+const approved = tenant => Boolean(receivers) && receivers[tenant] !== 'unapproved';
 const referenceFile = tenant => '/tmp/references-' + tenant + '.json';
 const references = new Map();
 
@@ -102,10 +112,11 @@ let nextRequest = 0;
 async function request(tenant, path, { groups, headers = {}, post, method, status = [200], csv = false } = {}) {
   for (let attempt = 0; ; attempt++) {
     const slot = Math.max(performance.now(), nextRequest);
-    nextRequest = slot + (mode === 'pairs' ? 55 : 65);
+    nextRequest = slot + (mode === 'pairs' ? 55 : READER_REQUEST_MS);
     await sleep(slot - performance.now());
     metrics.requests++;
-    const response = await fetch(api + path, {
+    const copy = turns.next();
+    const response = await fetch(gateways[copy] + path, {
       redirect: 'error',
       signal: AbortSignal.timeout(csv ? Math.max(180_000, Math.ceil(expected(tenant) / 4)) : 30_000),
       method: method ?? (post ? 'POST' : 'GET'),
@@ -116,6 +127,7 @@ async function request(tenant, path, { groups, headers = {}, post, method, statu
       },
       body: post && JSON.stringify(post),
     });
+    turns.answered(copy, response.status);
     if ((response.status === 429 || response.status === 503) && attempt < 5) {
       onlyTenant(null, await response.text(), 'retry response');
       metrics.retries++;
@@ -162,8 +174,7 @@ function checkAlert(tenant, alert, context) {
     alert.event?.eventType === 'DATA_EXPORT' && alert.evidenceVerified === true,
     tenant + ' unexpected rule or unverified alert join');
   checkReference(tenant, alert.eventId, alert);
-  if (afterDrain) check(['FAILED', 'SUPPRESSED'].includes(alert.delivery) && !alert.notifiedChannels &&
-    !alert.deliveredAt, tenant + ' unexpected alert delivery');
+  if (afterDrain) check(consistent(alert, approved(tenant)), tenant + ' unexpected alert delivery');
   if (context) check(alert.evidenceKey === context.evidenceKey && alert.evidenceSha256 === context.evidenceSha256,
     tenant + ' alert evidence differs from event context');
   checkEvent(tenant, alert.event, alert.eventId);
@@ -412,7 +423,7 @@ async function report(tenant) {
 async function parallel(limit, action, repeat = false, callers = tenants) {
   let i = 0;
   async function worker() {
-    while (repeat ? performance.now() < start + 60_000 : i < callers.length) {
+    while (repeat ? performance.now() < liveUntil : i < callers.length) {
       const tenant = callers[i++ % callers.length];
       await action(tenant);
     }
@@ -443,6 +454,23 @@ async function sentinelOwner(tenant) {
 function saveOwners() {
   const alerts = tenants.map(t => [t, privateAlerts.get(t)]);
   writeFileSync(ownerFile, JSON.stringify({ from, to, totalEvents, tenants, alerts }), { mode: 0o600 });
+}
+
+// Wait for the load and for the beginning of the phase. The last sample
+// begins early enough to end with the phase. Returns the beginning of the load.
+async function awaitPhase({ atSeconds, seconds }) {
+  let load;
+  while (!load) {
+    try {
+      load = JSON.parse(readFileSync('/tmp/started.json', 'utf8')).startedAtMs;
+    } catch {
+      await sleep(100);
+    }
+  }
+  const begin = load + 1000 * atSeconds;
+  await sleep(Math.max(0, Math.ceil(begin - now())));
+  liveUntil = performance.now() + begin + 1000 * seconds - READER_ENDS_EARLY_MS - now();
+  return load;
 }
 
 async function run() {
@@ -484,7 +512,11 @@ async function run() {
 }
 
 try {
+  const load = scheduled && await awaitPhase(scheduled);
+  const began = now();
   await run();
+  if (scheduled) writeFileSync('/tmp/reader.json', JSON.stringify({ fromMs: began - load, toMs: now() - load,
+    requests: metrics.requests, retries: metrics.retries, byGateway: turns.counts }), { mode: 0o600 });
   if (mode !== 'manifest') console.log(JSON.stringify({ ...metrics, seconds: Math.round((performance.now() - start) / 1000) }));
 } catch (error) {
   // Keep bearer tokens and response payloads out of the run log.

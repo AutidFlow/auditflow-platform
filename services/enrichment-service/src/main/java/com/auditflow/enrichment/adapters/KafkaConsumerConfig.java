@@ -55,7 +55,15 @@ public class KafkaConsumerConfig {
     private static final Logger log = LoggerFactory.getLogger(KafkaConsumerConfig.class);
 
     private static final int FETCH_AT_LEAST_BYTES = 64 * 1024;
+    /**
+     * How long the partitions of a consumer that was killed belong to nobody else. With Kafka's default of
+     * 45 seconds their customers would wait longer than an alert may take. One that is only slow gives them
+     * back too, which is harmless: storage says where to go on, and refuses what does not follow on it.
+     */
+    private static final Duration SESSION = Duration.ofSeconds(10);
     private static final Duration IDLE_CHECK = Duration.ofSeconds(5);
+    /** Shorter than Spring's five seconds, or a consumer that has only waiting partitions would notice late that it can go on. */
+    private static final Duration POLL = Duration.ofMillis(500);
 
     @Bean
     public ConsumerFactory<String, AuditEvent> auditEventConsumerFactory(
@@ -72,6 +80,7 @@ public class KafkaConsumerConfig {
         // (fetch.max.wait.ms, the default) for more to come.
         factory.updateConfigs(Map.of(
                 ConsumerConfig.FETCH_MIN_BYTES_CONFIG, FETCH_AT_LEAST_BYTES,
+                ConsumerConfig.SESSION_TIMEOUT_MS_CONFIG, (int) SESSION.toMillis(),
                 ConsumerConfig.MAX_POLL_RECORDS_CONFIG, maxPollRecords));
         factory.addListener(new ConsumerLag(meterRegistry, groupId));
         return factory;
@@ -144,11 +153,14 @@ public class KafkaConsumerConfig {
     public ConcurrentKafkaListenerContainerFactory<String, AuditEvent> kafkaListenerContainerFactory(
             ConsumerFactory<String, AuditEvent> auditEventConsumerFactory,
             DefaultErrorHandler auditEventErrorHandler,
+            PublicationGate gate,
             @Value("${audit.enrichment.concurrency:2}") int concurrency) {
         ConcurrentKafkaListenerContainerFactory<String, AuditEvent> factory = new ConcurrentKafkaListenerContainerFactory<>();
+        auditEventConsumerFactory.addPostProcessor(gate::limit);
         factory.setConsumerFactory(auditEventConsumerFactory);
         factory.setCommonErrorHandler(auditEventErrorHandler);
         factory.setBatchListener(true);
+        factory.getContainerProperties().setPollTimeout(POLL.toMillis());
         // A customer's events share a partition and a partition has one
         // consumer, so they stay in order whatever this is.
         factory.setConcurrency(concurrency);

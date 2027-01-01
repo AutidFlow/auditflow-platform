@@ -29,8 +29,9 @@ and follow a `POST /api/v1/events`.
    redacts SQL and charges a per-tenant event quota. A different valid
    customer ID refuses the entire request before publication. An absent
    `occurredAt` defaults to arrival time. In Compose, `KafkaBacklog` reads
-   enrichment's committed offsets. `PartitionBudget` debits each admitted
-   batch and queues waiting customers in order on the affected partition.
+   enrichment's committed offsets. `SharedLimits` charges the quota and the
+   room in the partition for all copies of intake, in one call of `claim_intake` from V21, and queues waiting
+   customers in order. Only the synthetic local profile counts in its own process, with `LocalLimits` and `PartitionBudget`.
    The [fresh-broker configuration](../docker/throughput.yml) trades
    smaller per-partition budgets for more partitions and faster feedback.
    It retains the same aggregate target and a separate per-customer quota.
@@ -42,7 +43,7 @@ and follow a `POST /api/v1/events`.
    Without the ID of the raw topic, which `AcceptedLedger` reads every second,
    intake accepts nothing.
 
-Read `IngestionApiTest`, `AcceptedEventsCanBeStoredTest`, `KafkaOutageTest`
+Read `IngestionApiTest`, `AcceptedEventsCanBeStoredTest`, `KafkaOutageTest`, `IntakeCopiesTest`
 and [KafkaConnection](../shared/common-lib/src/main/java/com/auditflow/common/kafka/KafkaConnection.java).
 The latter configures idempotent producers, acknowledgements and the record
 type each consumer accepts.
@@ -77,7 +78,9 @@ lines written to evidence, in customer order. The raw-topic offset can
 advance before the publisher receives a Kafka acknowledgement.
 `PublicationPublisher` asks `PublicationQueue` for a lease, then the queue
 checks the canonical references and passes the exact lines to `EnrichedTopicSink`.
-The active claim settles after Kafka acknowledges the batch. Follow the
+The active claim settles after Kafka acknowledges the batch. `PublicationGate`
+stops reading a raw partition when `PublicationBacklog` finds [too many stored
+events waiting](PUBLICATION.md#how-much-may-wait). Follow the
 [canonical event contract](DATABASE.md#canonical-event-upgrade) to compare
 inputs and the [publication guide](PUBLICATION.md) to inspect recovery.
 
@@ -127,14 +130,15 @@ the original evidence reference. History retains the rule name and configured ch
 even after rule deletion. A match during the cooldown can be `SUPPRESSED`.
 
 [AlertDispatcher](../services/alerting-service/src/main/java/com/auditflow/alerting/delivery/AlertDispatcher.java)
-leases pending alerts from the database. It records which channels succeeded
-and retries outstanding deliveries. Each attempt requires a current
+leases pending alerts from the database, one for each customer at a time in all instances.
+Customers whose receiver is slow [share half of the workers](DELIVERY.md#fairness-between-customers).
+It records which channels succeeded and retries outstanding deliveries. Each attempt requires a current
 [customer destination approval](DELIVERY.md). A crash between an external send and
 settlement can send the same message twice. Inspect `delivery`,
-`notified_channels` and `delivered_at` in `alert_history` when investigating a
+`notified_channels`, `failures` and `delivered_at` in `alert_history` when investigating a
 missed notification.
 
-Read `RuleBookTest`, `AlertOutboxTest`, `AlertDispatcherTest`,
+Read `RuleBookTest`, `AlertOutboxTest`, `AlertDispatcherTest`, `FairDeliveryTest`,
 `DestinationsTest` and `AlertingEndToEndTest`.
 
 ## 4. Read a customer's data
@@ -162,7 +166,7 @@ Add a new migration for any change to an applied version.
 | Why was that alert raised? | `AlertHistoryRepository` joins the source event by tenant, event ID, evidence key and digest. Alerts can outlive purged events. |
 | Did the rule change? | `AlertRuleRepository` writes the change and the access entry in one transaction. `RuleDryRun` limits evaluation and returns a completeness flag. |
 | How busy was this period? | `StatsRepository` combines alerts and `EventCounts`. V3 triggers maintain hourly and daily counters. Partial buckets use actual events. |
-| Which events support this report? | `reports/EvidenceReports` reads one database snapshot and streams text or CSV through a cursor. A download whose lines disagree with its totals breaks off. `HeavyWork` bounds concurrent downloads and dry runs, and separately report summaries, statistics and searches that no index serves. |
+| Which events support this report? | `reports/EvidenceReports` reads one database snapshot and streams text or CSV through a cursor. A download whose lines disagree with its totals breaks off. So does one that takes too long. `HeavyWork` bounds concurrent downloads and dry runs of all gateways together, and separately report summaries, statistics and searches that no index serves. |
 | Was the period fully collected? | `reports/Coverage` assesses the coverage ledger in the same snapshot. |
 | What can support staff see? | `OperatorController` and `OperatorRepository` show cross-tenant totals. `AccessLogController` lists actions for one customer. |
 
@@ -298,5 +302,5 @@ told with what is stored after each one.
 For a larger test, [run the isolated workload](../docker/stress/README.md).
 Follow one shared ID such as `evt-0` through each customer. Compare the
 customer-specific user, resource, evidence key and alert. A successful
-intake receipt can precede the corresponding dashboard count by minutes.
+intake receipt precedes the corresponding dashboard count. [Supported load](CAPACITY.md) says by how much at the agreed load.
 Check consumer lag and reconcile the stored data after both consumers drain.

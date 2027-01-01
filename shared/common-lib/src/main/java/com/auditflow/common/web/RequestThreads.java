@@ -109,8 +109,10 @@ public final class RequestThreads extends ValveBase {
     public void invoke(Request request, Response response) throws IOException, ServletException {
         request.setAttribute(THREADS, this);
         try {
-            // Decoded and normalized, so no other spelling gets past this
-            if (request.getDecodedRequestURI().startsWith(withoutBody) && !isRead(request)) {
+            // Decoded and normalized, so no other spelling gets past this. Without a path Tomcat has answered 503
+            // already, because it began to stop while the request arrived
+            String path = request.getDecodedRequestURI();
+            if (path != null && path.startsWith(withoutBody) && !isRead(request)) {
                 // Actuator reads the body of every request, and nobody counts the thread of a health probe
                 response.setStatus(400);
             } else {

@@ -3,6 +3,7 @@ package com.auditflow.gateway.data;
 import com.auditflow.common.json.AuditJson;
 import com.auditflow.gateway.api.AuditLogRow;
 import com.auditflow.gateway.api.EventContext;
+import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 import tools.jackson.core.type.TypeReference;
@@ -82,34 +83,32 @@ public class AuditLogRepository {
      *                  not there (any more) has nothing after it.
      */
     public List<AuditLogRow> find(String customerId, AuditLogFilter filter, String olderThan, int limit) {
-        return filter.indexed() ? list(customerId, filter, olderThan, limit)
-                : heavy.lookUp(customerId, () -> list(customerId, filter, olderThan, limit));
+        return filter.indexed() ? tenant.read(customerId, jdbc -> list(jdbc, customerId, filter, olderThan, limit))
+                : heavy.lookUp(customerId, place -> tenant.read(customerId, place, jdbc -> list(jdbc, customerId, filter, olderThan, limit)));
     }
 
-    private List<AuditLogRow> list(String customerId, AuditLogFilter filter, String olderThan, int limit) {
-        return tenant.read(customerId, jdbc -> {
-            Query query = new Query("SELECT " + ROW_COLUMNS + " FROM audit_events WHERE customer_id = ?", customerId)
-                    .and("event_type = ?", filter.eventType())
-                    .and("risk_level = ?", filter.riskLevel())
-                    .and("user_id = ?", filter.userId())
-                    .and("anomalous = ?", filter.anomalous())
-                    .and("occurred_at >= ?", filter.from());
-            if (filter.q() != null) {
-                query.add(" AND (resource ILIKE ? OR action ILIKE ?)", containing(filter.q()), containing(filter.q()));
+    private static List<AuditLogRow> list(JdbcOperations jdbc, String customerId, AuditLogFilter filter, String olderThan, int limit) {
+        Query query = new Query("SELECT " + ROW_COLUMNS + " FROM audit_events WHERE customer_id = ?", customerId)
+                .and("event_type = ?", filter.eventType())
+                .and("risk_level = ?", filter.riskLevel())
+                .and("user_id = ?", filter.userId())
+                .and("anomalous = ?", filter.anomalous())
+                .and("occurred_at >= ?", filter.from());
+        if (filter.q() != null) {
+            query.add(" AND (resource ILIKE ? OR action ILIKE ?)", containing(filter.q()), containing(filter.q()));
+        }
+        if (olderThan == null) {
+            query.and("occurred_at < ?", filter.to());
+        } else {
+            List<Instant> at = jdbc.query("SELECT occurred_at FROM audit_events WHERE customer_id = ? AND event_id = ?",
+                    (rs, i) -> rs.getTimestamp(1).toInstant(), customerId, olderThan);
+            if (at.isEmpty()) {
+                return List.of();
             }
-            if (olderThan == null) {
-                query.and("occurred_at < ?", filter.to());
-            } else {
-                List<Instant> at = jdbc.query("SELECT occurred_at FROM audit_events WHERE customer_id = ? AND event_id = ?",
-                        (rs, i) -> rs.getTimestamp(1).toInstant(), customerId, olderThan);
-                if (at.isEmpty()) {
-                    return List.of();
-                }
-                query.olderThan("occurred_at", at.get(0), "event_id", olderThan, filter.to());
-            }
-            query.add(" ORDER BY occurred_at DESC, event_id DESC LIMIT ?", limit);
-            return filter.indexed() ? query.page(jdbc, ROW) : query.list(jdbc, ROW);
-        });
+            query.olderThan("occurred_at", at.get(0), "event_id", olderThan, filter.to());
+        }
+        query.add(" ORDER BY occurred_at DESC, event_id DESC LIMIT ?", limit);
+        return query.page(jdbc, ROW);
     }
 
     public Optional<RecordedEvent> findOne(String customerId, String eventId) {

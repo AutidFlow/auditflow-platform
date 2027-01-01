@@ -242,38 +242,76 @@ needs. Readers receive no signing key and have no evidence volume mounted.
 
 Monitor consumer lag, dead-letter arrivals, conflicting event IDs, pending publications,
 oldest unsettled publication age, pending
-notifications and failed deliveries. Quotas and concurrency limits apply per
-instance. Size the total database connection budget across replicas. In each
-gateway a customer gets one download, one dry run and two look-ups at a time.
+notifications, [the age of the oldest one that waits](DELIVERY.md#are-alerts-late) and failed deliveries. These limits hold for all instances of a service together: a customer's event rate
+and the room for waiting events [in intake](#limits-that-copies-of-intake-share), the stored events that
+[wait for publication](PUBLICATION.md#how-much-may-wait), and [one alert on its way](DELIVERY.md#fairness-between-customers)
+for each customer, and what is expensive to read in the gateway. Other quotas and concurrency limits apply per instance.
+All pools together have to fit into [what the database accepts](DATABASE.md#connections).
+
+On all gateways together a customer gets one download, one dry run and two look-ups at a time.
 Look-ups are report summaries, the dashboard's statistics, and lists of events or
 alerts with a filter that no index serves: text, type, risk, anomaly or delivery.
 Lists of events by person and period, of alerts by rule and period, and of access records have no such limit.
 An index has them in the order of the list, down to the ID, so a page reads a few hundred rows
 even if all events of a customer have the same time. All customers together get
-`audit.database.heavy-requests` (4) of the first two and
+`audit.database.heavy-requests` (3) of the first two and
 `audit.database.look-ups` (4) of the others. The gateway does not start unless
-both together are fewer than `AUDIT_DATABASE_POOL` (10). A customer can replace or delete
-one rule at a time, because that can wait until alerting has recorded a batch. **Rule changes have no limit for all
-customers together.** As many customers as the pool has connections can hold all of them until alerting is done
-or the statement times out, and the others wait. Beyond a limit a request
+both together are fewer than `AUDIT_DATABASE_POOL` (10). With fewer than three `heavy-requests` one
+customer can take them all, with a download and a dry run. More of them can delay intake if the database has
+[little memory](DATABASE.md#memory).
+
+A list that needs one of the look-ups is read in the order of the index too, and ends when its page is full. If hardly anything matches,
+it reads the whole period, until the time limit of a statement.
+
+The transaction that does the work claims a place in the database first, with advisory locks. It never waits for one.
+**If a gateway dies, its places are free** when its transactions end. That takes about a second if the process is gone, and
+at most 40 seconds if the whole machine is, or if it stands still: 10 for a statement and 30 without a new one. If the places cannot be
+counted, large requests get 503 and all others go on.
+
+A change of a rule can wait until alerting has recorded a batch, up to the 10 seconds of a statement. It keeps a connection
+for that time. So **each gateway** lets one change per customer and two of all customers wait like that, which is half of its look-ups.
+They take the places of look-ups there, so the other half and three more connections are always left for reads. The next change waits
+up to a second for its turn, without a connection. Alerting that [stands still](DATABASE.md#a-copy-that-stands-still) while
+it records can keep a rule for longer than those 10 seconds, but not for more than 15. The change then fails and can be repeated. Every gateway counts these for itself, because they
+can only use up its own pool.
+
+**A download ends after 10 minutes** (`audit.database.report-timeout`), however slowly it is read, and after 20 seconds in which
+its reader takes nothing. The gateway then cuts the connection without the end of the answer. The browser
+reports a failed download, and the console saves nothing. The connection to the database and the place are
+free at that moment, also if the reader still has the last part of the answer to fetch. The
+access log keeps the entry, because part of the report has left.
+
+Beyond a limit a request
 gets 429, and the console asks once more after two seconds. The answer is the same
 whether the customer's own limit was reached or the one for all. Only the metric
-`auditflow.gateway.refused` tells them apart, with the tag `limit`. Because the
+`auditflow.gateway.refused` tells them apart, with the tag `limit`: `customer`, `shared`, or `unavailable` if
+the places could not be counted. The last one needs an alarm. The gateway does not export its metrics to
+CloudWatch yet, unlike the three other services, so add an export first. Because the
 limits are fixed, a customer can still draw conclusions from its own 429s. If it has
 nothing under way, others fill all the room at that moment. With the default limits
 they are at least two. If it does have something under way, it can also work out
-roughly how many requests the others have. And it knows whether those are look-ups, or
+roughly how many requests the others have, on all gateways. And it knows whether those are look-ups, or
 downloads and dry runs. It cannot tell who the others are or what they ask for. Never
 infer complete delivery from a green liveness probe. Create alarms for
 `auditflow.enrichment.unattributed`, `auditflow.alerting.unattributed`,
-`auditflow.enrichment.disputed`, `auditflow.enrichment.topic.replaced` and
-`auditflow.enrichment.log.lost`. Each one means that somebody has to act:
+`auditflow.enrichment.disputed`, `auditflow.enrichment.topic.replaced`,
+`auditflow.enrichment.log.lost` and
+`auditflow.enrichment.publication.unverified`. Each one means that somebody has to act:
 on [a damaged or disputed record](RECOVERY.md#damaged-records),
-[a replaced topic](PUBLICATION.md#a-recreated-raw-topic) or
-[a lost log](PUBLICATION.md#a-raw-topic-that-lost-its-log).
+[a replaced topic](PUBLICATION.md#a-recreated-raw-topic),
+[a lost log](PUBLICATION.md#a-raw-topic-that-lost-its-log) or
+[a batch that failed its check](PUBLICATION.md#a-batch-that-fails-its-check).
+While the last one is above zero, `auditflow.enrichment.publication.blocked` and `blocked.oldest` show what waits behind such a batch.
+Create one for `auditflow.enrichment.publication.held` too, because the consumer lag
+does not show a partition that [waits for publication](PUBLICATION.md#how-much-may-wait), and one for a high
+`auditflow.alerting.oldest`, which shows [alerts that are late](DELIVERY.md#are-alerts-late).
 
 Customers share raw partitions, so a backlog from one of them can delay the
-events of another. A customer whose events wait sees them as not stored yet in
+events of another. That includes a customer with [too many stored events that wait for
+publication](PUBLICATION.md#how-much-may-wait): its partition is not read any further. A customer whose stored evidence
+[failed its check](PUBLICATION.md#a-batch-that-fails-its-check) has much more room, but not without end. Customers
+on other partitions are not affected, and one customer can take at most a fifth of
+the room for waiting events by default. A customer whose events wait sees them as not stored yet in
 a report. That says something about the customer's own data only. The time
 through which the deployment has stored everything is closed to customers.
 
@@ -339,6 +377,8 @@ starts alerting first and verifies both consumer groups before ingestion.
 
 ### Manage a growing queue
 
+[Supported load](CAPACITY.md) has the load that was measured, its limits and the settings that it needs.
+
 Base Compose runs six enrichment workers, one per partition. The service default
 outside Compose remains two workers per instance. Each worker needs space
 for a batch, an evidence write and a database connection. Count all replicas
@@ -358,12 +398,16 @@ ones. Plan a controlled cutover with intake paused, consumers drained
 and offsets, evidence, rule ownership and alert counts reconciled first.
 Keep the original topics available for recovery.
 
-In this overlay the per-customer sustained rate is 6,000 events/s per
-ingestion instance, with a 20,000-event burst. The normal setting is
+Enrichment also [limits the stored events that wait for
+publication](PUBLICATION.md#how-much-may-wait). At a limit it stops reading a raw partition. The
+backlog then grows there, and the feedback loop below refuses new batches.
+Without that loop only the retention of the raw topic ends its growth.
+
+In this overlay the per-customer sustained rate is 6,000 events/s, with a
+20,000-event burst. The normal setting is
 2,000/s. For the overlay only, the sampler waits 100 ms between checks
 and allows 2,000 outstanding records per partition. Both configurations
-target 48,000 records in aggregate. This is a feedback target, not a
-guarantee for deployments with several ingestion replicas.
+allow 48,000 records in aggregate, whatever the number of ingestion replicas.
 
 Compose sets `AUDIT_INGESTION_BACKLOG_ENABLED=true`. Elsewhere the feedback
 loop is opt-in. Verify that the ingestion identity can read topic metadata,
@@ -377,9 +421,62 @@ new commit cannot appear to be past the end of a stale snapshot.
 `audit.ingestion.backlog.max-per-partition` defaults to 8,000 records and
 must cover a full 500-event batch. Once capacity runs out, batches wait up
 to two seconds in arrival order. Each customer can have one batch waiting.
-Queue limits also reserve request memory for unrelated work. Reservations
-are local to each ingestion process. In-flight sends and other replicas
-can make the measured lag exceed the target.
+Queue limits also reserve request memory for unrelated work.
+
+#### Limits that copies of intake share
+
+Copies count two things together, in the database that every request needs anyway. So a
+further copy adds capacity and no allowance.
+
+- **The event rate of a customer**, `audit.ingestion.tenant-rate-limit`. Only admitted events are charged.
+- **The room for waiting events in a partition**, with one queue for all copies. Lag in Kafka is the same for every
+  copy. What a reading of it can miss is what copies were sending meanwhile, so each batch claims its
+  room first. The claim counts until a reading that began after the batch was sent.
+
+This costs each event request one more statement. A batch that has to wait asks again after every reading.
+The tables are unlogged, so it does not wait for the disk.
+
+- **If the copies cannot count together, nothing gets in.** Without an answer of the database the source gets 503, and without
+  a reading from the last ten seconds 429.
+- **A copy that starts** has the same limits as the others at once. Until its first reading it refuses events.
+- **A copy that stops** finishes its requests and gives back what it claimed.
+- **A copy that is killed** renews its claims no more. The room it had claimed is free three seconds later at
+  most, once Kafka has been read again. Until then the rest of the room stays open. A batch that waited there loses its place within a second.
+- **A limit can be exceeded in three cases.** A copy that stands still for more than three seconds, or cannot reach the
+  database for that long, can still send what it had claimed. Events of a request that Kafka did not acknowledge in time
+  can arrive later. And if PostgreSQL crashes or fails over, the counts are lost: each customer has its whole burst
+  once more, and batches on their way are not counted.
+- **How exact this is.** Apart from these three cases no number of copies admits more than the limits. At the same offered load, and
+  while events are stored as fast, two or three copies admit between 90% and 110% of what one copy admits. A copy more can therefore cost
+  or gain a little within the limits, because the readings and the waiting batches meet at other moments. `IntakeCopiesTest` checks both.
+- While copies of a release before V21 still run, each of them counts for itself. Stop them before you rely on the limits.
+- The synthetic `local` profile has no database and counts in its own process. Run one copy there.
+
+The other limits of intake stay with each copy. They protect its own memory, threads and connections, and another
+copy brings its own: `InFlight`, `RequestThreads`, the length of the queue, requests per address and
+coverage claims per source. One customer or address can use its part of each copy, and the others keep theirs in each.
+
+**Set the rate for your largest customer.** The defaults stay at 2,000 events/s and a burst of 20,000. They refuse a customer
+who sends 4,000/s for 30 seconds after about ten seconds. The rate and the burst together must cover it:
+`events-per-second: 3000` and `burst: 60000` admit 2,000/s without end and 4,000/s for a minute.
+The [supported load](CAPACITY.md#what-this-load-needs) was measured with these two values.
+The setting holds for every customer. Raise it only as far as [the partitions](#partitions) store events.
+
+**Why was a request refused?** The metric `auditflow.ingestion.refused` counts the events by the limit, without a customer.
+
+| `limit` | Meaning | Answer |
+| --- | --- | --- |
+| `customer_rate` | The customer sent more than one may. The log names it. | 429 |
+| `partition_room` | Too many events wait in the partition, or a batch of this customer waits already. The log names the customer. If enrichment does not read the partition because of [what waits for publication](PUBLICATION.md#how-much-may-wait), its gauge `auditflow.enrichment.publication.held` is above zero. | 429 |
+| `no_measurement` | No reading of the lag for ten seconds. Check Kafka, the group name and permissions. | 429 |
+| `no_coordination` | The database did not count the request. | 503 |
+| `customer_in_flight`, `in_flight` | `InFlight` of this copy is full, for the customer or for all | 503 |
+| `threads` | `RequestThreads` of this copy is full | 503 |
+
+The source reads the same words for each 429 and is not told which limit it was. It can still draw conclusions. A 429 for its own rate comes
+at once, and one for room usually after two seconds. A customer who knows that it sent less than its rate, and has no other
+batch waiting, learns that the platform is busy, but not with whom or how much waits. `Retry-After` is one second for all of them.
+Only with a rate below 500 events/s can it be longer, and then it tells a customer when its own allowance is back.
 
 A body has 20 seconds to arrive (`audit.ingestion.body-timeout`), and ten
 between two pieces of it. An event request that takes longer gets 503. The
@@ -432,7 +529,8 @@ What else can wait in a thread:
   sources can only fill the share of their customer. Of the two database connections
   for claims a customer uses one at a time. Its other claims wait up to two seconds and then get 503.
 - A small answer never waits. The connection holds all that it can ask for in one go.
-- Reports, summaries and dry runs have stricter limits of their own, `audit.database.heavy-requests`.
+- Reports, summaries and dry runs have [stricter limits of their own](#verification-and-incident-response). A
+  download that has run out of time holds only its thread until its last part is sent or 20 seconds pass without progress.
 
 `SlowClientsTest` and `AcceptedLedgerTest` hold these threads through the real services.
 
@@ -444,7 +542,7 @@ enough while the identity provider does not answer.
 
 If no sample is available, or the last one is over ten seconds old, intake
 returns 429 for otherwise valid events. Check broker connectivity, group
-name and permissions. Clients must keep the same event IDs and timestamps
+name, permissions and the database. Clients must keep the same event IDs and timestamps
 and retry with jitter after the indicated delay. Monitor 429s, client retry
 age, event visibility, consumer lag and dead-letter counts together. A
 smaller Kafka backlog can mean a larger queue at the source.

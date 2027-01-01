@@ -1,0 +1,53 @@
+# For measured runs with DELIVERY=1, on top of measured.yml. Alerts go to one
+# receiver on the internal network, over TLS and with the usual approvals.
+services:
+  loader:
+    environment: &delivery
+      TENANTS: ${TENANTS:-16}
+      DELIVERY: ${DELIVERY:-}
+      DELIVERY_LIMIT_MS: ${DELIVERY_LIMIT_MS:-}
+      COOLDOWN_SECONDS: ${COOLDOWN_SECONDS:-}
+      RECEIVERS: ${RECEIVERS:-}
+      RECEIVER_SLOW_MS: ${RECEIVER_SLOW_MS:-}
+      RECEIVER_RETRY_AFTER_SECONDS: ${RECEIVER_RETRY_AFTER_SECONDS:-}
+
+  tls-setup:
+    extends: {file: docker/security/compose.yml, service: tls-setup}
+
+  receivers:
+    build: ./docker/stress
+    user: node
+    command: ["node", "receiver.mjs"]
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 256m
+    environment: *delivery
+    volumes: [keys:/keys:ro]
+    healthcheck:
+      test: ["CMD", "node", "receiver.mjs", "check"]
+      interval: 30s
+      start_period: 20s
+      start_interval: 1s
+
+  alerting-service:
+    volumes: [tls:/tls:ro]
+    environment:
+      JAVA_TOOL_OPTIONS: "-Djavax.net.ssl.trustStore=/tls/trust.p12 -Djavax.net.ssl.trustStorePassword=disposable"
+      AUDIT_CONSOLE_URL: https://console.example.invalid
+      ALERT_SLACK_WEBHOOKS: ${SLACK_WEBHOOKS:-}
+      ALERT_EMAILS: ${EMAIL_RECIPIENTS:-}
+      ALERT_EMAIL_FROM: sender@example.invalid
+      # No e-mail address is approved. If one is used all the same, the receiver sees it.
+      AWS_ENDPOINT_URL: http://receivers:8085
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_EC2_METADATA_DISABLED: "true"
+      AUDIT_ALERTING_COOLDOWN: ${COOLDOWN_SECONDS:-0}s
+
+volumes:
+  keys:
+  tls:

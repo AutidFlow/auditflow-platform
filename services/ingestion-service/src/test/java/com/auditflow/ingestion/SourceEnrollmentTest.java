@@ -111,7 +111,7 @@ class SourceEnrollmentTest {
     }
 
     private static ConfigurableApplicationContext replica() {
-        return replica("--audit.ingestion.tenant-rate-limit.burst=5",
+        return replica("--audit.ingestion.tenant-rate-limit.burst=10",
                 "--audit.ingestion.tenant-rate-limit.events-per-second=0.001");
     }
 
@@ -169,8 +169,10 @@ class SourceEnrollmentTest {
                 firstDecision(ports.indexOf(port), "rotation", rotated,
                         new HttpSource(port, replacement).post(EVENTS, good).statusCode(), 202);
                 assertThat(new HttpSource(port, old).post(EVENTS, good).statusCode()).isEqualTo(202);
-                // Both credentials spend the same allowance. One event remains, too few for two.
-                assertThat(new HttpSource(port, old).post(EVENTS + "/batch", "[" + good + "," + renewed + "]")
+            }
+            for (int port : ports) {
+                // Both credentials and both replicas spend the same allowance. Two events remain, too few for three.
+                assertThat(new HttpSource(port, old).post(EVENTS + "/batch", "[" + good + "," + renewed + "," + good + "]")
                         .statusCode()).isEqualTo(429);
             }
             assertThat(sql.executeUpdate("""
@@ -183,6 +185,8 @@ class SourceEnrollmentTest {
                         new HttpSource(port, old).post(EVENTS, good).statusCode(), 401);
                 firstDecision(ports.indexOf(port), "replacement", withdrawn,
                         new HttpSource(port, replacement).post(EVENTS, renewed).statusCode(), 202);
+            }
+            for (int port : ports) {
                 assertThat(new HttpSource(port, replacement).post(EVENTS, good).statusCode()).isEqualTo(429);
                 assertThat(new HttpSource(port, beta).post(EVENTS, independent).statusCode()).isEqualTo(202);
             }

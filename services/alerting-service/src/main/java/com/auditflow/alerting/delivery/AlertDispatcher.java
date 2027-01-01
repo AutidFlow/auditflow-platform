@@ -2,6 +2,7 @@ package com.auditflow.alerting.delivery;
 
 import com.auditflow.alerting.recording.Alert;
 import com.auditflow.alerting.recording.AlertOutbox;
+import com.auditflow.alerting.recording.AlertOutbox.Attempt;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
@@ -26,16 +27,24 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Tells people about the alerts in the {@link AlertOutbox}. One thread
  * claims what is due, as much as there are idle workers for, and a worker
  * sends each alert to the channels it still owes and settles it.
  *
- * <p>A customer has one alert on its way at a time. Slack takes about one
- * message a second per webhook anyway, and a customer with a thousand
- * alerts, or a Slack that takes five seconds to say nothing, then occupies
- * one worker and leaves the others to everybody else.
+ * <p>A customer has one alert on its way at a time, whichever replica sends
+ * it. Slack takes about one message a second per webhook anyway, and a
+ * customer with a thousand alerts then occupies one worker.
+ *
+ * <p>A receiver that hangs occupies its worker for five seconds. After that its
+ * customer counts as slow, and all slow customers together get at most
+ * {@linkplain DeliverySettings#slowWorkers half} of the workers. A single worker
+ * gives them half of its time: after each of their attempts it is free for the
+ * others for as long as that took. The first quick answer ends that. Only the
+ * time matters: a receiver that refuses at once is in nobody's way. A late answer
+ * counts as slow too, but those customers take turns with all that hang.
  */
 @Component
 class AlertDispatcher implements SmartLifecycle {
@@ -46,9 +55,14 @@ class AlertDispatcher implements SmartLifecycle {
     static final String NOTIFICATIONS = "auditflow.alerting.notifications";
     /** Alerts that are waiting to be sent, or to be tried again. */
     static final String PENDING = "auditflow.alerting.pending";
+    /** The age of the oldest of them, without those whose next attempt is planned for later. */
+    static final String OLDEST = "auditflow.alerting.oldest";
 
     /** At shutdown, for what is on its way: longer than the slowest answers, well within the 30 seconds ECS gives. */
     private static final Duration PATIENCE = Duration.ofSeconds(20);
+
+    /** An attempt that takes longer than this makes its customer a slow one. Slack usually needs a fraction of it. */
+    private static final Duration SLOW = Duration.ofSeconds(1);
 
     private static final int REFUSALS_REMEMBERED = 10_000;
 
@@ -59,9 +73,9 @@ class AlertDispatcher implements SmartLifecycle {
     private final URI consoleOrigin;
     private final MeterRegistry registry;
 
-    /** Customers not to claim for: an alert of theirs is on its way, or Slack has asked us to wait. */
-    private final Set<String> busy = ConcurrentHashMap.newKeySet();
     private final Semaphore idleWorkers;
+    /** Those of the workers that customers with a slow receiver may use. */
+    private final Semaphore idleSlowWorkers;
     /** A permit is a reason to look for alerts right away. */
     private final Semaphore wake = new Semaphore(0);
 
@@ -91,9 +105,14 @@ class AlertDispatcher implements SmartLifecycle {
         this.consoleOrigin = consoleOrigin;
         this.registry = registry;
         this.idleWorkers = new Semaphore(settings.workers());
+        this.idleSlowWorkers = new Semaphore(settings.slowWorkers());
         outbox.whenRecorded(wake::release);
         Gauge.builder(PENDING, outbox, AlertOutbox::pending)
                 .description("Alerts waiting to be sent, or to be tried again")
+                .register(registry);
+        Gauge.builder(OLDEST, outbox, AlertOutbox::oldest)
+                .description("Age of the oldest alert that waits, without those whose next attempt is planned for later")
+                .baseUnit("seconds")
                 .register(registry);
     }
 
@@ -127,7 +146,10 @@ class AlertDispatcher implements SmartLifecycle {
             // a reason to look again.
             wake.drainPermits();
             try {
-                outbox.claim(idleWorkers.availablePermits(), settings.lease(), busy).forEach(this::handOver);
+                int idle = idleWorkers.availablePermits();
+                if (idle > 0) {
+                    outbox.claim(idle, idleSlowWorkers.availablePermits(), settings.lease()).forEach(this::handOver);
+                }
             } catch (RuntimeException e) {
                 log.warn("Could not look for alerts to send, trying again in {}: {}", settings.pollInterval(), cause(e));
             }
@@ -141,10 +163,13 @@ class AlertDispatcher implements SmartLifecycle {
     }
 
     private void handOver(Alert alert) {
-        busy.add(alert.customerId());
         // never waits: no more are claimed than there are idle workers
         idleWorkers.acquireUninterruptibly();
+        if (alert.slow()) {
+            idleSlowWorkers.acquireUninterruptibly();
+        }
         workers.execute(() -> {
+            long began = System.nanoTime();
             Duration pause = Duration.ZERO;
             try {
                 pause = deliver(alert);
@@ -153,20 +178,26 @@ class AlertDispatcher implements SmartLifecycle {
                 // the alert is sent again: twice is better than never.
                 log.warn("Could not settle alert {}: {}", alert.alertId(), cause(e));
             } finally {
+                if (alert.slow() && settings.workers() == 1) {
+                    after(Duration.ofNanos(System.nanoTime() - began), () -> {
+                        idleSlowWorkers.release();
+                        wake.release();
+                    });
+                } else if (alert.slow()) {
+                    idleSlowWorkers.release();
+                }
                 idleWorkers.release();
-                nextAlertOf(alert.customerId(), pause);
+                wake.release();
+                if (!pause.isZero()) {
+                    // The database keeps the pause. Without this we would only look at the next poll.
+                    after(pause, wake::release);
+                }
             }
         });
     }
 
-    private void nextAlertOf(String customerId, Duration pause) {
-        if (pause.isZero()) {
-            busy.remove(customerId);
-        } else {
-            CompletableFuture.delayedExecutor(pause.toMillis(), TimeUnit.MILLISECONDS)
-                    .execute(() -> nextAlertOf(customerId, Duration.ZERO));
-        }
-        wake.release();
+    private static void after(Duration wait, Runnable action) {
+        CompletableFuture.delayedExecutor(wait.toMillis(), TimeUnit.MILLISECONDS).execute(action);
     }
 
     /** @return how long the customer's other alerts have to wait */
@@ -175,19 +206,29 @@ class AlertDispatcher implements SmartLifecycle {
         List<String> notified = new ArrayList<>();
         Duration retryIn = null;
         Duration pause = Duration.ZERO;
+        String failure = null;
+        AtomicLong waited = new AtomicLong();
+        boolean hanging = false;
         for (String channel : owed) {
             String refusal = alert.alertId() + " " + channel;
             if (refusals.contains(refusal)) {
                 continue;
             }
+            long waitedBefore = waited.get();
             var attempt = outbox.whileClaimed(alert, () -> {
+                long began = System.nanoTime();
                 Outcome result = send(alert, channel);
+                waited.addAndGet(System.nanoTime() - began);
                 if (result.result() == Outcome.Result.SENT) {
                     notified.add(channel);
                     // Commit success now. Renew from completion if another channel is outstanding.
-                    if (!outbox.settle(alert, notified, settings.lease())) {
+                    if (notified.size() < owed.size()) {
+                        outbox.checkpoint(alert, notified, settings.lease());
+                    } else if (!outbox.settle(alert, notified, null, new Attempt(null, Duration.ZERO, slow(waited.get()), false))) {
                         throw new IllegalStateException("Could not record channel delivery");
                     }
+                } else if (!result.notBefore().isZero()) {
+                    outbox.pause(alert, result.notBefore());
                 }
                 return result;
             });
@@ -195,11 +236,16 @@ class AlertDispatcher implements SmartLifecycle {
                 return pause;
             }
             Outcome outcome = attempt.get();
+            hanging |= !outcome.answered() && slow(waited.get() - waitedBefore);
             pause = longer(pause, outcome.notBefore());
             if (outcome.result() == Outcome.Result.SENT) {
                 log.info("Alert {}: {} of customer {} told", alert.alertId(), channel, alert.customerId());
                 count(channel, "sent");
-            } else if (outcome.result() == Outcome.Result.RETRY && alert.attempt() < settings.maxAttempts()) {
+                continue;
+            }
+            String reason = channel + ": " + outcome.reason();
+            failure = failure == null ? reason : failure + ", " + reason;
+            if (outcome.result() == Outcome.Result.RETRY && alert.attempt() < settings.maxAttempts()) {
                 retryIn = longer(settings.backOff(alert.attempt()), pause);
                 log.warn("Alert {}: {} of customer {} not told at attempt {}, next one in {}: {}",
                         alert.alertId(), channel, alert.customerId(), alert.attempt(), retryIn, outcome.reason());
@@ -211,7 +257,7 @@ class AlertDispatcher implements SmartLifecycle {
         }
         // A complete set was settled in the last successful channel transaction.
         if (notified.isEmpty() || notified.size() < owed.size()) {
-            outbox.settle(alert, notified, retryIn);
+            outbox.settle(alert, notified, retryIn, new Attempt(failure, pause, slow(waited.get()), hanging));
         }
         return pause;
     }
@@ -244,6 +290,10 @@ class AlertDispatcher implements SmartLifecycle {
         // a channel that does not exist is whatever somebody typed into a rule
         registry.counter(NOTIFICATIONS, "channel", notifiers.containsKey(channel) ? channel : "unknown",
                 "result", result).increment();
+    }
+
+    private static boolean slow(long nanoseconds) {
+        return nanoseconds > SLOW.toNanos();
     }
 
     /** Without the wrapper, which quotes the whole statement. */

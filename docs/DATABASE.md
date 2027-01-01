@@ -20,7 +20,7 @@
    neither cleans nor baselines existing databases. Stop on a checksum
    mismatch, an unversioned schema or any failed migration. Never edit an
    applied version.
-4. Verify the complete migration history through V19 or later. Check counts
+4. Verify the complete migration history through V22 or later. Check counts
    by customer, historical alert ownership and snapshots, stored evidence
    references, prior access receipts and rule history. A pre-enrollment
    event has no asserted source. Preserve that fact. V13 invalidates prior
@@ -40,7 +40,7 @@
    delivery approvals. Keep TLS verification enabled outside disposable
    local tests. Use the public schema and a separate trusted database
    for each environment. The services check their fixed runtime capability,
-   active schema and successful migration history through V19 on each new
+   active schema and successful migration history through V22 on each new
    physical connection and force a first connection before readiness.
    This includes ingestion's private enrollment pool. Only the owner can
    read the migration history. The runtime check returns no migration data.
@@ -55,10 +55,10 @@
 | Capability | Runtime authority |
 | --- | --- |
 | `auditflow_gateway` | Membership check, scoped tenant transactions, platform summaries and support receipts |
-| `auditflow_ingestion` | Resolve a presented source credential. For the source it proves, read and extend coverage and record what was accepted |
+| `auditflow_ingestion` | Resolve a presented source credential. For the source it proves, read and extend coverage and record what was accepted. Count events against the limits that all copies share |
 | `auditflow_enrichment` | Append events, upload receipts and discrepancy references, check exact uploads, manage pending publications, record processing progress, attribute damaged records to whoever they were accepted from, note for everybody what nobody can assign, settle accepted events or mark them lost, record set-aside events and run retention batches |
 | `auditflow_reconciliation` | Separately provisioned, read-only, customer-scoped references, publication receipts, coverage and set-aside records |
-| `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, record set-aside events, read limited event fields |
+| `auditflow_alerting` | Read rules and approved routing fingerprints, lock rules, record and settle alerts, take the turns of customers, record set-aside events, read limited event fields |
 | `auditflow_guest` | Isolated synthetic snapshot only, pinned customer, no platform functions or rule changes |
 
 The gateway enters `auditflow_tenant` for the lifetime of a customer
@@ -269,9 +269,159 @@ their own source IDs, kinds and enrollment dates. If the provisioning login
 does not own that table, give it a policy of its own before the upgrade
 reopens provisioning. Without one it sees no sources and cannot enroll any.
 
-Include these tables in backups with the events they describe. Never restore
+Include the tables of V19 in backups with the events they describe. Never restore
 them separately. A newer position would hide events that the older copy lost.
 A dump contains no roles. Follow [the restore runbook](RECOVERY.md#5-database-lost-restore-from-a-backup).
+
+## Bounded publication
+
+V20 adds `event_publications.refused_at`, the time at which the check of a batch
+[failed first](PUBLICATION.md#a-batch-that-fails-its-check). It is null in every existing row. The trigger
+now lets the holder of a claim extend its lease by at most a minute, and set that mark once. It
+still refuses every other change, and no login can take the mark away or change it later.
+Enrichment sets it, and the reconciliation role can read it. V20 also adds `event_count`, so that the events that
+wait can be counted without reading their IDs. It is null in rows from before. The migration
+builds one small index and locks `event_publications` for that long. It reads the whole
+table, so allow for its size. Enrichment of the release before works with V20, but it neither
+limits what waits nor marks a batch.
+
+## Shared intake limits
+
+V21 adds what [all copies of intake count together](SECURITY.md#limits-that-copies-of-intake-share). It creates
+new tables only and locks no existing one. All three are unlogged: they are empty after a crash of the
+database and on a replica that takes over, and need no backup. No runtime login can read them.
+
+- `intake_rates` has one row for each customer, with what was left of its allowance at that time.
+- `intake_claims` has the events that copies are sending, or have just sent, by partition. Rows go away
+  about ten seconds after they were sent, with the next claim for the partition.
+- `intake_waiting` has the batches that wait for room.
+
+`claim_intake` takes all events of a request or none, one request of a partition at a time. A lock that takes
+longer than a second ends it, and then the request is refused.
+`renew_intake_claims` is the sign of life of a copy.
+
+## Alert turns
+
+V22 adds `alert_turns`, which lets the instances of the alerting service
+[take turns between customers](DELIVERY.md#fairness-between-customers), and the column
+`alert_history.failures` with the reason for each repeated attempt. A trigger adds the
+row of a customer with its first pending alert. Only the owner and
+`auditflow_alerting` can read the table. It holds customer and alert IDs, times
+and whether the last receiver was slow or gave no answer.
+
+Stop alerting during the upgrade. An older instance ignores the turns, so beside a new one
+a customer could have two alerts on their way. Each alert still has only one sender.
+The migration locks `alert_history` against writing while it builds an index of the alerts that
+are waiting. It reads the table once for that. Customers can read their alerts except for a
+moment at the end. Pending alerts stay as they are and get their turn. Their earlier
+attempts are marked `not recorded`.
+
+## A copy that stands still
+
+A process that is killed loses its connections at once, and PostgreSQL ends its transactions. One that stands still, for
+example because its host is overloaded or paused, keeps them, and a host that vanished says nothing either.
+What such a transaction has locked would then stop others for as long as that lasts. So every service gives its sessions
+these limits when they connect, and the database keeps them even if the service does nothing any more:
+
+| Where the copy stands still | Who may wait for it | At most |
+| --- | --- | --- |
+| Between two statements of a transaction, or with an answer that it does not take | See the rows below | 10 seconds |
+| Enrichment while it stores a batch | Whoever has its raw partitions next. During a purge every writer of events, because the purge waits for the batch and they for the purge | 10 seconds |
+| Enrichment while it publishes a batch | That customer's later batches | 15 seconds: `ack-timeout` and 5 |
+| Enrichment or alerting while it sets a record aside | Whoever has its partition next | 15 seconds: `delivery-timeout` and 5 |
+| Alerting while it records alerts | Whoever has its partition next, and changes of the same rules | 10 seconds |
+| Alerting while it sends an alert | [That customer's other alerts](DELIVERY.md#fairness-between-customers) | 10 seconds for the lock, 27 in all |
+| Enrichment, alerting or the gateway in the middle of sending a statement | As above | 15 seconds, if another copy of the same service is running |
+| Enrichment during the retention purge | Every writer of events | 10 seconds after the statement that deletes a batch |
+| Gateway while it changes a rule | Other changes of this customer's rules, and alerting for the partition | 10 seconds |
+| Gateway with a large request | [One place](SECURITY.md#verification-and-incident-response) | 40 seconds |
+| Ingestion | Nobody. Each of its statements is a transaction of its own and gives up after a second at a lock. | |
+
+PostgreSQL has no limit for a copy that stops in the middle of sending a statement. So each copy of enrichment, alerting
+and the gateway looks every five seconds for sessions of its own login that have been in that state for ten, and ends them. If
+a service has only one copy, nobody does. Then others can wait until that copy goes on or its connection breaks:
+the alerts of a partition for a single gateway, and changes of rules for a single alerting or gateway.
+
+Kafka hands over the partitions of such a copy as if it had been killed, after 10 seconds for enrichment and 15 for alerting.
+Both times run side by side. An ended session has committed nothing. Its events were not acknowledged in Kafka either, so
+the next reader gets them again. When the copy goes on, its next statement fails and it starts over.
+
+The functions for the owner, such as `accept_replaced_topic`, lock tables that all copies of intake or enrichment write.
+Run each as a statement of its own, as the runbooks show. Then the locks end with the statement, whatever becomes
+of the terminal. Inside a `BEGIN` they would last until the `COMMIT`, and the owner's sessions have no limit.
+
+## Long downloads and small tables
+
+A download reads one snapshot, and PostgreSQL keeps the older versions of all rows as long as somebody has a snapshot from before.
+That matters for the few rows that change with every batch. A download ends after
+[10 minutes](SECURITY.md#verification-and-incident-response), so they pile up for that long at most, also if several downloads overlap.
+Each of them has a snapshot of its own time.
+
+It was measured at 5,000 events per second, 40% of them from one customer, with 1,536 MB for the database and one report
+[held for 10 minutes](../docker/stress/README.md#hold-a-report) and without it:
+
+| Average or slowest customer | Without | With the report held |
+| --- | --- | --- |
+| Older versions of `audit_event_counts` | Up to 51,000 | 3.3 million |
+| Older versions of `alert_turns` / `intake_claims` / `intake_rates` | Under 1,500 | 60,000 / 12,500 / 6,000 |
+| `claim_intake`, average per call | 0.6 ms | At most 3.7 ms |
+| Counting the events of a batch, average per call | 17 ms | At most 74 ms |
+| Accepted, 95% of the slowest customer | 0.13 s | 0.35 s |
+| Searchable, 95% of the slowest customer | 0.83 s | 1.00 s |
+
+All limits held, also in a burst of 10,000 per second for 30 seconds eight minutes into the download.
+This compares the same load with and without a download. [Supported load](CAPACITY.md) has the results of the whole platform.
+Two minutes after its end the times were as before. The tables keep the size that they reached
+and use the room again. With a longer `audit.database.report-timeout` more versions pile up, so measure that before you raise it.
+
+## Connections
+
+Every service has a limit for its connections, and all of them together fit into the limit that PostgreSQL has by default.
+The copies in this table are those of the [supported load](CAPACITY.md#what-this-load-needs).
+
+| Who | Copies | Each | Together |
+| --- | --- | --- | --- |
+| Ingestion: 8 for requests, 2 for coverage claims | 3 | 10 | 30 |
+| Gateway | 2 | 10 | 20 |
+| Enrichment | 2 | 10 | 20 |
+| Alerting | 2 | 10 | 20 |
+| Schema job | 1 | 2 | 2 |
+| Operators, monitoring and backups | | | 5 |
+| **Needed** | | | **97** |
+| `max_connections` (100) less the 3 that PostgreSQL reserves for superusers | | | 97 |
+
+Health checks take a connection of the pool of their service. `AUDIT_DATABASE_POOL` sets the pool of the gateway, of enrichment
+or of alerting. The one of ingestion is fixed.
+
+At its start each service adds this up with the size of its own pool and compares the sum with what the database accepts. If that is
+less, it does not start and says so. It cannot see how many copies there are, or what the other services have set.
+More copies than in the table need a higher `max_connections`, also for the time in which a deployment runs old and new copies side
+by side. Each copy keeps its connections open. With the default limit, stop a copy before its successor starts. A managed
+database can reserve further connections for itself. Check that at least 97 are left.
+
+## Memory
+
+Give the database enough memory for the events that are read often, which are usually the latest ones. To read others it has to
+make room, and while events pour in, much of what it holds is not yet on the disk. It then writes that first, and
+every commit waits behind it, also those of intake.
+
+Local runs of earlier builds on 30 December 2026 compare two sizes. They had 5,000 events per second for two minutes, 40% of them from one customer,
+three copies of ingestion and two of every other service, but no burst and no lost copy. The table shows how far that customer was behind its schedule in the second minute,
+for 95% of its events. The limit is 2,000 ms. [Auditors](../docker/stress/README.md#let-auditors-work-during-the-load) exported,
+previewed and searched all the time.
+
+| Memory of the database | Auditors | Runs within the limit | Median | Highest |
+| --- | --- | --- | --- | --- |
+| 384 MB, as in the local Compose file | None | 4 of 4 | 4 ms | 5 ms |
+| 384 MB | At work | **8 of 10** | 382 ms | 2,464 ms |
+| 1.5 GB, with four `heavy-requests` | At work | 3 of 3 | 5 ms | 11 ms |
+
+**So with 384 MB this load missed a limit in some runs while auditors worked.** All other limits held in each of these runs. The results for
+5,000 events per second in the [supported load](CAPACITY.md), with its burst and with lost copies, are from 1,536 MB and three `heavy-requests`, the default.
+Only the collector was measured with 384 MB there. **The 5,000 events per second need at least 1.5 GB.** The results are from one PC and no promise for another database. If the database reads much from the disk during exports while
+intake is slow, add memory before you raise `audit.database.heavy-requests`.
+To repeat such a run, set `DATABASE_MEMORY_MB` to 384 or 1536 in a [measured run](../docker/stress/README.md#measure-how-long-each-customer-waits).
+Its result names the value.
 
 ## Local Docker
 

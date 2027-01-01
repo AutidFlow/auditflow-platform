@@ -4,6 +4,8 @@
 -- The 100-customer run uses -v tenants=100 -v per_tenant=97086 -v extra_events=42.
 -- For a byte-level check of every evidence reference, pipe the output of
 -- node evidence.mjs --copy into that command and add -v evidence=1.
+-- Add -v delivery=1 after a run that delivered alerts to its own receiver,
+-- and -v cooldown=60 if its rules stayed quiet for 60 seconds after an alert.
 \set ON_ERROR_STOP on
 \if :{?tenants}
 \else
@@ -17,6 +19,20 @@
 \else
   \set extra_events 0
 \endif
+-- A measured run can lose a copy on purpose. These name what may have happened twice because of that:
+-- batches as [customer, first event, events, times], and when a copy of enrichment was lost.
+\if :{?repeated}
+\else
+  \set repeated '[]'
+\endif
+\if :{?lost_enrichment}
+\else
+  \set lost_enrichment '[]'
+\endif
+\if :{?largest}
+\else
+  SELECT 4 * :'per_tenant'::int + :'extra_events'::int AS largest \gset
+\endif
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SET LOCAL TIME ZONE 'UTC';
 SET LOCAL work_mem = '8MB';
@@ -25,13 +41,28 @@ SET LOCAL max_parallel_workers_per_gather = 0;
 -- A failing constraint prints the invariant and number of violations, never event contents.
 CREATE TEMP TABLE checks (invariant text, violations bigint NOT NULL CHECK (violations = 0));
 INSERT INTO checks SELECT 'fixture sizes', 1 WHERE :'tenants'::int NOT BETWEEN 2 AND 100
-    OR :'per_tenant'::int <= 0 OR :'extra_events'::int < 0;
+    OR :'per_tenant'::int <= 0 OR :'largest'::int < :'per_tenant'::int OR :'extra_events'::int < 0;
 CREATE TEMP TABLE fixture (customer_id text PRIMARY KEY, n integer CHECK (n > 0));
 INSERT INTO fixture
 SELECT CASE WHEN i < 10 THEN 'load-0' ELSE 'load-' END || i,
-       CASE i WHEN 1 THEN 4 * :'per_tenant'::int + :'extra_events'::int ELSE :'per_tenant'::int END
+       CASE i WHEN 1 THEN :'largest'::int ELSE :'per_tenant'::int END
 FROM generate_series(1, :'tenants'::int) i;
 ANALYZE fixture;
+CREATE TEMP TABLE losses AS SELECT value::timestamptz AS killed_at FROM jsonb_array_elements_text(:'lost_enrichment');
+-- How often each event may have been read again. The workload itself repeats the first 500 events of each customer.
+-- A copy of enrichment that is lost between the commit of a batch and that of its position makes another copy read the batch again.
+CREATE TEMP TABLE repeatable AS
+WITH sent AS (
+    SELECT customer_id, 'evt-' || i AS event_id, 1 AS times FROM fixture, generate_series(0, 499) i
+    UNION ALL
+    SELECT b ->> 0, CASE WHEN i < 0 THEN 'private-' || (b ->> 0) ELSE 'evt-' || i END, (b ->> 3)::int
+    FROM jsonb_array_elements(:'repeated') b, generate_series((b ->> 1)::int, (b ->> 1)::int + (b ->> 2)::int - 1) i
+    UNION ALL
+    SELECT customer_id, event_id, 1 FROM audit_events JOIN losses ON recorded_at BETWEEN killed_at - interval '15 seconds' AND killed_at
+)
+SELECT customer_id, event_id, sum(times)::int AS times FROM sent GROUP BY 1, 2;
+CREATE UNIQUE INDEX ON repeatable (customer_id, event_id);
+ANALYZE repeatable;
 
 -- Verify the live database rejects inconsistent tenant and rule ownership.
 -- This transaction rolls back, including on an unexpected successful insert.
@@ -67,8 +98,8 @@ WHERE f.customer_id IS NULL OR c.customer_id IS NULL;
 INSERT INTO checks SELECT 'authenticated source', count(*)
 FROM audit_events WHERE source_id IS DISTINCT FROM 'source-' || customer_id OR source_sha256 IS NULL;
 
--- No faults are injected in this workload. Every claim must have completed
--- once, releasing its lease and temporary payload. Receipts count events,
+-- Every claim must have completed once, releasing its lease and temporary payload.
+-- Only a batch that a lost copy of enrichment had claimed may have been claimed twice. Receipts count events,
 -- not batches. Missing one customer's batch cannot be offset by another's.
 CREATE TEMP TABLE publication_counts AS
 SELECT customer_id, count(*) AS batches,
@@ -81,9 +112,13 @@ SELECT customer_id, count(*) AS batches,
        count(*) FILTER (WHERE lease_token IS NOT NULL OR lease_until IS NOT NULL) AS leased,
        count(*) FILTER (WHERE payload IS NOT NULL) AS retained_payloads,
        count(*) FILTER (WHERE acknowledged_at IS NULL OR acknowledged_at < created_at
-           OR attempts <> 1 OR lease_token IS NOT NULL OR lease_until IS NOT NULL
+           OR attempts <> 1 AND NOT (attempts = 2 AND EXISTS (SELECT FROM losses WHERE created_at < killed_at AND acknowledged_at > killed_at))
+           OR lease_token IS NOT NULL OR lease_until IS NOT NULL
            OR payload IS NOT NULL) AS invalid
 FROM event_publications GROUP BY customer_id;
+-- Each copy of enrichment has two threads that publish, with one batch each.
+INSERT INTO checks SELECT 'no more takeovers than a lost copy had batches', greatest(0, coalesce(sum(reclaimed), 0) - 2 * (SELECT count(*) FROM losses))
+FROM publication_counts;
 -- Print only aggregate diagnostics before ON_ERROR_STOP aborts a failed run.
 SELECT sum(batches) AS batches, sum(acknowledged) AS acknowledged_events, sum(claims) AS claims,
        count(*) FILTER (WHERE acknowledged IS DISTINCT FROM n + 1) AS customer_count_mismatches,
@@ -121,23 +156,45 @@ INSERT INTO checks SELECT 'no retired identities', count(*) FROM retired_events;
 
 -- Every distinct object requires a receipt, including rebatched retries.
 -- The optional raw scan also verifies the digest in the key against the bytes.
-WITH referenced AS (
+-- A copy of enrichment can be lost after an upload and before the events are stored.
+CREATE TEMP TABLE referenced AS
     SELECT customer_id, evidence_key FROM audit_events
     UNION
-    SELECT customer_id, evidence_key FROM event_replays
-)
+    SELECT customer_id, evidence_key FROM event_replays;
+ANALYZE referenced;
 INSERT INTO checks
 SELECT 'exact upload receipts for every referenced object', count(*)
 FROM referenced r FULL JOIN evidence_uploads u USING (customer_id, evidence_key)
-WHERE r.evidence_key IS NULL OR u.bucket IS DISTINCT FROM 'auditflow-events'
-   OR u.object_sha256 IS DISTINCT FROM left(right(r.evidence_key, 70), 64);
+WHERE r.evidence_key IS NULL AND NOT EXISTS (SELECT FROM losses WHERE u.confirmed_at BETWEEN killed_at - interval '15 seconds' AND killed_at)
+   OR u.bucket IS DISTINCT FROM 'auditflow-events'
+   OR u.object_sha256 IS DISTINCT FROM left(right(evidence_key, 70), 64);
 
--- This workload replays only the first 500 IDs with the same explicit
--- source time. Their line digests must agree even when object keys differ.
+SELECT count(*) > 0 AS enrichment_was_lost FROM losses \gset
+\if :enrichment_was_lost
+\if :{?evidence}
+-- Such an upload may only repeat the lines of events that were stored later. Each of the
+-- eight consumers of a copy has at most 1,000 events under way.
+CREATE TEMP TABLE orphans AS
+SELECT * FROM lines l WHERE customer_id <> 'DONE'
+  AND NOT EXISTS (SELECT FROM referenced r WHERE r.customer_id = l.customer_id AND r.evidence_key = l.evidence_key);
+SELECT count(DISTINCT evidence_key) AS objects_of_a_lost_copy, count(*) AS lines_of_a_lost_copy FROM orphans;
+INSERT INTO checks SELECT 'uploads of a lost copy repeat stored events', count(*)
+FROM orphans o LEFT JOIN audit_events e USING (customer_id, event_id)
+WHERE e.event_id IS NULL OR o.digest IS DISTINCT FROM e.evidence_sha256::text;
+INSERT INTO checks SELECT 'no more uploads than a lost copy had under way', greatest(0, count(*) - 8000 * (SELECT count(*) FROM losses)) FROM orphans;
+DELETE FROM lines l USING (SELECT DISTINCT customer_id, evidence_key FROM orphans) o
+WHERE l.customer_id = o.customer_id AND l.evidence_key = o.evidence_key;
+ANALYZE lines;
+\endif
+\endif
+
+-- Only the events in repeatable may come again, with the same explicit source
+-- time. Their line digests must agree even when object keys differ.
 INSERT INTO checks
 SELECT 'rebatches point back to their canonical event', count(*)
 FROM event_replays r LEFT JOIN audit_events e USING (customer_id, event_id)
-WHERE e.event_id IS NULL OR r.event_id !~ '^evt-(0|[1-9][0-9]?|[1-4][0-9]{2})$'
+WHERE e.event_id IS NULL
+   OR NOT EXISTS (SELECT FROM repeatable p WHERE p.customer_id = r.customer_id AND p.event_id = r.event_id)
    OR r.source_id IS DISTINCT FROM e.source_id
    OR r.evidence_key = e.evidence_key OR r.canonical_key IS DISTINCT FROM e.evidence_key
    OR r.evidence_sha256 IS DISTINCT FROM e.evidence_sha256::text
@@ -215,10 +272,55 @@ WHERE e.event_type IS DISTINCT FROM 'DATA_EXPORT'
    OR h.evidence_key IS DISTINCT FROM e.evidence_key
    OR h.evidence_sha256 IS DISTINCT FROM e.evidence_sha256::text;
 
+\if :{?delivery}
+-- A further attempt needs a reason, also if a copy of the alerting service was lost during the one before.
+INSERT INTO checks SELECT 'every further attempt to deliver has a reason', count(*) FROM alert_history
+WHERE attempts > 1 AND coalesce(cardinality(array_remove(failures, NULL)), 0) < attempts - 1;
+\if :{?cooldown}
+\else
+  \set cooldown 0
+\endif
+-- A cooldown starts with an alert that is not suppressed. The window includes
+-- alerts recorded at the same time, because one batch records all of its own at once.
+WITH history AS (
+    SELECT delivery, triggered_at,
+           max(triggered_at) FILTER (WHERE delivery <> 'SUPPRESSED')
+               OVER (PARTITION BY customer_id, rule_id ORDER BY triggered_at) AS quiet_since
+    FROM alert_history
+)
+INSERT INTO checks
+SELECT 'every suppressed alert is within a cooldown', count(*) FROM history
+WHERE delivery = 'SUPPRESSED'
+  AND (triggered_at < quiet_since + :'cooldown'::int * interval '1 second') IS NOT TRUE;
+-- Exactly one customer has no approval for the address it has configured.
+CREATE TEMP TABLE approved AS
+SELECT customer_id FROM fixture JOIN alert_destination_approvals USING (customer_id)
+WHERE channel = 'slack' AND destination_sha256 = encode(sha256(convert_to('https://receivers:8443/' || customer_id, 'UTF8')), 'hex');
+INSERT INTO checks SELECT 'one customer without approval', abs(:'tenants'::int - 1 - count(*)) FROM approved;
+INSERT INTO checks
+SELECT 'no delivery without an approved destination', count(*) FROM alert_history
+WHERE NOT EXISTS (SELECT FROM approved a WHERE a.customer_id = alert_history.customer_id)
+  AND (delivery NOT IN ('FAILED', 'SUPPRESSED') OR delivery IS NULL
+       OR delivered_at IS NOT NULL OR coalesce(notified_channels, '') <> '');
+-- An unreliable receiver can leave its alerts pending. The score judges who was told in time.
+WITH outcomes AS (
+    SELECT *, string_to_array(coalesce(notified_channels, ''), ',') AS told, string_to_array(channels, ',') AS required
+    FROM alert_history
+)
+INSERT INTO checks
+SELECT 'delivery states agree with the channels that were told', count(*) FROM outcomes
+WHERE (delivery IN ('SENT', 'PARTIAL', 'FAILED', 'SUPPRESSED', 'PENDING')
+       AND told <@ ARRAY['slack'] AND told <@ required
+       AND (told <> '{}') = (delivered_at IS NOT NULL)
+       AND (delivery = 'SENT') = (required <@ told)
+       AND (delivery <> 'PARTIAL' OR told <> '{}')
+       AND (delivery NOT IN ('FAILED', 'SUPPRESSED') OR told = '{}')) IS NOT TRUE;
+\else
 INSERT INTO checks
 SELECT 'no delivery without an approved destination', count(*) FROM alert_history
 WHERE delivery NOT IN ('FAILED', 'SUPPRESSED') OR delivery IS NULL
    OR delivered_at IS NOT NULL OR coalesce(notified_channels, '') <> '';
+\endif
 
 -- Group identical hourly inputs before expanding controls. Otherwise a
 -- multi-million-event run expands to tens of millions of intermediate rows.
@@ -253,7 +355,8 @@ BEGIN
         INSERT INTO checks
         SELECT 'evidence pointers, digests and replays for ' || tenant, count(*)
         FROM (
-            SELECT event_id
+            SELECT event_id, count(*) AS occurrences,
+                   count(l.event_id) <> count(*) OR count(e.event_id) <> count(*) AS mismatch
             FROM (SELECT event_id, digest, evidence_key FROM lines WHERE customer_id = tenant) l
             FULL JOIN (
                 SELECT event_id, evidence_sha256::text AS digest, evidence_key
@@ -262,10 +365,11 @@ BEGIN
                 SELECT event_id, evidence_sha256, evidence_key FROM event_replays WHERE customer_id = tenant
             ) e USING (event_id, evidence_key, digest)
             GROUP BY event_id
-            HAVING count(l.event_id) <> count(*) OR count(e.event_id) <> count(*)
-                OR count(*) > 2
-                OR (count(*) = 2 AND event_id !~ '^evt-(0|[1-9][0-9]?|[1-4][0-9]{2})$')
-        ) mismatches;
+            HAVING count(l.event_id) <> count(*) OR count(e.event_id) <> count(*) OR count(*) > 1
+        ) unusual
+        -- The first two conditions are always mismatches. More than one line is one unless the event may have come again.
+        LEFT JOIN repeatable p ON p.customer_id = tenant AND p.event_id = unusual.event_id
+        WHERE mismatch OR occurrences > 1 + coalesce(p.times, 0);
     END LOOP;
 END $$;
 SELECT evidence_lines, (SELECT count(*) FROM event_replays) AS rebatched,

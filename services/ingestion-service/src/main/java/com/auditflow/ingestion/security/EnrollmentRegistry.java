@@ -1,8 +1,10 @@
 package com.auditflow.ingestion.security;
 
 import com.auditflow.common.model.Identifiers;
+import com.auditflow.common.schema.ConnectionBudget;
 import com.auditflow.common.schema.RuntimeGuard;
 import com.auditflow.ingestion.intake.AcceptedBatch;
+import com.auditflow.ingestion.intake.SharedLimits;
 import com.auditflow.ingestion.intake.Source;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -10,11 +12,14 @@ import org.jspecify.annotations.Nullable;
 
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.sql.Types;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
@@ -25,6 +30,8 @@ final class EnrollmentRegistry implements SourceAuthority {
 
     private static final Pattern TOKEN = Pattern.compile("af1_[a-f0-9]{64}");
     private static final long MAX_WAIT_MILLIS = 2_000;
+    private static final int REGISTRY_CONNECTIONS = 8;
+    private static final int COVERAGE_CONNECTIONS = 2;
     private final HikariDataSource registry;
     /** A claim can wait for its source. Every request of every customer needs the other pool. */
     private final HikariDataSource coverage;
@@ -36,14 +43,20 @@ final class EnrollmentRegistry implements SourceAuthority {
             throw new IllegalStateException("PostgreSQL source enrollment requires SPRING_DATASOURCE_URL, "
                     + "SPRING_DATASOURCE_USERNAME and SPRING_DATASOURCE_PASSWORD");
         }
-        registry = new HikariDataSource(pool(url, user, password, 8));
+        registry = new HikariDataSource(pool(url, user, password, REGISTRY_CONNECTIONS));
         try {
             checkAvailable();
+            try (var connection = registry.getConnection()) {
+                ConnectionBudget.require(connection, RuntimeGuard.Workload.INGESTION, REGISTRY_CONNECTIONS + COVERAGE_CONNECTIONS);
+            }
         } catch (SQLException unavailable) {
             registry.close();
             throw new IllegalStateException("Cannot verify the source enrollment registry");
+        } catch (IllegalStateException tooMany) {
+            registry.close();
+            throw tooMany;
         }
-        HikariConfig claims = pool(url, user, password, 2);
+        HikariConfig claims = pool(url, user, password, COVERAGE_CONNECTIONS);
         // It connects with the first claim
         claims.setMinimumIdle(0);
         claims.setInitializationFailTimeout(-1);
@@ -166,6 +179,48 @@ final class EnrollmentRegistry implements SourceAuthority {
             query.setArray(5, conn.createArrayOf("bigint", batch.offsets().toArray()));
             query.setObject(6, batch.earliest().atOffset(ZoneOffset.UTC));
             query.setObject(7, batch.latest().atOffset(ZoneOffset.UTC));
+            query.execute();
+        }
+    }
+
+    @Override
+    public OffsetDateTime time() throws SQLException {
+        try (var conn = registry.getConnection();
+             var query = conn.prepareStatement("SELECT clock_timestamp()");
+             var row = query.executeQuery()) {
+            row.next();
+            return row.getObject(1, OffsetDateTime.class);
+        }
+    }
+
+    @Override
+    public SharedLimits.Answer claim(SharedLimits.Request request) throws SQLException {
+        try (var conn = registry.getConnection();
+             var query = conn.prepareStatement("SELECT * FROM public.claim_intake(?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+            query.setObject(1, request.id());
+            query.setString(2, request.customer());
+            query.setInt(3, Math.toIntExact(request.events()));
+            query.setDouble(4, request.eventsPerSecond());
+            query.setDouble(5, request.burst());
+            query.setObject(6, request.partition(), Types.INTEGER);
+            query.setLong(7, request.free());
+            query.setObject(8, request.readAt(), Types.TIMESTAMP_WITH_TIMEZONE);
+            query.setBoolean(9, request.mayWait());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) {
+                    throw new SQLException("No answer");
+                }
+                return new SharedLimits.Answer(row.getString(1), row.getDouble(2));
+            }
+        }
+    }
+
+    @Override
+    public void renewClaims(Set<UUID> finished, Set<UUID> sending) throws SQLException {
+        try (var conn = registry.getConnection();
+             var query = conn.prepareStatement("SELECT public.renew_intake_claims(?, ?)")) {
+            query.setArray(1, conn.createArrayOf("uuid", finished.toArray()));
+            query.setArray(2, conn.createArrayOf("uuid", sending.toArray()));
             query.execute();
         }
     }

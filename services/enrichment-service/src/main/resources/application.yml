@@ -21,6 +21,9 @@ spring:
     username: ${AURORA_USERNAME:}
     password: ${AURORA_PASSWORD:}
     hikari:
+      # Two copies are supported. ConnectionBudget adds up all services and
+      # keeps this one from starting if the database accepts fewer.
+      maximum-pool-size: ${AUDIT_DATABASE_POOL:10}
       data-source-properties:
         # When a row is refused, Postgres quotes all of it in the error, and
         # errors go to the log. This keeps what customers sent us out of it.
@@ -95,6 +98,24 @@ audit:
       multiplier: 2.0
       max-interval: 8s
       max-retries: 8
+    # How many stored events may wait for their publication to alerting. Beyond
+    # that, a partition of the raw topic is not read any further, its backlog
+    # grows, and intake refuses new batches by its own budget. The total must
+    # be at least twice the share of one customer.
+    publication:
+      max-waiting-per-customer: 20000
+      max-waiting: 100000
+      # Nothing more of a customer is stored behind an event that waits longer.
+      max-age: 15s
+      # A batch whose stored evidence does not match waits for a repair, and so
+      # does everything later of its customer. That much is still stored, so
+      # that customers on the same partition need not wait too. The events of
+      # all such customers together take no room from the others.
+      max-batches-after-failed-check: 10000
+      max-waiting-per-customer-after-failed-check: 5000000
+      max-waiting-after-failed-check: 10000000
+      # How often the backlog is measured and, if partitions wait, logged.
+      report-interval: 15s
     # How often to compare what is stored with the broker's log, to publish the
     # time through which everything accepted is stored or set aside, for
     # operators, and to empty the ledger of accepted events behind storage.

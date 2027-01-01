@@ -23,8 +23,8 @@
       "Vitest"
     ],
     "description": "Follow an audit event from a MySQL source to tenant-scoped evidence, rule evaluation and the operator console. This architecture guide covers selected files in the working tree, including changes after the base commit.",
-    "analyzedAt": "2026-12-29T04:35:09.000Z",
-    "gitCommitHash": "e0ea1821d447823e91155922b36e9dc11fe359ef"
+    "analyzedAt": "2026-12-31T08:31:49.784Z",
+    "gitCommitHash": "2820c2e7a175df89e4ceefe33063d6a5e2a7ce72"
   },
   "nodes": [
     {
@@ -330,7 +330,7 @@
       "type": "file",
       "name": "EnrollmentRegistry.java",
       "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/security/EnrollmentRegistry.java",
-      "summary": "Checks each source credential against the writable PostgreSQL primary. During rotation, both valid credentials resolve to the same customer and source for a limited time. Records accepted events and coverage for that source only, coverage over two connections of its own, of which a customer uses one at a time.",
+      "summary": "Checks each source credential against the writable PostgreSQL primary. During rotation, both valid credentials resolve to the same customer and source for a limited time. Records accepted events and coverage for that source only, coverage over two connections of its own, of which a customer uses one at a time. Also counts the shared limits of intake.",
       "tags": [
         "ingestion",
         "enrollment",
@@ -409,7 +409,7 @@
       "type": "file",
       "name": "PartitionBudget.java",
       "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/PartitionBudget.java",
-      "summary": "Charges writes until a fresh sample covers them. Each partition has a FIFO queue with a memory limit and one waiting batch per tenant. Missing or stale samples block new reservations.",
+      "summary": "Charges writes until a fresh sample covers them. Each partition has a FIFO queue with a memory limit and one waiting batch per tenant. Missing or stale samples block new reservations. Only LocalLimits uses this queue. A deployment counts in SharedLimits.",
       "tags": [
         "ingestion",
         "backpressure",
@@ -723,7 +723,7 @@
       "type": "file",
       "name": "AlertOutbox.java",
       "filePath": "services/alerting-service/src/main/java/com/auditflow/alerting/recording/AlertOutbox.java",
-      "summary": "Checks each match against the canonical evidence, records a deterministic alert and leases pending deliveries.",
+      "summary": "Checks each match against the canonical evidence, records a deterministic alert and leases pending deliveries, one for each customer at a time. Reports how many alerts wait and for how long.",
       "tags": [
         "alerts",
         "postgres",
@@ -2225,6 +2225,128 @@
         "test",
         "gateway",
         "isolation"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/IntakeLimits.java",
+      "type": "file",
+      "name": "IntakeLimits.java",
+      "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/IntakeLimits.java",
+      "summary": "The limits that protect customers from each other: the event rate of one customer and the room for waiting events in a partition. SharedLimits enforces them in a deployment and LocalLimits in the synthetic local profile.",
+      "tags": [
+        "ingestion",
+        "limits",
+        "fairness"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/SharedLimits.java",
+      "type": "file",
+      "name": "SharedLimits.java",
+      "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/SharedLimits.java",
+      "summary": "Counts for all copies of intake together, in PostgreSQL. Each request claims its events before they are sent. A batch without room waits up to two seconds in one queue for all copies. Without an answer of the database nothing gets in.",
+      "tags": [
+        "ingestion",
+        "limits",
+        "postgres",
+        "fairness"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/LocalLimits.java",
+      "type": "file",
+      "name": "LocalLimits.java",
+      "filePath": "services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/LocalLimits.java",
+      "summary": "Counts in its own process, for the synthetic local profile and one copy of intake only.",
+      "tags": [
+        "ingestion",
+        "limits",
+        "local"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/IntakeCopiesTest.java",
+      "type": "file",
+      "name": "IntakeCopiesTest.java",
+      "filePath": "services/ingestion-service/src/test/java/com/auditflow/ingestion/IntakeCopiesTest.java",
+      "summary": "Runs one, two and three copies of intake against real Kafka and PostgreSQL. Checks that they admit the same load, share the rate, the room and the queue, and keep the limits when a copy starts, stops or dies.",
+      "tags": [
+        "ingestion",
+        "test",
+        "limits",
+        "kafka",
+        "postgres"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationBacklog.java",
+      "type": "file",
+      "name": "PublicationBacklog.java",
+      "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationBacklog.java",
+      "summary": "Reads what waits for publication and how much more may be stored, for each customer and in total. A customer with a batch that failed its check has higher limits of its own. Reports the numbers and ages as gauges without a customer.",
+      "tags": [
+        "enrichment",
+        "publication",
+        "backpressure",
+        "fairness"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationGate.java",
+      "type": "file",
+      "name": "PublicationGate.java",
+      "filePath": "services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationGate.java",
+      "summary": "Pauses a raw partition from the first event on that there is no room for. Its offset stays, so the backlog grows where intake sees it.",
+      "tags": [
+        "enrichment",
+        "publication",
+        "backpressure",
+        "kafka"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "table:shared/common-lib/src/main/resources/db/migration/V20__bounded_publication.sql",
+      "type": "table",
+      "name": "V20__bounded_publication.sql",
+      "filePath": "shared/common-lib/src/main/resources/db/migration/V20__bounded_publication.sql",
+      "summary": "Adds the event count of each publication and the time of its first failed check. Lets the holder of a claim extend it and refuse the batch.",
+      "tags": [
+        "schema",
+        "publication",
+        "backpressure"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "table:shared/common-lib/src/main/resources/db/migration/V21__shared_intake_limits.sql",
+      "type": "table",
+      "name": "V21__shared_intake_limits.sql",
+      "filePath": "shared/common-lib/src/main/resources/db/migration/V21__shared_intake_limits.sql",
+      "summary": "Adds the unlogged tables and functions with which all copies of intake count together: the allowance of each customer, claimed room and waiting requests. After a crash of the database they are empty.",
+      "tags": [
+        "schema",
+        "ingestion",
+        "limits"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "table:shared/common-lib/src/main/resources/db/migration/V22__alert_turns.sql",
+      "type": "table",
+      "name": "V22__alert_turns.sql",
+      "filePath": "shared/common-lib/src/main/resources/db/migration/V22__alert_turns.sql",
+      "summary": "Adds one turn for each customer, so that one of its alerts is on its way at a time in all copies of alerting. Records the reason for every further attempt and adds the index for the next alert of a customer.",
+      "tags": [
+        "schema",
+        "alerts",
+        "fairness"
       ],
       "complexity": "moderate"
     }
@@ -4279,22 +4401,6 @@
       "weight": 0.9
     },
     {
-      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/EventIntake.java",
-      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/KafkaBacklog.java",
-      "type": "calls",
-      "description": "Ask for partition capacity after validating the tenant and charging the event quota.",
-      "direction": "forward",
-      "weight": 0.9
-    },
-    {
-      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/KafkaBacklog.java",
-      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/PartitionBudget.java",
-      "type": "calls",
-      "description": "Refresh available capacity from lag samples and reserve space for admitted batches.",
-      "direction": "forward",
-      "weight": 0.9
-    },
-    {
       "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/KafkaBacklog.java",
       "target": "file:shared/common-lib/src/main/java/com/auditflow/common/kafka/KafkaConnection.java",
       "type": "depends_on",
@@ -4981,6 +5087,142 @@
       "description": "The running gateway is attacked from many connections.",
       "direction": "forward",
       "weight": 0.7
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/KafkaBacklog.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/IntakeLimits.java",
+      "type": "calls",
+      "description": "Pass on how many records wait in each partition, after each reading.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/EventIntake.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/IntakeLimits.java",
+      "type": "calls",
+      "description": "Claim the event rate of the customer and room in its partition after validating the batch.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/SharedLimits.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/IntakeLimits.java",
+      "type": "implements",
+      "description": "Count for all copies in a deployment.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/LocalLimits.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/IntakeLimits.java",
+      "type": "implements",
+      "description": "Count in one process with the local profile.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/LocalLimits.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/PartitionBudget.java",
+      "type": "calls",
+      "description": "Reserve room and serve waiting batches in order, within this process.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/SharedLimits.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/PartitionBudget.java",
+      "type": "calls",
+      "description": "Take only the partition of a customer and the bounds for waiting requests from it, not its queue.",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/SharedLimits.java",
+      "target": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/security/EnrollmentRegistry.java",
+      "type": "calls",
+      "description": "Claim events and renew claims through the connection that also checks the credentials.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/security/EnrollmentRegistry.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V21__shared_intake_limits.sql",
+      "type": "writes_to",
+      "description": "Claim, renew and settle the room and the rate that all copies share.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/SharedLimits.java",
+      "target": "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/IntakeCopiesTest.java",
+      "type": "tested_by",
+      "description": "Compare one, two and three copies under the same load.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/KafkaConsumerConfig.java",
+      "target": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationGate.java",
+      "type": "calls",
+      "description": "Wrap each raw consumer, so that a poll returns only what may be stored.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationGate.java",
+      "target": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationBacklog.java",
+      "type": "calls",
+      "description": "Ask whether one more event of a customer has room.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationBacklog.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V20__bounded_publication.sql",
+      "type": "reads_from",
+      "description": "Count the events of all pending publications, for each customer.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationQueue.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V20__bounded_publication.sql",
+      "type": "writes_to",
+      "description": "Extend a claim and record the first failed check of a batch.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "file:services/alerting-service/src/main/java/com/auditflow/alerting/recording/AlertOutbox.java",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V22__alert_turns.sql",
+      "type": "writes_to",
+      "description": "Take the turn of a customer, keep it while its alert is on its way and record the reason for every further attempt.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "table:shared/common-lib/src/main/resources/db/migration/V20__bounded_publication.sql",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+      "type": "migrates",
+      "description": "Extend the claims of publications and count what waits.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "table:shared/common-lib/src/main/resources/db/migration/V21__shared_intake_limits.sql",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V20__bounded_publication.sql",
+      "type": "migrates",
+      "description": "Add the limits that copies of intake share.",
+      "direction": "forward",
+      "weight": 0.9
+    },
+    {
+      "source": "table:shared/common-lib/src/main/resources/db/migration/V22__alert_turns.sql",
+      "target": "table:shared/common-lib/src/main/resources/db/migration/V21__shared_intake_limits.sql",
+      "type": "migrates",
+      "description": "Add the turns of customers and the reasons for further attempts.",
+      "direction": "forward",
+      "weight": 0.9
     }
   ],
   "layers": [
@@ -5050,7 +5292,11 @@
         "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/intake/KafkaBacklogTest.java",
         "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/intake/EventIntakeTest.java",
         "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/AcceptedLedger.java",
-        "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/AcceptedLedgerTest.java"
+        "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/AcceptedLedgerTest.java",
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/IntakeLimits.java",
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/SharedLimits.java",
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/LocalLimits.java",
+        "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/IntakeCopiesTest.java"
       ]
     },
     {
@@ -5081,7 +5327,9 @@
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/ProcessingConfirmer.java",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/Replay.java",
         "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/ProcessingRecoveryIntegrationTest.java",
-        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java"
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/RawTopic.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationBacklog.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationGate.java"
       ]
     },
     {
@@ -5117,7 +5365,10 @@
         "table:shared/common-lib/src/main/resources/db/migration/V16__canonical_events.sql",
         "table:shared/common-lib/src/main/resources/db/migration/V17__alert_evidence.sql",
         "table:shared/common-lib/src/main/resources/db/migration/V18__evidence_uploads.sql",
-        "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql"
+        "table:shared/common-lib/src/main/resources/db/migration/V19__coverage_and_recovery.sql",
+        "table:shared/common-lib/src/main/resources/db/migration/V20__bounded_publication.sql",
+        "table:shared/common-lib/src/main/resources/db/migration/V21__shared_intake_limits.sql",
+        "table:shared/common-lib/src/main/resources/db/migration/V22__alert_turns.sql"
       ]
     },
     {
@@ -5300,7 +5551,8 @@
         "file:services/alerting-service/src/main/java/com/auditflow/alerting/delivery/NotifierConfig.java",
         "file:services/alerting-service/src/main/java/com/auditflow/alerting/delivery/Destinations.java",
         "file:services/alerting-service/src/main/java/com/auditflow/alerting/delivery/SlackNotifier.java",
-        "file:services/alerting-service/src/main/java/com/auditflow/alerting/delivery/EmailNotifier.java"
+        "file:services/alerting-service/src/main/java/com/auditflow/alerting/delivery/EmailNotifier.java",
+        "table:shared/common-lib/src/main/resources/db/migration/V22__alert_turns.sql"
       ]
     },
     {
@@ -5379,10 +5631,15 @@
     {
       "order": 11,
       "title": "Follow backpressure and retries",
-      "description": "KafkaBacklog measures raw consumer lag. PartitionBudget serves waiting batches in order. A 429 sends the client back to retry the same IDs. A smaller retry builds fresh evidence. Only first versions create publication work.",
+      "description": "KafkaBacklog measures raw consumer lag. SharedLimits counts in PostgreSQL for all copies of intake and serves waiting batches in order. LocalLimits and PartitionBudget do this in one process, for the local profile only. PublicationGate stops a partition while too much waits for publication, so the lag grows and intake refuses. A 429 sends the client back to retry the same IDs. A smaller retry builds fresh evidence. Only first versions create publication work.",
       "nodeIds": [
         "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/EventIntake.java",
         "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/KafkaBacklog.java",
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/IntakeLimits.java",
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/SharedLimits.java",
+        "table:shared/common-lib/src/main/resources/db/migration/V21__shared_intake_limits.sql",
+        "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/IntakeCopiesTest.java",
+        "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/LocalLimits.java",
         "file:services/ingestion-service/src/main/java/com/auditflow/ingestion/intake/PartitionBudget.java",
         "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/intake/KafkaBacklogTest.java",
         "file:services/ingestion-service/src/test/java/com/auditflow/ingestion/IngestionBacklogTest.java",
@@ -5390,6 +5647,8 @@
         "config:docker/throughput.yml",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/KafkaConsumerConfig.java",
         "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/adapters/KafkaConsumerConfigTest.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationGate.java",
+        "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/PublicationBacklog.java",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/KafkaConsumerAdapter.java",
         "file:services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/EvidenceSink.java",
         "file:services/enrichment-service/src/test/java/com/auditflow/enrichment/adapters/KafkaConsumerAdapterTest.java",

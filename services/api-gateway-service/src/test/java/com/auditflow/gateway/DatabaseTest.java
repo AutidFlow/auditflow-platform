@@ -69,6 +69,12 @@ public abstract class DatabaseTest {
         registry.add("spring.datasource.password", () -> "restricted");
     }
 
+    /** For what only the administrator of the server may break. */
+    protected static JdbcTemplate administrator() {
+        return new JdbcTemplate(new DriverManagerDataSource(Postgres.CONTAINER.getJdbcUrl(),
+                Postgres.CONTAINER.getUsername(), Postgres.CONTAINER.getPassword()));
+    }
+
     @Autowired
     protected MockMvc mockMvc;
     /** Only fixtures and schema assertions use the provisioning login. */

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {hash} from 'node:crypto';
 import {mkdtempSync, mkdirSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import { account, readEvidence, reconcile } from './reconcile.mjs';
+import { account, micros, readEvidence, reconcile } from './reconcile.mjs';
 
 const event = { customer: 'synthetic', id: 'same', key: 'one', digest: 'a', objectDigest: 'first' };
 const extra = { ...event, key: 'two', objectDigest: 'second' };
@@ -184,6 +184,20 @@ test('an object from before a restore is explained only if it was listed and eve
   found.lines.pop();
   found.snapshot.uploads.pop();
   assert.equal(accounted(found, new Set(['old'])).complete, false);
+});
+
+test('times in the same millisecond keep their order, in every precision', () => {
+  const from = '2026-12-31T22:10:00.123457Z';
+  assert.ok(micros('2026-12-31T22:10:00.123456Z') < micros(from));
+  // The product keeps the nanoseconds in the evidence and rounds what it stores.
+  assert.equal(micros('2026-12-31T22:10:00.123456500Z'), micros(from));
+  assert.equal(micros('2026-12-31T22:10:00.123457499Z'), micros(from));
+  assert.equal(micros('2026-12-31T22:10:00.999999500Z'), micros('2026-12-31T22:10:01Z'));
+  assert.ok(micros('2026-12-31T22:10:00.124Z') > micros(from));
+  assert.equal(micros('2026-12-31T22:10:00Z'), Date.parse('2026-12-31T22:10:00Z') * 1000);
+  assert.equal(micros('2026-12-31T17:10:00.123457-05:00'), micros(from));
+  assert.throws(() => micros('2026-12-31T22:10:00'));
+  assert.throws(() => micros('yesterday'));
 });
 
 test('a retry under the same content must not be quarantined as a conflict', () => {

@@ -7,7 +7,7 @@ Keep the existing partition count and customer routing key. Drain old writers be
 
 1. Intake acceptance means the raw Kafka topic acknowledged a submission and the [ledger of accepted events](DATABASE.md#coverage-and-recovery-records) has it. If only the ledger fails, the source gets 503 and sends it again. The event may still be a replay or conflict.
 2. Enrichment writes minimized evidence to S3 first. Each successful conditional PUT commits a separate [upload receipt](DATABASE.md#upload-receipts). An occupied key requires an exact receipt for the bucket, key and whole-object digest. PostgreSQL then commits each first version with its pending `event_publications` batch and the position completed in the raw partition, all in one transaction. After it, raw consumer offsets may advance. Retrying this step creates no second obligation for the same customer and event.
-3. Two publication workers per enrichment process poll for committed work, including work left by previous processes. Each leases one customer's oldest pending batch for 30 seconds. Locked or unexpired earlier batches block later work for that customer. Workers skip busy customers and poll again after 100 ms when idle.
+3. Two publication workers per enrichment process poll for committed work, including work left by previous processes. Each claims one customer's oldest pending batch with a lease of ten seconds. Whoever sends the batch holds its row and extends the lease to 30 seconds in the same transaction. If that worker is killed, the extension is gone with it, and another worker or copy takes over when the ten seconds are over. Locked or unexpired earlier batches block later work for that customer. Workers skip busy customers and poll again after 100 ms when idle. One worker takes the batch that has waited longest. The other serves the customers in turn, one batch each, so a few customers with a long backlog cannot keep both.
 4. Each receipt must match the committed customer, event IDs, evidence keys and line digests. The publisher checks the entire JSONL batch before sending anything. Each Kafka value is the original minimized UTF-8 line without its LF. Verification uses the committed copy and requires no S3 read permission.
 5. A competing claim scan can briefly lock an already leased receipt. The lease holder waits up to five seconds for the row lock, then checks expiry again using the database clock. A timeout or expired lease leaves the batch pending without a send. The worker holds the lock while it submits all lines in order, keyed by customer, and waits for all broker acknowledgements. The idempotent producer uses `acks=all`. A conditional update records `acknowledged_at` only for the current token and unexpired lease. The database clears the temporary payload and keeps the references and attempt count.
 
@@ -21,7 +21,12 @@ An acknowledgement confirms broker acceptance. It says nothing about alert match
 | Dead letter sent, before its receipt commits | The offset stays. The record comes again and leaves a second, identical dead letter. Replay sends one of them. |
 | Upload receipt committed | Retry storage with the original source identity. Reconcile any extra immutable object separately. |
 | Storage commit | Start enrichment with its own runtime login. Workers read pending receipts even if the raw offset advanced. |
-| Claim or partial send | The lease expires and the next worker retries the entire batch. A worker still holding the row lock must finish or disconnect first. |
+| Claim or partial send, and the worker was killed | The lease of the claim expires at most ten seconds after the claim, and the next worker retries the entire batch. PostgreSQL notices the end of a killed process at once. |
+| Claim or partial send, and the worker or its whole host stands still or vanished | PostgreSQL ends its session, and with it the hold on the batch, 15 seconds after the last statement: `ack-timeout` and five more. The next worker then retries the entire batch. Nothing was settled. If the first worker goes on later, it sends nothing more of that batch and cannot settle it. |
+| Any step of a storage transaction, and the copy stands still | PostgreSQL ends the session after 10 seconds, or another copy does after at most 15 if it stopped in the middle of sending a statement. Nothing of the transaction is stored and the raw offset has not moved, so whoever gets the partition from Kafka stores the same events. See [all these limits](DATABASE.md#a-copy-that-stands-still). |
+| Any step, and the whole copy of the service was killed | Kafka gives its raw partitions to another copy ten seconds after its last sign of life. Until then their customers wait. If it is killed while the copies still share out the partitions, for example just after another one started, that can take twice as long. A consumer that has already joined the new round is kept until the round ends, and only then do its ten seconds begin. |
+| A send that Kafka did not acknowledge | The batch rests for 30 seconds, because the first send may still arrive. Then the next worker retries all of it. |
+| A check of the batch that failed | The database marks the batch in `refused_at`, and it is tried again every 30 seconds. See [below](#a-batch-that-fails-its-check). |
 | Broker acknowledgement, before settlement commits | The same bytes may arrive again. Alerting deduplicates by customer, rule and event. After matching, it [verifies each candidate’s evidence](DELIVERY.md#following-an-alert-to-evidence) before applying a cooldown or recording the alert. |
 | Settlement commit | The receipt stays acknowledged. No restart or raw replay republishes it. |
 
@@ -37,6 +42,102 @@ in `evidence_uploads` under a reviewed recovery procedure. Then replay the
 customer. On any mismatch or missing proof,
 keep the record isolated and escalate for reconciliation. Never infer a
 receipt from a file name or grant the worker read access.
+
+## How much may wait
+
+Enrichment stores faster than it can publish when many events arrive at once, or when
+Kafka or a worker is slow. Before it stores a batch, it asks the database how many
+stored events wait for publication. All copies ask the same table.
+
+| Setting under `audit.enrichment.publication` | Default | Limit |
+| --- | --- | --- |
+| `max-waiting-per-customer` | 20,000 | Waiting events of one customer |
+| `max-waiting` | 100,000 | Waiting events of all customers together. At least twice the share of one customer. |
+| `max-age` | 15 seconds | Nothing more of a customer is stored behind an event that waits longer |
+| `max-batches-after-failed-check` | 10,000 | Waiting batches of a customer with a batch that failed its check |
+| `max-waiting-per-customer-after-failed-check` | 5,000,000 | Waiting events of such a customer |
+| `max-waiting-after-failed-check` | 10,000,000 | Waiting events of all such customers together. At least twice the share of one. |
+
+No customer gets more room than would be left for one more customer. So when several have a
+backlog, each is stopped before all the room is used, and customers with nothing
+waiting still get in. A customer that has more waiting than its limit, such as after a
+[repair](#a-batch-that-fails-its-check), takes no more than that limit from the total. Several consumers can take the last room at the same moment, so the total can be
+exceeded by one poll of each further consumer, once. A customer has one consumer, so its own limit is exact
+unless its partition is moving to another one.
+
+The first event that has no room stays on the raw topic, and so does everything after it in its
+partition. The committed offset stays there too. The raw backlog of that partition then grows
+up to the [budget of intake](SECURITY.md#manage-a-growing-queue), which refuses further batches with 429
+before it accepts them. The source gets the same answer as when it exceeds its own rate. Nothing that was accepted is dropped. Reading goes on by itself as soon as there is
+room again, usually within a second.
+
+**Customers on the same raw partition wait together.** To store a later event of another customer first
+would move the offset past the one that waits. So while a large customer is over its
+limit, the others on its partition are not stored, and intake refuses their events too once the
+partition has no room left. They see a delay and 429, and learn nothing about the reason. Customers on
+other partitions go on, also those that the same consumer reads. The local throughput overlay has 24
+partitions, so fewer customers share one.
+
+The age is a limit for storing more, not a promise that a stored event is published in time. While Kafka
+is down, what is stored already waits as long as that lasts.
+
+If the database does not say how much waits, nothing is stored until it does.
+
+These gauges have no customer in them. Create alarms for `held` and `unverified` and for a high `oldest`:
+
+| Gauge | Meaning |
+| --- | --- |
+| `auditflow.enrichment.publication.waiting` | Stored events that wait for publication, without those of a customer with a batch that failed its check, until it caught up |
+| `auditflow.enrichment.publication.oldest` | Seconds that the oldest of them has waited |
+| `auditflow.enrichment.publication.blocked` | Stored events of the customers that `waiting` leaves out. Compare it with the limits after a failed check. |
+| `auditflow.enrichment.publication.blocked.oldest` | Seconds that the oldest of those has waited |
+| `auditflow.enrichment.publication.held` | Raw partitions of this task that wait. `kafka.consumer.fetch.manager.records.lag.max` does not see the backlog of such a partition. |
+| `auditflow.enrichment.publication.unverified` | Batches that failed their check |
+
+### A batch that fails its check
+
+If the stored evidence of a batch no longer matches its receipt, nothing of it is sent. It stays pending
+with its payload, and so does everything later of that customer, because alerts must keep their order.
+The database keeps the time of the first failure in `refused_at`, also after a later settlement. Enrichment logs an
+error with the ID of the publication every 30 seconds, and `publication.unverified` stays above zero.
+
+Only a repair helps, and that can take long. So the limits above do not apply to this customer, and its events
+take no room from the others. They are still stored and searchable, but cause no alerts. The gauges `blocked` and
+`blocked.oldest` show how many there are and how long the first has waited.
+
+The customers on its partition go on as usual until the first of the three limits after a failed check is reached. **From then on the
+whole raw partition waits**, as described above: nothing more of any customer in it is stored, searchable or
+alerted, and intake refuses their events with 429 once the partition has no room left. That lasts until the
+repair. Nothing that was accepted is dropped, as long as the raw topic keeps it. Customers on other partitions are not affected, except others with a
+failed batch, who share the total. As with the usual limits, no customer gets more of it than would be left for one more.
+
+These limits protect the disk of the database, because the payload of every waiting batch is kept until it is published, and the
+time that it takes to count and skip the batches. A customer with 2,000 events per second reaches 5,000,000 events
+after about 40 minutes, and 10,000 batches as well if each has 500 events. Smaller batches are used up sooner. So repair a failed batch at once.
+
+After the repair the backlog is published in order. More is stored meanwhile, so the usual limits return only when
+what waits is within them again. Other customers keep their turns during all this. A copy of enrichment that
+starts after the repair does not know about it. It applies the limits as soon as what
+came before the repair is gone, and the partition of this customer may then wait until the rest is published.
+
+```sql
+SELECT id, customer_id, refused_at, attempts, cardinality(event_ids) FROM event_publications
+ WHERE refused_at IS NOT NULL AND acknowledged_at IS NULL;
+```
+
+**A release can cause this too**, if it changes how SQL is redacted or how an event is written as JSON. Enrichment and alerting both write
+each event again with the code of the running release and compare the result with the stored evidence. Enrichment then holds back an intact
+batch of the other release. Alerting is worse: it raises no alert for such an event and leaves no trace of that. So never let two releases with
+different forms work on the same events. Upgrade in this order:
+
+1. Stop intake.
+2. Wait until the lag of enrichment on the raw topic and the gauges `publication.waiting` and `publication.blocked` are zero. The gauges are up to 15 seconds old.
+3. Wait until the lag of alerting on the enriched topic is zero.
+4. Stop all copies of enrichment and alerting, and start the new ones.
+5. Start intake.
+
+To go back to the older release, follow the same steps. If the new release already holds back batches of the older one, stop intake first. Then run only the older
+enrichment and alerting until what it stored is published and read. Batches that the newer release stored fail the check there, and need the newer one again.
 
 ## Resuming from storage
 
@@ -331,6 +432,6 @@ WHERE customer_id = ? AND acknowledged_at IS NULL;
 
 Monitor unsettled receipts alongside raw and enriched consumer lag and dead letters. Resolve unavailable dependencies and restart the worker. A failed validation leaves the batch pending and blocks later batches for that customer. Investigate its canonical evidence and receipts through the restricted reconciliation path. Never mark a failed batch acknowledged, rewrite immutable objects or publish quarantined input. Treat any unresolved discrepancy as a failed verification.
 
-The Docker tests use synthetic data. `PublicationQueueIntegrationTest` exercises rollback, competing workers, stale claims and malformed evidence. `EnrichmentPipelineIntegrationTest` interrupts the publisher before send and rejects local settlement after Kafka accepts the record. It compares deliveries with the exact evidence lines, including the physical retry.
+The Docker tests use synthetic data. `PublicationLimitsIntegrationTest` fills the backlog up to each limit. `PublicationTakeoverIntegrationTest` runs two copies as processes of their own and kills the one that is publishing. `PublicationQueueIntegrationTest` exercises rollback, competing workers, stale claims and malformed evidence. `EnrichmentPipelineIntegrationTest` interrupts the publisher before send and rejects local settlement after Kafka accepts the record. It compares deliveries with the exact evidence lines, including the physical retry.
 
-The isolated V16 run passed 148 selected tests in 122 seconds with zero skips. The restart scenario used two customers with a shared event ID. Three canonical events produced three settled receipts and four Kafka records, including one byte-identical retry after the 30-second lease expired. One conflicting submission remained quarantined. No obligation remained pending. This test restarts the publication workers within a running service. Process-level recovery and downstream notification reconciliation require the separate end-to-end check.
+The isolated V16 run passed 148 selected tests in 122 seconds with zero skips. The restart scenario used two customers with a shared event ID. Three canonical events produced three settled receipts and four Kafka records, including one byte-identical retry after the lease expired, which was 30 seconds then. One conflicting submission remained quarantined. No obligation remained pending. This test restarts the publication workers within a running service. Process-level recovery and downstream notification reconciliation require the separate end-to-end check.

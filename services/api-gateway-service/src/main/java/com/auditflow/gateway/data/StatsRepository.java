@@ -43,7 +43,7 @@ public class StatsRepository {
 
     public Stats stats(String customerId, Instant from, Instant to) {
         Instant before = from.minus(Duration.between(from, to));
-        return heavy.lookUp(customerId, () -> tenant.read(customerId, jdbc -> {
+        return heavy.lookUp(customerId, place -> tenant.read(customerId, place, jdbc -> {
             EventCounts events = EventCounts.of(jdbc, customerId, from, to);
             EventCounts earlier = EventCounts.of(jdbc, customerId, before, from);
             Map<String, Long> byRisk = events.by(Dimension.RISK);
