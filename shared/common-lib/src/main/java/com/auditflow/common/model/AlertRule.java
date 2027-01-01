@@ -2,8 +2,8 @@ package com.auditflow.common.model;
 
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.enums.RiskLevel;
-import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
+import tools.jackson.databind.annotation.JsonDeserialize;
+import tools.jackson.databind.annotation.JsonPOJOBuilder;
 
 import java.util.List;
 import java.util.Objects;

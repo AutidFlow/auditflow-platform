@@ -7,10 +7,12 @@ import java.net.URI;
  * console's Cognito session (ID, access and refresh tokens) lives in the
  * browser's sessionStorage, which any script running on this origin can
  * read, so the policy's job is to make sure only our own bundle runs:
- * scripts from this origin only, no inline script, no framing. Styles
- * allow inline because Recharts writes style attributes. The browser may
- * talk to this origin, to the Cognito issuer (discovery, JWKS) and to the
- * hosted UI (the token endpoint), and to nothing else.
+ * nothing is allowed unless it is listed, scripts and styles come from
+ * files of this origin and never from the page itself, and nobody frames
+ * us. (React and Recharts set styles through the DOM, which is not inline
+ * style as a policy means it.) The browser may talk to this origin, to the
+ * Cognito issuer (discovery, JWKS) and to the hosted UI (the token
+ * endpoint), and to nothing else.
  */
 public final class ConsoleCsp {
 
@@ -23,9 +25,9 @@ public final class ConsoleCsp {
             append(connect, origin(props.issuerUri()));
             append(connect, origin(props.hostedUiDomain()));
         }
-        return "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-                + "font-src 'self'; connect-src " + connect + "; frame-ancestors 'none'; base-uri 'self'; "
-                + "form-action 'self'; object-src 'none'";
+        return "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                + "font-src 'self'; connect-src " + connect + "; base-uri 'none'; form-action 'none'; "
+                + "frame-ancestors 'none'";
     }
 
     private static void append(StringBuilder to, String origin) {

@@ -4,33 +4,79 @@ server:
 spring:
   application:
     name: enrichment-service
+  # Both read a body, for as long as it takes, and this port takes none (RequestThreads).
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
+  servlet:
+    multipart:
+      enabled: false
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     consumer:
       group-id: enrichment-service
   datasource:
     url: ${AURORA_JDBC_URL:jdbc:postgresql://localhost:5432/auditflow}
-    username: ${AURORA_USERNAME:auditflow}
-    password: ${AURORA_PASSWORD:auditflow}
-  # Flyway, not spring.sql.init. Three services run the same migrations
-  # against the same database and used to race on CREATE TABLE IF NOT
-  # EXISTS during a compose start or a rolling deploy; Flyway takes a
-  # Postgres advisory lock, so whichever gets there first applies and the
-  # others wait. It also means a version is applied exactly once, so
-  # migrations no longer have to be written to survive being re-run.
+    username: ${AURORA_USERNAME:}
+    password: ${AURORA_PASSWORD:}
+    hikari:
+      # Two copies are supported. ConnectionBudget adds up all services and
+      # keeps this one from starting if the database accepts fewer.
+      maximum-pool-size: ${AUDIT_DATABASE_POOL:10}
+      data-source-properties:
+        # When a row is refused, Postgres quotes all of it in the error, and
+        # errors go to the log. This keeps what customers sent us out of it.
+        logServerErrorDetail: false
+  # Migrations run only in the dedicated schema job, before this service starts.
   flyway:
-    enabled: true
-    locations: classpath:db/migration
-    # An existing dev database created by the old startup script already has
-    # the V1 tables. Baselining stamps it as "V1 applied" instead of failing
-    # on a non-empty schema; a fresh database runs V1 normally.
-    baseline-on-migrate: true
-    baseline-version: 1
+    enabled: false
+
+# Health only, never with details (an unauthenticated probe should learn
+# "UP", not our bootstrap servers or datasource URL). Two groups, two
+# questions:
+#   liveness  - what ECS's container health check hits. livenessState plus
+#               the listener containers: a stopped consumer is a zombie JVM
+#               and a restart is the cure. Deliberately NOT Kafka or Aurora
+#               reachability - a dependency outage must not get every task
+#               killed and replaced into the same outage.
+#   readiness - is this instance able to do its job right now: Kafka
+#               reachable, database reachable. For humans and alarms.
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState,kafkaListeners
+        readiness:
+          include: readinessState,kafkaCluster,db
 
 audit:
+  metrics:
+    # Meters stay in-process. The aws profile exports them to CloudWatch.
+    cloudwatch:
+      enabled: false
+  health:
+    # One describeCluster round trip every five seconds, however many ask for
+    # readiness, bounded so a hung broker turns into DOWN.
+    kafka-timeout: 3s
   ingestion:
     topic: audit-events
   enrichment:
+    # Consumers in this task. The topic has 6 partitions, so more than 6
+    # over all tasks together have nothing to do. Each needs a database
+    # connection and room for a batch of up to 500 events.
+    concurrency: 2
+    # On the fresh-broker throughput profile, combine up to two HTTP batches
+    # into one poll. This never increases the HTTP body or batch limit.
+    max-poll-records: 500
     # Enriched events are republished here for alerting-service. Declared
     # on startup with this retention (per-topic is how MSK Serverless
     # retention works); a week of replay headroom, not storage.
@@ -52,16 +98,46 @@ audit:
       multiplier: 2.0
       max-interval: 8s
       max-retries: 8
+    # How many stored events may wait for their publication to alerting. Beyond
+    # that, a partition of the raw topic is not read any further, its backlog
+    # grows, and intake refuses new batches by its own budget. The total must
+    # be at least twice the share of one customer.
+    publication:
+      max-waiting-per-customer: 20000
+      max-waiting: 100000
+      # Nothing more of a customer is stored behind an event that waits longer.
+      max-age: 15s
+      # A batch whose stored evidence does not match waits for a repair, and so
+      # does everything later of its customer. That much is still stored, so
+      # that customers on the same partition need not wait too. The events of
+      # all such customers together take no room from the others.
+      max-batches-after-failed-check: 10000
+      max-waiting-per-customer-after-failed-check: 5000000
+      max-waiting-after-failed-check: 10000000
+      # How often the backlog is measured and, if partitions wait, logged.
+      report-interval: 15s
+    # How often to compare what is stored with the broker's log, to publish the
+    # time through which everything accepted is stored or set aside, for
+    # operators, and to empty the ledger of accepted events behind storage.
+    # A stored event stays pending in reports until the next comparison.
+    confirm-interval: 1s
   storage:
     s3:
       bucket: ${AUDIT_S3_BUCKET:auditflow-events}
       endpoint: ${AUDIT_S3_ENDPOINT:http://localhost:4566}
       region: ${AWS_REGION:us-east-1}
+      # A batch is one object per customer and day. Up to this many are
+      # written at once.
+      parallel-writes: 16
+      # For all the objects of a batch together. A batch is tried at most
+      # twice between two polls, and max.poll.interval.ms is 5 minutes.
+      write-timeout: 30s
   retention:
     # Queryable metadata in Aurora. S3 evidence is Object-Locked for the
     # infra's object_lock_retention_days (365 default) and never expired
     # automatically; Aurora keeps a little longer so reports can always
-    # resolve evidence that is still locked. Purge runs daily, in batches.
+    # resolve evidence that is still locked. Purge runs daily, in batches,
+    # on whichever task gets there first.
     enabled: ${AUDIT_RETENTION_ENABLED:true}
     days: ${AUDIT_RETENTION_DAYS:400}
     batch-size: 5000

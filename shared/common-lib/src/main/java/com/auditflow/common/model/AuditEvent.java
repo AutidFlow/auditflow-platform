@@ -2,10 +2,12 @@ package com.auditflow.common.model;
 
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.enums.RiskLevel;
-import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
-import com.fasterxml.jackson.databind.annotation.JsonPOJOBuilder;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import tools.jackson.databind.annotation.JsonDeserialize;
+import tools.jackson.databind.annotation.JsonPOJOBuilder;
 
 import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -17,11 +19,16 @@ import java.util.Objects;
 @JsonDeserialize(builder = AuditEvent.Builder.class)
 public final class AuditEvent {
 
+    /** The tag that names the row of the risk table that decided. The console shows it as the reason an event was flagged. */
+    public static final String RISK_REASON = "risk.reason";
+
     private final String eventId;
     private final String customerId;
+    private final String sourceId;
     private final String userId;
     private final String sessionId;
     private final Instant timestamp;
+    private final boolean arrivalTimestamp;
     private final EventType type;
     private final String resource;
     private final String action;
@@ -38,9 +45,11 @@ public final class AuditEvent {
     private AuditEvent(Builder builder) {
         this.eventId = builder.eventId;
         this.customerId = builder.customerId;
+        this.sourceId = builder.sourceId;
         this.userId = builder.userId;
         this.sessionId = builder.sessionId;
         this.timestamp = builder.timestamp;
+        this.arrivalTimestamp = builder.arrivalTimestamp;
         this.type = builder.type;
         this.resource = builder.resource;
         this.action = builder.action;
@@ -63,6 +72,11 @@ public final class AuditEvent {
         return customerId;
     }
 
+    /** Verified source within the customer. Absent on legacy records. */
+    public String getSourceId() {
+        return sourceId;
+    }
+
     public String getUserId() {
         return userId;
     }
@@ -73,6 +87,20 @@ public final class AuditEvent {
 
     public Instant getTimestamp() {
         return timestamp;
+    }
+
+    /**
+     * Time shared by live rules and the queryable event, rounded to the nearest
+     * microsecond with ties forward. Evidence and replay checks use {@link #getTimestamp()}.
+     */
+    public Instant recordedTimestamp() {
+        return timestamp.plusNanos(500).truncatedTo(ChronoUnit.MICROS);
+    }
+
+    /** Intake supplied the timestamp. Omit false to preserve explicit and legacy evidence bytes. */
+    @JsonInclude(JsonInclude.Include.NON_DEFAULT)
+    public boolean isArrivalTimestamp() {
+        return arrivalTimestamp;
     }
 
     public EventType getType() {
@@ -131,9 +159,11 @@ public final class AuditEvent {
         return new Builder()
                 .eventId(eventId)
                 .customerId(customerId)
+                .sourceId(sourceId)
                 .userId(userId)
                 .sessionId(sessionId)
                 .timestamp(timestamp)
+                .arrivalTimestamp(arrivalTimestamp)
                 .type(type)
                 .resource(resource)
                 .action(action)
@@ -170,9 +200,11 @@ public final class AuditEvent {
     public static final class Builder {
         private String eventId;
         private String customerId;
+        private String sourceId;
         private String userId;
         private String sessionId;
         private Instant timestamp;
+        private boolean arrivalTimestamp;
         private EventType type;
         private String resource;
         private String action;
@@ -196,6 +228,11 @@ public final class AuditEvent {
             return this;
         }
 
+        public Builder sourceId(String sourceId) {
+            this.sourceId = sourceId;
+            return this;
+        }
+
         public Builder userId(String userId) {
             this.userId = userId;
             return this;
@@ -208,6 +245,11 @@ public final class AuditEvent {
 
         public Builder timestamp(Instant timestamp) {
             this.timestamp = timestamp;
+            return this;
+        }
+
+        public Builder arrivalTimestamp(boolean arrivalTimestamp) {
+            this.arrivalTimestamp = arrivalTimestamp;
             return this;
         }
 

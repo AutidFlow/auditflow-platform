@@ -12,35 +12,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class ControlClassifierTest {
 
-    private final ControlClassifier classifier = new ControlClassifier();
-
     @Test
-    void classifiesDataExportUnderSoc2AndGdpr() {
-        AuditEvent event = AuditEvent.builder()
-                .eventId("evt-1")
-                .customerId("cust-1")
-                .type(EventType.DATA_EXPORT)
-                .timestamp(Instant.now())
-                .build();
-
-        List<ComplianceControl> controls = classifier.classify(event);
-
-        assertThat(controls)
-                .extracting(ComplianceControl::getFramework)
-                .contains("SOC2", "GDPR");
+    void anEventIsEvidenceForTheControlsOfTheCatalogue() {
+        assertThat(controlsOf(false)).contains("SOC2:CC6.7", "GDPR:Art-30").doesNotContain("SOC2:CC7.2");
     }
 
     @Test
-    void returnsNoControlsForUnclassifiedType() {
-        AuditEvent event = AuditEvent.builder()
-                .eventId("evt-2")
-                .customerId("cust-1")
-                .type(EventType.AUTH_EVENT)
-                .timestamp(Instant.now())
-                .build();
+    void anAnomalousEventIsEvidenceOfMonitoringAsWell() {
+        assertThat(controlsOf(true)).contains("SOC2:CC6.7", "SOC2:CC7.2");
+    }
 
-        assertThat(classifier.classify(event))
-                .extracting(ComplianceControl::getControlId)
-                .contains("AC-2", "IA-2");
+    private static List<String> controlsOf(boolean anomalous) {
+        AuditEvent export = AuditEvent.builder().eventId("evt-1").customerId("acme")
+                .timestamp(Instant.parse("2026-09-01T10:00:00Z"))
+                .type(EventType.DATA_EXPORT).anomalous(anomalous).build();
+        return new ControlClassifier().process(export).getControls().stream().map(ComplianceControl::toString).toList();
     }
 }

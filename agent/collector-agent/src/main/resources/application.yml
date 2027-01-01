@@ -11,12 +11,19 @@ spring:
     # and enable the log on the source:
     #   SET GLOBAL log_output = 'TABLE'; SET GLOBAL general_log = 'ON';
     url: ${AGENT_DB_URL:jdbc:mysql://localhost:3306/mysql}
-    username: ${AGENT_DB_USERNAME:root}
-    password: ${AGENT_DB_PASSWORD:root}
+    username: ${AGENT_DB_USERNAME:auditflow_agent}
+    password: ${AGENT_DB_PASSWORD:}
+    hikari:
+      # One read-only session lets the agent identify its own log traffic.
+      maximum-pool-size: 1
+      read-only: true
+      connection-timeout: 10000
 
 agent:
   # Tenant the collected events belong to.
-  customer-id: ${AGENT_CUSTOMER_ID:resistance}
+  customer-id: ${AGENT_CUSTOMER_ID:}
+  # Secure collection also requires AGENT_SOURCE_ID and AGENT_MYSQL_INSTANCE
+  # matching the dedicated instance enrollment. See docs/SOURCES.md.
   # Shows up as the event's resource, e.g. "resistance-mysql".
   resource-name: ${AGENT_RESOURCE_NAME:resistance-mysql}
   poll-ms: 15000
@@ -30,18 +37,21 @@ agent:
   # container filesystem dies with the container, which is exactly the
   # restart it exists to survive.
   checkpoint-file: ${AGENT_CHECKPOINT_FILE:./auditflow-agent.checkpoint}
-  # How far back to start when there is no checkpoint yet. Zero means "start
+  # How far back to start on a first enrollment. Zero means "start
   # at now", because on a first run the existing general log is history
   # nobody asked for and replaying it would flood ingestion. Set something
-  # like PT1H on a first deploy if you do want the recent past. Ignored once
-  # a checkpoint exists - re-applying it on every restart would re-read rows.
+  # like PT1H on a first deploy if you do want the recent past. Coverage still
+  # starts at enrollment. Ignored once a checkpoint exists. When the registry shows
+  # that one was lost, the log is replayed from 28 hours before the last confirmed
+  # time, or from here if that is earlier.
   startup-lookback: ${AGENT_STARTUP_LOOKBACK:PT0S}
   ingestion:
     url: ${AGENT_INGESTION_URL:http://localhost:8081}
-    # The token half of one audit.ingestion.tokens entry on
-    # ingestion-service. Its tenant half must equal agent.customer-id above,
-    # or every event is rejected with 403.
+    # One credential for this enrollment. Deliver through a secret manager.
     token: ${AGENT_INGESTION_TOKEN:}
+    # The local profile permits only loopback and the isolated Compose intake.
+    # Enrolled collection rejects this override.
+    allow-insecure: ${AGENT_INGESTION_ALLOW_INSECURE:false}
 
 logging:
   level:

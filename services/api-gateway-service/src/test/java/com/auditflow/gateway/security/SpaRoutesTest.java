@@ -26,11 +26,8 @@ class SpaRoutesTest {
 
     @Test
     void theDecodedPathIsWhatIsClassified() {
-        MockHttpServletRequest encoded = new MockHttpServletRequest("GET", "/%61pi/v1/operator/customers");
-        assertThat(SpaRoutes.decodedPath(encoded)).isEqualTo("/api/v1/operator/customers");
-        assertThat(SpaRoutes.isSpaRoute(SpaRoutes.decodedPath(encoded))).isFalse();
-
-        MockHttpServletRequest matrix = new MockHttpServletRequest("GET", "/api;x=1/v1/me");
-        assertThat(SpaRoutes.isSpaRoute(SpaRoutes.decodedPath(matrix))).isFalse();
+        assertThat(SpaRoutes.isPage(new MockHttpServletRequest("GET", "/%61pi/v1/operator/customers"))).isFalse();
+        assertThat(SpaRoutes.isPage(new MockHttpServletRequest("GET", "/api;x=1/v1/me"))).isFalse();
+        assertThat(SpaRoutes.isPage(new MockHttpServletRequest("GET", "/%61lerts"))).isTrue();
     }
 }

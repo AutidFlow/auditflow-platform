@@ -1,111 +1,112 @@
 package com.auditflow.ingestion.security;
 
+import com.auditflow.common.model.Identifiers;
+import com.auditflow.ingestion.intake.Source;
+import org.jspecify.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Collections;
-import java.util.LinkedHashMap;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 
 /**
- * The ingestion tokens, each bound to the one tenant it may write as.
+ * Synthetic local fixtures only. Real sources are enrolled through EnrollmentRegistry.
  *
- * <p>A single shared secret was the earlier design, and it made the token
- * an authenticator with nothing to authorise: any holder could post events
- * carrying <em>any</em> customerId. One compromised source - or one
- * customer given the token so they could emit their own events - could
- * forge or poison another customer's audit trail, which is the one thing
- * an audit trail may not permit.
+ * <p>A token that proved no more than "some source we know" would let any
+ * of them write any customer's trail: one source that is broken into, or one
+ * customer given a token for their own events, could forge another's. That
+ * is the one thing an audit trail may not permit, so the tenant half is not
+ * optional.
  *
- * <p>Configured as {@code tenant=token,tenant=token}. Only the first
- * {@code =} splits, so a base64 token keeps its padding.
+ * <p>Configured as {@code tenant=token,tenant=token}. A tenant can have
+ * several tokens, which is how one is replaced without a gap: add the new
+ * one, move the sources over, take the old one out. Only the first {@code =}
+ * of an entry separates, so a base64 token keeps its padding.
  *
- * <p>Tokens are held as SHA-256 digests and compared with
- * {@link MessageDigest#isEqual}: fixed 32-byte comparisons, so neither the
- * length nor a shared prefix of a real token can be read off the timing.
- * {@link #resolve} deliberately checks every entry rather than returning at
- * the first match, so the answer does not arrive sooner for a tenant that
- * happens to be listed first.
+ * <p>Tokens are kept, and looked up, as SHA-256 digests. How long a lookup
+ * takes can only say something about the digest of a guess, and nothing
+ * about how close the guess was.
  */
-public final class TenantTokens {
+final class TenantTokens implements SourceAuthority {
 
-    private static final TenantTokens OPEN = new TenantTokens(Map.of());
+    private static final Logger log = LoggerFactory.getLogger(TenantTokens.class);
 
-    private final Map<String, byte[]> digestByTenant;
+    private static final String SETTING = "audit.ingestion.tokens (AUDIT_INGESTION_TOKENS)";
+    private static final int GUESSABLE_BELOW = 32;
 
-    private TenantTokens(Map<String, byte[]> digestByTenant) {
-        this.digestByTenant = digestByTenant;
+    /** Empty means open, which {@link #parse} only allows on request. */
+    private final Map<String, Source> sourceByDigest;
+
+    private TenantTokens(Map<String, Source> sourceByDigest) {
+        this.sourceByDigest = sourceByDigest;
     }
 
     /**
-     * @param spec {@code tenant=token[,tenant=token...]}; blank means open
-     * @throws IllegalArgumentException on a malformed or duplicated entry,
-     *         at startup rather than on the first request
+     * Fails at startup rather than on somebody's first request. No message
+     * repeats any part of an entry that is wrong: with the two halves
+     * swapped, what looks like the tenant is the token.
+     *
+     * @param spec      {@code tenant=token[,tenant=token...]}
+     * @param allowOpen whether it is acceptable to have no tokens at all
+     * @throws IllegalStateException when it is malformed, or when two tenants would share a token
      */
-    public static TenantTokens parse(String spec) {
-        if (spec == null || spec.isBlank()) {
-            return OPEN;
-        }
-        Map<String, byte[]> digests = new LinkedHashMap<>();
-        for (String entry : spec.split(",")) {
-            String trimmed = entry.trim();
-            if (trimmed.isEmpty()) {
+    static TenantTokens parse(String spec, boolean allowOpen) {
+        Map<String, Source> sources = new HashMap<>();
+        String[] entries = spec.split(",");
+        for (int i = 0; i < entries.length; i++) {
+            if (entries[i].isBlank()) {
                 continue;
             }
-            int separator = trimmed.indexOf('=');
-            if (separator < 0) {
-                throw new IllegalArgumentException(
-                        "audit.ingestion.tokens entry is not tenant=token: '" + redact(trimmed) + "'");
+            String[] halves = entries[i].split("=", 2);
+            String tenant = halves[0].trim();
+            String token = halves.length < 2 ? "" : halves[1].trim();
+            if (token.isEmpty() || !Identifiers.isValid(tenant)) {
+                throw new IllegalStateException("entry " + (i + 1) + " of " + SETTING
+                        + " is not tenant=token, where the tenant is " + Identifiers.DESCRIPTION);
             }
-            String tenant = trimmed.substring(0, separator).trim();
-            String token = trimmed.substring(separator + 1).trim();
-            if (tenant.isEmpty() || token.isEmpty()) {
-                throw new IllegalArgumentException(
-                        "audit.ingestion.tokens entry has a blank tenant or token: '" + redact(trimmed) + "'");
+            if (token.length() < GUESSABLE_BELOW) {
+                log.warn("The ingestion token of {} has fewer than {} characters and may be guessed. "
+                        + "Replace it with a random one, for example from: openssl rand -hex 32", tenant, GUESSABLE_BELOW);
             }
-            if (digests.putIfAbsent(tenant, sha256(token)) != null) {
-                throw new IllegalArgumentException(
-                        "audit.ingestion.tokens lists tenant '" + tenant + "' twice");
-            }
-        }
-        return digests.isEmpty() ? OPEN : new TenantTokens(Collections.unmodifiableMap(digests));
-    }
-
-    /** No tokens configured: every request is accepted and bound to no tenant. Local development only. */
-    public boolean isOpen() {
-        return digestByTenant.isEmpty();
-    }
-
-    public Set<String> tenants() {
-        return digestByTenant.keySet();
-    }
-
-    /** @return the tenant this token belongs to, or empty if it belongs to none */
-    public Optional<String> resolve(String presented) {
-        byte[] presentedDigest = sha256(presented == null ? "" : presented);
-        String match = null;
-        for (Map.Entry<String, byte[]> entry : digestByTenant.entrySet()) {
-            // no early exit: every request costs the same number of comparisons
-            if (MessageDigest.isEqual(entry.getValue(), presentedDigest)) {
-                match = entry.getKey();
+            Source previous = sources.put(HexFormat.of().formatHex(digest(token)), new Source(tenant));
+            if (previous != null) {
+                throw new IllegalStateException(previous.tenant() + " and " + tenant + " have the same token in "
+                        + SETTING + "; a token has to say which tenant it belongs to");
             }
         }
-        return Optional.ofNullable(match);
+        if (!sources.isEmpty()) {
+            log.info("{} ingestion token(s) configured, for {}", sources.size(),
+                    sources.values().stream().map(Source::tenant).distinct().sorted().toList());
+        } else if (allowOpen) {
+            log.warn("{} is empty: ingestion is OPEN and takes events for any customer from anybody. "
+                    + "Only for a developer's machine.", SETTING);
+        } else {
+            throw new IllegalStateException(SETTING + " is empty, so anybody could write any customer's audit trail. "
+                    + "Set it to tenant=token[,tenant=token...]. On a developer's machine, "
+                    + "audit.ingestion.allow-open=true runs without.");
+        }
+        return new TenantTokens(Map.copyOf(sources));
     }
 
-    private static byte[] sha256(String value) {
+    /** @return who the token belongs to, or empty when it is nobody's */
+    @Override
+    public Optional<Source> resolve(@Nullable String presented) {
+        if (sourceByDigest.isEmpty()) {
+            return Optional.of(Source.ANYONE);
+        }
+        return Optional.ofNullable(presented).map(token -> sourceByDigest.get(HexFormat.of().formatHex(digest(token))));
+    }
+
+    static byte[] digest(String token) {
         try {
-            return MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8));
         } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
+            throw new IllegalStateException("SHA-256 is part of every Java", e);
         }
-    }
-
-    /** Never put a configured secret in an exception message. */
-    private static String redact(String entry) {
-        int separator = entry.indexOf('=');
-        return separator < 0 ? "<no '=' in entry>" : entry.substring(0, separator + 1) + "...";
     }
 }

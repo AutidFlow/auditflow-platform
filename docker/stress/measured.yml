@@ -1,0 +1,59 @@
+# For measured runs only, on top of compose.yml.
+services:
+  # The loader calls each copy of intake and of the gateway by its own name.
+  ingestion-service:
+    scale: ${INTAKE_COPIES:-1}
+    environment:
+      AUDIT_INGESTION_TENANT_RATE_LIMIT_EVENTS_PER_SECOND: ${CUSTOMER_RATE_LIMIT:-6000}
+      AUDIT_INGESTION_TENANT_RATE_LIMIT_BURST: ${CUSTOMER_BURST:-20000}
+  enrichment-service:
+    scale: ${ENRICHMENT_COPIES:-1}
+  alerting-service:
+    scale: ${ALERTING_COPIES:-1}
+  api-gateway-service:
+    scale: ${GATEWAY_COPIES:-1}
+  postgres:
+    # The time at which a row became visible is not in the row. now() is the start of its transaction.
+    command: ["postgres", "-c", "track_commit_timestamp=on"]
+    mem_limit: ${DATABASE_MEMORY_MB:-384}m
+  loader:
+    environment:
+      LARGEST: ${LARGEST:-}
+      PROJECT: ${PROJECT:-}
+      REVISION: ${REVISION:-}
+      RATE: ${RATE:-}
+      BATCH: ${BATCH:-}
+      LARGEST_PERCENT: ${LARGEST_PERCENT:-}
+      WARMUP_SECONDS: ${WARMUP_SECONDS:-}
+      MEASURE_SECONDS: ${MEASURE_SECONDS:-}
+      BURST_RATE: ${BURST_RATE:-}
+      BURST_SECONDS: ${BURST_SECONDS:-}
+      AFTER_BURST_SECONDS: ${AFTER_BURST_SECONDS:-}
+      DRAIN_SECONDS: ${DRAIN_SECONDS:-}
+      INTAKE_COPIES: ${INTAKE_COPIES:-}
+      ENRICHMENT_COPIES: ${ENRICHMENT_COPIES:-}
+      ALERTING_COPIES: ${ALERTING_COPIES:-}
+      GATEWAY_COPIES: ${GATEWAY_COPIES:-}
+      LOSE: ${LOSE:-}
+      LOST_SECONDS: ${LOST_SECONDS:-}
+      LOSS_RULE: ${LOSS_RULE:-}
+      DATABASE_MEMORY_MB: ${DATABASE_MEMORY_MB:-}
+      CUSTOMER_RATE_LIMIT: ${CUSTOMER_RATE_LIMIT:-}
+      CUSTOMER_BURST: ${CUSTOMER_BURST:-}
+      QUALIFICATION: ${QUALIFICATION:-}
+      LIVE_READER: ${LIVE_READER:-}
+      AUDITORS: ${AUDITORS:-}
+      HOLD_REPORT: ${HOLD_REPORT:-}
+      DIAGNOSE: ${DIAGNOSE:-}
+      ANALYZE_AT: ${ANALYZE_AT:-}
+      ANALYZE_TABLES: ${ANALYZE_TABLES:-}
+      PAUSE_STAGE: ${PAUSE_STAGE:-}
+      PAUSE_AT: ${PAUSE_AT:-}
+      PAUSE_SECONDS: ${PAUSE_SECONDS:-}
+      ACCEPT_LIMIT_MS: ${ACCEPT_LIMIT_MS:-}
+      SCHEDULE_LIMIT_MS: ${SCHEDULE_LIMIT_MS:-}
+      SEARCH_LIMIT_MS: ${SEARCH_LIMIT_MS:-}
+      EMPTY_LIMIT_SECONDS: ${EMPTY_LIMIT_SECONDS:-}
+      CLOCK_LIMIT_MS: ${CLOCK_LIMIT_MS:-}
+      OWN_DELAY_LIMIT_MS: ${OWN_DELAY_LIMIT_MS:-}
+      OTHER_CPU_LIMIT_PERCENT: ${OTHER_CPU_LIMIT_PERCENT:-}

@@ -22,6 +22,20 @@ const PLATFORM: PlatformStats = {
 };
 
 describe('operator', () => {
+  it('opens only platform pages until an operator without a customer role requests support access', async () => {
+    const { fetchMock } = renderApp('/audit-log?userId=prior', {
+      'GET /api/v1/me': () => jsonResponse({ ...OPERATOR, roles: ['USER', 'OPERATOR'] }),
+      'GET /api/v1/operator/stats': () => jsonResponse(PLATFORM),
+      'GET /api/v1/operator/customers': () => jsonResponse(CUSTOMERS),
+    }, { me: OPERATOR });
+    await screen.findByRole('table', { name: 'Customers' });
+    expect(screen.queryByRole('link', { name: 'Audit log' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Reports' })).toBeNull();
+    expect(screen.queryByText('Auditor')).toBeNull();
+    expect(callsTo(fetchMock, 'GET', '/api/v1/audit-logs')).toHaveLength(0);
+    expect(callsTo(fetchMock, 'GET', '/api/v1/stats')).toHaveLength(0);
+  });
+
   it('shows the platform and every customer, sortable and searchable', async () => {
     const user = userEvent.setup();
     renderApp(
@@ -57,6 +71,7 @@ describe('operator', () => {
   it('"view as" switches the console to that customer and lands on their dashboard', async () => {
     const user = userEvent.setup();
     const acting: (string | undefined)[] = [];
+    const reasons: string[] = [];
     const { fetchMock } = renderApp(
       '/operator?range=30d',
       {
@@ -65,6 +80,7 @@ describe('operator', () => {
         'GET /api/v1/operator/customers': () => jsonResponse(CUSTOMERS),
         'GET /api/v1/stats': (_url, init) => {
           acting.push(headersOf(init)['x-acting-customer-id']);
+          reasons.push(headersOf(init)['x-acting-reason']);
           return jsonResponse(STATS);
         },
         'GET /api/v1/alerts': () => jsonResponse([]),
@@ -75,19 +91,51 @@ describe('operator', () => {
     await screen.findByRole('table', { name: 'Customers' });
     const operatorCallsBefore = callsTo(fetchMock, 'GET', '/api/v1/operator/customers').length;
     await user.click(screen.getAllByRole('button', { name: 'View as' })[0]);
+    const reason = 'Support #42 / accès';
+    expect(screen.getByRole('dialog', { name: 'View as Acme Corp' })).toHaveTextContent('The customer can see your reason');
+    const open = screen.getByRole('button', { name: 'Open read-only view' });
+    expect(open).toBeDisabled();
+    await user.type(screen.getByLabelText('Reason for access'), reason);
+    await user.click(open);
 
     expect(await screen.findByRole('heading', { name: 'Dashboard' })).toBeInTheDocument();
-    // the operator page left before the scope changed: no wasted refetch of its queries
+    // no wasted refetch of the operator queries when entering a customer view
     expect(callsTo(fetchMock, 'GET', '/api/v1/operator/customers')).toHaveLength(operatorCallsBefore);
     expect(await screen.findByText(/Viewing/)).toHaveTextContent('Viewing Acme Corp as an operator');
     await waitFor(() => expect(acting).toContain('acme'));
+    expect(reasons).toEqual([encodeURIComponent(reason)]);
     expect(screen.getByText('Last 30 days', { exact: false })).toBeInTheDocument();
-    expect(sessionStorage.getItem('auditflow.actingAs')).toBe('"acme"');
+    expect(JSON.parse(sessionStorage.getItem('auditflow.actingAs')!)).toEqual({ customerId: 'acme', reason });
+  });
+
+  it('keeps the original scope on a refused request', async () => {
+    const user = userEvent.setup();
+    const { fetchMock } = renderApp('/operator', {
+      'GET /api/v1/me': (_url, init) => headersOf(init)['x-acting-customer-id']
+        ? jsonResponse({ error: 'forbidden', message: 'Access was refused' }, 403) : jsonResponse(OPERATOR),
+      'GET /api/v1/operator/stats': () => jsonResponse(PLATFORM),
+      'GET /api/v1/operator/customers': () => jsonResponse(CUSTOMERS),
+    }, { me: OPERATOR });
+    await user.click((await screen.findAllByRole('button', { name: 'View as' }))[0]);
+    await user.type(screen.getByLabelText('Reason for access'), 'Ticket 123');
+    await user.click(screen.getByRole('button', { name: 'Open read-only view' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Access was refused');
+    expect(sessionStorage.getItem('auditflow.actingAs')).toBeNull();
+    expect(callsTo(fetchMock, 'GET', '/api/v1/stats')).toHaveLength(0);
   });
 
   it('a plain user is told the page is not for them', async () => {
-    renderApp('/operator', {}, { me: RESISTANCE });
+    const { fetchMock } = renderApp('/operator', {}, { me: RESISTANCE });
     expect(await screen.findByText('Not allowed')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Operator' })).not.toBeInTheDocument();
+    expect(callsTo(fetchMock, 'GET', '/api/v1/operator/customers')).toHaveLength(0);
+    expect(callsTo(fetchMock, 'GET', '/api/v1/operator/stats')).toHaveLength(0);
+  });
+
+  it('never loads platform-wide data under another customer’s banner', async () => {
+    const { fetchMock } = renderApp('/operator', {}, { me: { ...OPERATOR, actingAs: 'acme' }, actingAs: 'acme' });
+    expect(await screen.findByText('Customer view is active')).toBeInTheDocument();
+    expect(callsTo(fetchMock, 'GET', '/api/v1/operator/customers')).toHaveLength(0);
+    expect(callsTo(fetchMock, 'GET', '/api/v1/operator/stats')).toHaveLength(0);
   });
 });

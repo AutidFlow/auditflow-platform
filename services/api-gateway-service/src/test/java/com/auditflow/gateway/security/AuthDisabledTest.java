@@ -1,23 +1,18 @@
 package com.auditflow.gateway.security;
 
-import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.test.mock.mockito.MockBean;
-import com.auditflow.gateway.data.AuditLogRepository;
-import com.auditflow.gateway.data.AlertHistoryRepository;
-import org.springframework.test.web.servlet.MockMvc;
+import com.auditflow.gateway.DatabaseTest;
 import com.auditflow.gateway.controllers.RequestScope;
+import org.junit.jupiter.api.Test;
+import org.springframework.http.MediaType;
 
 import java.net.URI;
-import java.util.Optional;
+import java.time.Instant;
+import java.util.List;
 
 import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.hamcrest.Matchers.containsString;
-import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.verifyNoInteractions;
-import static org.mockito.Mockito.when;
+import static org.hamcrest.Matchers.equalTo;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -26,25 +21,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-/** The default profile: open, customer from the dev header. */
-@SpringBootTest(properties = {"spring.flyway.enabled=false",
-        "management.health.db.enabled=false"})
-@AutoConfigureMockMvc
-class AuthDisabledTest {
-
-    @MockBean
-    private AuditLogRepository auditLogRepository;
-    @MockBean
-    private AlertHistoryRepository alertHistoryRepository;
-    @MockBean
-    private com.auditflow.gateway.data.AlertRuleRepository alertRuleRepository;
-    @MockBean
-    private com.auditflow.gateway.data.CustomerRepository customerRepository;
-    @MockBean
-    private com.auditflow.gateway.data.OperatorRepository operatorRepository;
-
-    @Autowired
-    private MockMvc mockMvc;
+/** Explicit local fixtures only. */
+class AuthDisabledTest extends DatabaseTest {
 
     @Test
     void requestsWithoutTokensAreAccepted() throws Exception {
@@ -53,13 +31,52 @@ class AuthDisabledTest {
 
     @Test
     void customerComesFromTheDevHeader() throws Exception {
-        when(customerRepository.findName("local-dev")).thenReturn(Optional.of("Local Dev Co"));
+        insert("customers", "customer_id", "local-dev", "name", "Local Dev Co");
         mockMvc.perform(get("/api/v1/me").header(CurrentCustomer.DEV_HEADER, "local-dev"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.customerId").value("local-dev"))
                 .andExpect(jsonPath("$.customerName").value("Local Dev Co"))
-                .andExpect(jsonPath("$.roles").value(contains("USER")))
+                .andExpect(jsonPath("$.roles").value(contains("USER", "AUDITOR")))
+                .andExpect(jsonPath("$.permissions").value(equalTo(List.of())))
                 .andExpect(jsonPath("$.subject").doesNotExist());
+    }
+
+    @Test
+    void customerRolesAreCaseInsensitiveAndSeparateFromOperatorAccess() throws Exception {
+        mockMvc.perform(as("acme", "Admin", get("/api/v1/me")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.roles").value(contains("USER", "ADMIN")))
+                .andExpect(jsonPath("$.permissions").value(containsInAnyOrder("PREVIEW_RULES", "EXPORT_REPORTS", "MANAGE_RULES")));
+        mockMvc.perform(as("acme", "Admin", get("/api/v1/operator/customers"))).andExpect(status().isForbidden());
+        mockMvc.perform(as("acme", " Operator , aNaLYst ", get("/api/v1/me")))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.roles").value(contains("USER", "ANALYST", "OPERATOR")))
+                .andExpect(jsonPath("$.permissions").value(containsInAnyOrder("PREVIEW_RULES", "EXPORT_REPORTS")));
+        for (String roles : List.of("Auditor", "unknown", "customer-admins", "admin,analyst", "auditor,admin")) {
+            mockMvc.perform(as("acme", roles, get("/api/v1/me")))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.roles").value(contains("USER", "AUDITOR")))
+                    .andExpect(jsonPath("$.permissions").value(equalTo(List.of())));
+        }
+        mockMvc.perform(as("acme", "admin", get("/api/v1/me")).header(Roles.DEV_ROLES_HEADER, "analyst,operator"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.roles").value(contains("USER", "AUDITOR", "OPERATOR")))
+                .andExpect(jsonPath("$.permissions").value(equalTo(List.of())));
+    }
+
+    @Test
+    void theDefaultRoleCanReadButCannotPreviewOrExport() throws Exception {
+        mockMvc.perform(as("acme", get("/api/v1/reports/soc2/summary"))).andExpect(status().isOk());
+        for (var request : List.of(get("/api/v1/reports/soc2"),
+                post("/api/v1/alert-rules/dry-run").contentType(MediaType.APPLICATION_JSON).content("{}"),
+                post("/api/v1/alert-rules/validate").contentType(MediaType.APPLICATION_JSON).content("{}"),
+                post("/api/v1/alert-rules").contentType(MediaType.APPLICATION_JSON).content("{\"name\":\"New\"}"))) {
+            mockMvc.perform(as("acme", request))
+                    .andExpect(status().isForbidden())
+                    .andExpect(jsonPath("$.error").value("forbidden"));
+        }
+        mockMvc.perform(as("acme", "analyst", delete("/api/v1/alert-rules/absent")))
+                .andExpect(status().isForbidden()).andExpect(jsonPath("$.error").value("forbidden"));
     }
 
     @Test
@@ -75,7 +92,8 @@ class AuthDisabledTest {
         mockMvc.perform(get("/api/v1/me").header(CurrentCustomer.DEV_HEADER, "platform")
                         .header(Roles.DEV_ROLES_HEADER, "Operator"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.roles").value(contains("USER", "OPERATOR")));
+                .andExpect(jsonPath("$.roles").value(contains("USER", "AUDITOR", "OPERATOR")))
+                .andExpect(jsonPath("$.permissions").value(equalTo(List.of())));
         mockMvc.perform(get("/api/v1/operator/customers").header(CurrentCustomer.DEV_HEADER, "platform")
                         .header(Roles.DEV_ROLES_HEADER, "operator"))
                 .andExpect(status().isOk());
@@ -89,20 +107,23 @@ class AuthDisabledTest {
 
     @Test
     void anOperatorActsAsAnotherCustomerThroughTheActingHeader() throws Exception {
-        when(customerRepository.findName("acme")).thenReturn(Optional.of("Acme Corp"));
+        insert("customers", "customer_id", "acme", "name", "Acme Corp");
+        event("evt-1", "acme", Instant.now());
         mockMvc.perform(get("/api/v1/me").header(CurrentCustomer.DEV_HEADER, "platform")
-                        .header(Roles.DEV_ROLES_HEADER, "operator")
-                        .header(RequestScope.ACTING_HEADER, "acme"))
+                        .header(Roles.DEV_ROLES_HEADER, "admin,operator")
+                        .header(RequestScope.ACTING_HEADER, "acme").header(RequestScope.REASON_HEADER, "ticket"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.customerId").value("platform"))
+                .andExpect(jsonPath("$.roles").value(contains("USER", "ADMIN", "OPERATOR")))
+                .andExpect(jsonPath("$.permissions").value(equalTo(List.of())))
                 .andExpect(jsonPath("$.actingAs").value("acme"))
                 .andExpect(jsonPath("$.actingAsName").value("Acme Corp"));
         // the queries run as the acting customer
         mockMvc.perform(get("/api/v1/audit-logs").header(CurrentCustomer.DEV_HEADER, "platform")
                         .header(Roles.DEV_ROLES_HEADER, "operator")
-                        .header(RequestScope.ACTING_HEADER, "acme"))
-                .andExpect(status().isOk());
-        verify(auditLogRepository).find("acme", AuditLogRepository.AuditLogFilter.NONE, 100);
+                        .header(RequestScope.ACTING_HEADER, "acme").header(RequestScope.REASON_HEADER, "ticket"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[0].eventId").value("evt-1"));
 
         mockMvc.perform(get("/api/v1/audit-logs").header(CurrentCustomer.DEV_HEADER, "other-co")
                         .header(RequestScope.ACTING_HEADER, "acme"))
@@ -129,11 +150,26 @@ class AuthDisabledTest {
 
     @Test
     void actingAsIsReadOnlyInOpenModeToo() throws Exception {
+        insert("alert_rules", "rule_id", "r-1", "customer_id", "acme", "name", "Failed login");
         mockMvc.perform(delete("/api/v1/alert-rules/r-1").header(CurrentCustomer.DEV_HEADER, "platform")
-                        .header(Roles.DEV_ROLES_HEADER, "operator").header(RequestScope.ACTING_HEADER, "acme"))
+                        .header(Roles.DEV_ROLES_HEADER, "admin,operator")
+                        .header(RequestScope.ACTING_HEADER, "acme").header(RequestScope.REASON_HEADER, "ticket"))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.message").value(containsString("read-only")));
-        verifyNoInteractions(alertRuleRepository);
+        mockMvc.perform(as("platform", "admin,operator", get("/api/v1/reports/soc2"))
+                        .header(RequestScope.ACTING_HEADER, "acme").header(RequestScope.REASON_HEADER, "ticket"))
+                .andExpect(status().isForbidden()).andExpect(header().doesNotExist("Content-Disposition"));
+        mockMvc.perform(get("/api/v1/alert-rules/r-1").header(CurrentCustomer.DEV_HEADER, "acme")).andExpect(status().isOk());
+    }
+
+    /** The header ends up in queries, logs and file names, so it has to look like a customer id here too. */
+    @Test
+    void aCustomerIdThatCannotBeOneIsRefused() throws Exception {
+        for (String id : new String[]{"a/b", "x' OR '1'='1", "a".repeat(65)}) {
+            mockMvc.perform(get("/api/v1/me").header(CurrentCustomer.DEV_HEADER, id))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error").value("bad_request"));
+        }
     }
 
     @Test

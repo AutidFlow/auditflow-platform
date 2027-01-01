@@ -3,6 +3,8 @@ package com.auditflow.agent;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.scheduling.annotation.EnableScheduling;
+import org.springframework.context.annotation.Bean;
+import org.springframework.core.env.Environment;
 
 /**
  * The pull-based half of AuditFlow's intake story. Applications you own
@@ -18,6 +20,11 @@ import org.springframework.scheduling.annotation.EnableScheduling;
 @SpringBootApplication
 @EnableScheduling
 public class AgentApplication {
+
+    @Bean
+    SourceBinding sourceBinding(Environment environment) {
+        return SourceBinding.configured(environment);
+    }
 
     public static void main(String[] args) {
         SpringApplication.run(AgentApplication.class, args);

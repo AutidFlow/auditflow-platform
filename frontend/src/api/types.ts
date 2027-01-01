@@ -5,15 +5,21 @@ export interface ConsoleConfig {
   issuerUri?: string;
   clientId?: string;
   hostedUiDomain?: string;
+  idleSignOutMinutes?: number;
 }
 
-export type Role = 'USER' | 'OPERATOR';
+export const CUSTOMER_ROLES = ['AUDITOR', 'ANALYST', 'ADMIN'] as const;
+export type CustomerRole = (typeof CUSTOMER_ROLES)[number];
+export type Role = 'USER' | 'OPERATOR' | CustomerRole;
+export type Permission = 'PREVIEW_RULES' | 'EXPORT_REPORTS' | 'MANAGE_RULES';
 
 export interface Me {
   customerId: string;
+  grantVersion?: string;
   customerName?: string | null;
   subject?: string | null;
   roles: Role[];
+  permissions: Permission[];
   actingAs?: string | null;
   actingAsName?: string | null;
 }
@@ -38,7 +44,13 @@ export interface AuditLogRow {
   controls: string | null;
 }
 
-export interface AuditLogFilter {
+/** Older pages start after the last ID in the preceding page. */
+export interface PageFilter {
+  olderThan?: string;
+  limit?: number;
+}
+
+export interface AuditLogFilter extends PageFilter {
   type?: string;
   riskLevel?: string;
   userId?: string;
@@ -46,8 +58,10 @@ export interface AuditLogFilter {
   q?: string;
   from?: string;
   to?: string;
-  limit?: number;
 }
+
+export const DELIVERY_STATES = ['PENDING', 'SENT', 'PARTIAL', 'FAILED', 'SUPPRESSED'] as const;
+export type Delivery = (typeof DELIVERY_STATES)[number];
 
 export interface AlertRow {
   alertId: string;
@@ -57,25 +71,47 @@ export interface AlertRow {
   triggeredAt: string;
   notifiedChannels: string | null;
   ruleChannels: string | null;
+  delivery: Delivery;
+  deliveredAt: string | null;
+  /** Evidence matched when the alert was recorded, independent of event retention. */
+  evidenceVerified: boolean;
+  evidenceKey: string | null;
+  evidenceSha256: string | null;
+  /** Null if the exact event is unavailable or this is a legacy alert. */
+  event: AuditLogRow | null;
 }
 
-export interface AlertFilter {
+export interface AlertFilter extends PageFilter {
   ruleId?: string;
+  delivery?: Delivery;
   from?: string;
   to?: string;
-  limit?: number;
+}
+
+export interface EventContext {
+  sourceId: string | null;
+  ipAddress: string | null;
+  userAgent: string | null;
+  location: string | null;
+  query: string | null;
+  tags: Record<string, string> | null;
+  recordedAt: string | null;
+  evidenceKey: string | null;
+  evidenceSha256: string | null;
 }
 
 export interface AuditLogDetail {
   event: AuditLogRow;
+  context: EventContext;
   alerts: AlertRow[];
 }
 
 export interface AlertDetail {
   alert: AlertRow;
-  event: AuditLogRow | null;
+  context: EventContext | null;
   configuredChannels: string[];
   notifiedChannels: string[];
+  /** Configured channels without a recorded success. Actual delivery can be uncertain. */
   undeliveredChannels: string[];
 }
 
@@ -115,6 +151,7 @@ export interface RuleValidation {
 export interface DryRun {
   from: string;
   to: string;
+  complete: boolean;
   scanned: number;
   matched: number;
   sample: AuditLogRow[];
@@ -123,16 +160,25 @@ export interface DryRun {
 export interface Totals {
   events: number;
   alerts: number;
+  undelivered: number;
   critical: number;
   anomalous: number;
   users: number;
 }
 
-export interface DayBucket {
-  day: string;
+interface Bucket {
   events: number;
   alerts: number;
+  anomalous: number;
   byRisk: Record<string, number>;
+}
+
+export interface DayBucket extends Bucket {
+  day: string;
+}
+
+export interface HourBucket extends Bucket {
+  hour: string;
 }
 
 export interface NameCount {
@@ -145,6 +191,9 @@ export interface Stats {
   totals: Totals;
   previous: Totals;
   perDay: DayBucket[];
+  perHour: HourBucket[];
+  /** Indexed by weekday (Monday first) and hour, both UTC. */
+  byHourOfWeek: number[][];
   byType: Record<string, number>;
   byRisk: Record<string, number>;
   byControl: Record<string, number>;
@@ -152,14 +201,73 @@ export interface Stats {
   topResources: NameCount[];
 }
 
+export interface ReportFramework {
+  id: string;
+  title: string;
+  source: string;
+  controls: { id: string; title: string }[];
+}
+
 export interface ReportSummary {
   framework: string;
+  title: string;
   from: string;
   to: string;
   events: number;
-  byControl: Record<string, number>;
+  controls: { id: string; title: string | null; events: number }[];
   byRisk: Record<string, number>;
   byType: Record<string, number>;
+  coverage: ReportCoverage;
+}
+
+export type CoverageStatus = 'COMPLETE' | 'UNVERIFIED' | 'INCOMPLETE';
+
+/** What the ledger can hold, apart from a first enrollment. Every one needs its words in ReportCoverage.tsx. */
+export type GapReason = 'CHECKPOINT_LOST' | 'LOG_REPLACED' | 'RECORDING_OFF' | 'EVENTS_REFUSED' | 'LEDGER_BEHIND'
+  | 'TIMES_UNCERTAIN';
+export type InterruptionReason = 'RECORDS_EXPIRED' | 'TOPIC_REPLACED' | 'OWNER_UNKNOWN';
+
+/** Lists can be cut. The counts next to them say how many there are. */
+export interface ReportCoverage {
+  status: CoverageStatus;
+  /** null when no part of the period is confirmed */
+  confirmedThrough: string | null;
+  expiredBefore: string | null;
+  /** Accepted and not stored yet, at most: a group of events that reaches into the period counts as a whole */
+  pendingCount: number;
+  /** Accepted and lost, counted in the same way */
+  lostCount: number;
+  setAside: number;
+  setAsideUndated: number;
+  /** Not in the report because another event has the same ID */
+  conflictCount: number;
+  conflictsUndated: number;
+  interruptions: { to: string; reason: InterruptionReason }[];
+  interruptionCount: number;
+  gapCount: number;
+  sources: {
+    sourceId: string;
+    kind: string;
+    status: CoverageStatus;
+    coveredFrom: string | null;
+    coveredThrough: string | null;
+    gaps: { from: string; to: string; reason: GapReason }[];
+    gapCount: number;
+  }[];
+  sourceCount: number;
+}
+
+export interface AccessLogEntry {
+  entryId: string;
+  at: string;
+  lastAt: string;
+  times: number;
+  actor: string;
+  operator: boolean;
+  action: 'VIEWED' | 'REPORT_DOWNLOADED' | 'RULE_CREATED' | 'RULE_CHANGED' | 'RULE_DELETED';
+  target: string;
+  reason: string | null;
+  detail: Record<string, unknown> | null;
 }
 
 export interface OperatorCustomer {

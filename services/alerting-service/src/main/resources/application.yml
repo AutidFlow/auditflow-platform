@@ -4,52 +4,123 @@ server:
 spring:
   application:
     name: alerting-service
+  # Both read a body, for as long as it takes, and this port takes none (RequestThreads).
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
+  servlet:
+    multipart:
+      enabled: false
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     consumer:
       group-id: alerting-service
   datasource:
-    # Same Aurora as enrichment: alert_rules is where rules live (the file
-    # below is synced into it) and alert_history records every alert.
+    # The sender reads alert_rules and records outcomes in alert_history.
     url: ${AURORA_JDBC_URL:jdbc:postgresql://localhost:5432/auditflow}
-    username: ${AURORA_USERNAME:auditflow}
-    password: ${AURORA_PASSWORD:auditflow}
-  # Flyway, not spring.sql.init. Three services run the same migrations
-  # against the same database and used to race on CREATE TABLE IF NOT
-  # EXISTS during a compose start or a rolling deploy; Flyway takes a
-  # Postgres advisory lock, so whichever gets there first applies and the
-  # others wait. It also means a version is applied exactly once, so
-  # migrations no longer have to be written to survive being re-run.
+    username: ${AURORA_USERNAME:}
+    password: ${AURORA_PASSWORD:}
+    hikari:
+      # Two copies are supported. ConnectionBudget adds up all services and
+      # keeps this one from starting if the database accepts fewer.
+      maximum-pool-size: ${AUDIT_DATABASE_POOL:10}
+      data-source-properties:
+        logServerErrorDetail: false
+  # Migrations run only in the dedicated schema job, before this service starts.
   flyway:
-    enabled: true
-    locations: classpath:db/migration
-    # An existing dev database created by the old startup script already has
-    # the V1 tables. Baselining stamps it as "V1 applied" instead of failing
-    # on a non-empty schema; a fresh database runs V1 normally.
-    baseline-on-migrate: true
-    baseline-version: 1
+    enabled: false
+
+# Health only, never with details (an unauthenticated probe should learn
+# "UP", not our bootstrap servers or datasource URL). Two groups, two
+# questions:
+#   liveness  - what ECS's container health check hits. livenessState plus
+#               the listener containers: a stopped consumer is a zombie JVM
+#               and a restart is the cure. Deliberately NOT Kafka or Aurora
+#               reachability - a dependency outage must not get every task
+#               killed and replaced into the same outage.
+#   readiness - is this instance able to do its job right now: Kafka
+#               reachable, database reachable. For humans and alarms.
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState,kafkaListeners
+        readiness:
+          include: readinessState,kafkaCluster,db
 
 audit:
+  metrics:
+    # Meters stay in-process. The aws profile exports them to CloudWatch.
+    cloudwatch:
+      enabled: false
+  health:
+    # One describeCluster round trip every five seconds, however many ask for
+    # readiness, bounded so a hung broker turns into DOWN.
+    kafka-timeout: 3s
+  console:
+    # Trusted HTTPS origin required when a real delivery route is configured.
+    base-url: ${AUDIT_CONSOLE_URL:}
   alerting:
     # Where enrichment-service republishes enriched events.
     enriched-topic: audit-events-enriched
-    # Seed: a JSON array of AlertRule objects (see rules.example.json),
-    # inserted into alert_rules on startup for any customer that has no
-    # rules yet, and never re-applied after that - so an edit or a delete
-    # made through the API is not undone by the next deploy. The table is
-    # what alerting matches against; manage rules through the gateway's
-    # /api/v1/alert-rules.
-    rules-file: ${ALERT_RULES_FILE:classpath:rules.example.json}
+    # Where an event goes whose alerts still cannot be recorded after the
+    # retries below. Declared on startup with this retention.
+    dead-letter-topic: audit-events-enriched.DLT
+    dead-letter-topic-partitions: 6
+    dead-letter-topic-retention: 7d
+    delivery-timeout: 10s
+    # About 40 seconds of back-off in total: long enough for a database
+    # failover, short enough to stay well inside max.poll.interval.ms
+    # (5 min) so the partition is not rebalanced away.
+    retry:
+      initial-interval: 500ms
+      multiplier: 2.0
+      max-interval: 8s
+      max-retries: 8
+    # Rule provisioning belongs to the gateway and the separate demo fixture.
     # How often the in-memory rule set is reloaded from alert_rules
     # (ISO-8601 duration: @Scheduled does not accept the "30s" shorthand).
     rules-refresh: PT30S
+    # Once a rule has alerted, its next alerts are recorded for this long
+    # and nobody is told. The first one after that says how many there were.
+    # 0 tells people about every single one.
+    cooldown: 5m
+    delivery:
+      # Alerts on their way at the same time in this instance, and never two
+      # of one customer in all instances. Customers whose last attempt took
+      # longer than a second share half of the workers, or half of the time
+      # of a single one.
+      workers: 8
+      # If the instance dies, the other alerts of a customer wait this long
+      # too, plus one poll-interval. It can be short, because others skip an
+      # active send even if the lease expires before the channel responds.
+      lease: 15s
+      # A new alert is sent at once. This finds the others: the ones to be
+      # tried again, and those of an instance that died.
+      poll-interval: 5s
+      # Then the alert is given up on. The waits in between grow threefold
+      # and add up to the window: 15 s, 45 s, 2, 7 and 20 minutes.
+      max-attempts: 6
+      retry-window: 30m
+    # A kill switch. When enabled, suppress all sends and record non-delivery.
+    log-only: false
     slack:
-      # Incoming-webhook URL. Blank = log only (dev default). A secret -
-      # inject from the environment, never commit it.
-      webhook-url: ${ALERT_SLACK_WEBHOOK_URL:}
+      # Each customer's incoming webhook: acme=https://hooks.slack.com/...,globex=https://...
+      # Secrets - inject from the environment, never commit them.
+      customer-webhooks: ${ALERT_SLACK_WEBHOOKS:}
     email:
-      # SES sender (must be verified in SES) and recipients. Blank sender =
-      # log only (dev default).
+      # Each customer's recipients: acme=a@acme.example;b@acme.example,globex=...
+      customer-recipients: ${ALERT_EMAILS:}
+      # SES sender (must be verified in SES). Without one, e-mail is not
+      # configured for anybody.
       from: ${ALERT_EMAIL_FROM:}
-      to: ${ALERT_EMAIL_TO:}
       region: ${AWS_REGION:us-east-1}

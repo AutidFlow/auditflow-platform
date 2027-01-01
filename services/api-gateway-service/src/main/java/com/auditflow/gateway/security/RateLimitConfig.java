@@ -10,7 +10,7 @@ import org.springframework.context.annotation.Configuration;
 import org.springframework.core.Ordered;
 
 /**
- * The gateway's half of the shared rate limiter: a prefix, some defaults,
+ * The gateway's half of the shared rate limiter: some defaults
  * and where in the chain it sits. The filter itself lives in common-lib.
  *
  * <p>Registered ahead of everything else so a brute-force or a runaway
@@ -49,7 +49,7 @@ public class RateLimitConfig {
     FilterRegistrationBean<RateLimitFilter> rateLimitFilter(GatewayRateLimitProperties props) {
         RateLimitFilter filter = new RateLimitFilter(new RateLimitSettings(
                 props.enabled(), props.requestsPerSecond(), props.burst(),
-                props.maxTrackedClients(), props.clientIpHeader(), "/api/"));
+                props.maxTrackedClients(), props.clientIpHeader()));
 
         FilterRegistrationBean<RateLimitFilter> registration = new FilterRegistrationBean<>(filter);
         registration.setOrder(Ordered.HIGHEST_PRECEDENCE + 10);

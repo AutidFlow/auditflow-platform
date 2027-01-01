@@ -1,63 +1,101 @@
 package com.auditflow.enrichment.adapters;
 
-import com.auditflow.common.interfaces.DataSink;
+import com.auditflow.common.json.AuditJson;
+import com.auditflow.common.json.EvidenceJson;
 import com.auditflow.common.model.AuditEvent;
+import com.auditflow.common.model.Identifiers;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.core.annotation.Order;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
- * Republishes each enriched event - now carrying risk level, controls and
- * the anomaly flag - to the topic alerting-service consumes. Modelled as a
- * {@link DataSink} so it rides the same fan-out as S3 and Aurora, and
- * ordered last so an event is persisted before anyone is paged about it.
- * A send that is not acknowledged throws, which makes the listener retry
- * the record rather than silently skipping the alert.
+ * Republishes each event with its risk, controls and tags to the topic
+ * alerting-service consumes. Without the raw log line: no rule can use it,
+ * and Kafka is not where it is kept.
+ *
+ * <p>Everything is handed to the producer first and waited for once, so a
+ * batch costs about one round trip. An event Kafka does not acknowledge
+ * throws, and the publisher does the batch again: a second alert is caught
+ * further on, a missing one is not.
  */
+// Never register as a raw-batch sink. Only committed publication records may be sent.
 @Component
-// Last, and an explicit number rather than LOWEST_PRECEDENCE: an unordered
-// bean also sorts as LOWEST_PRECEDENCE, so "last" was a tie the container
-// broke however it liked. Alerting must not fire on an event that is not
-// yet stored - that is a page with no evidence behind it.
-@Order(30)
-public class EnrichedTopicSink implements DataSink {
+class EnrichedTopicSink {
 
-    private final KafkaTemplate<String, AuditEvent> kafkaTemplate;
+    /** Only exact, already minimized evidence can reach the byte-array producer. */
+    static final class Line {
+        private final String customerId;
+        private final byte[] bytes;
+
+        Line(String customerId, String eventId, String digest, byte[] bytes) {
+            this.customerId = customerId;
+            this.bytes = bytes.clone();
+            if (!Identifiers.isValid(customerId) || !EvidenceJson.sha256(this.bytes).equals(digest)) {
+                throw invalid();
+            }
+            try {
+                var event = AuditJson.mapper().readValue(this.bytes, AuditEvent.class);
+                if (customerId.equals(event.getCustomerId()) && event.getEventId().equals(eventId)
+                        && Arrays.equals(this.bytes, EvidenceJson.line(event))) {
+                    return;
+                }
+            } catch (RuntimeException ignored) {
+                // Parser exceptions may quote private data. Report only the integrity failure.
+            }
+            throw invalid();
+        }
+
+        static IllegalStateException invalid() {
+            return new IllegalStateException("Invalid publication evidence");
+        }
+    }
+
+    private final KafkaTemplate<String, byte[]> kafkaTemplate;
     private final String topic;
     private final Duration ackTimeout;
 
-    public EnrichedTopicSink(KafkaTemplate<String, AuditEvent> enrichedEventKafkaTemplate,
-                             @Value("${audit.enrichment.enriched-topic:audit-events-enriched}") String topic,
-                             @Value("${audit.enrichment.ack-timeout:10s}") Duration ackTimeout) {
+    EnrichedTopicSink(KafkaTemplate<String, byte[]> enrichedEventKafkaTemplate,
+                      @Value("${audit.enrichment.enriched-topic:audit-events-enriched}") String topic,
+                      @Value("${audit.enrichment.ack-timeout:10s}") Duration ackTimeout) {
         this.kafkaTemplate = enrichedEventKafkaTemplate;
         this.topic = topic;
         this.ackTimeout = ackTimeout;
     }
 
-    @Override
-    public void write(AuditEvent event) {
+    /** How long {@link #write} waits for all acknowledgements together. */
+    Duration ackTimeout() {
+        return ackTimeout;
+    }
+
+    void write(List<Line> events) {
+        long start = System.nanoTime();
+        List<CompletableFuture<?>> sends = new ArrayList<>(events.size());
         try {
-            kafkaTemplate.send(topic, event.getCustomerId(), event).get(ackTimeout.toMillis(), TimeUnit.MILLISECONDS);
+            for (Line event : events) {
+                // After a standstill another copy may have sent these events, and later ones too
+                if (System.nanoTime() - start >= ackTimeout.toNanos()) {
+                    throw new TimeoutException();
+                }
+                sends.add(kafkaTemplate.send(topic, event.customerId, event.bytes));
+            }
+            CompletableFuture.allOf(sends.toArray(CompletableFuture[]::new))
+                    .get(Math.max(0, ackTimeout.toNanos() - (System.nanoTime() - start)), TimeUnit.NANOSECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IllegalStateException("Interrupted republishing enriched event " + event.getEventId(), e);
-        } catch (Exception e) {
-            throw new IllegalStateException("Enriched event " + event.getEventId() + " not acknowledged by Kafka", e);
+            throw new IllegalStateException("interrupted while republishing", e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("not acknowledged by Kafka", e.getCause());
+        } catch (TimeoutException e) {
+            throw new IllegalStateException("not acknowledged by Kafka within " + ackTimeout, e);
         }
-    }
-
-    @Override
-    public void writeBatch(List<AuditEvent> events) {
-        events.forEach(this::write);
-    }
-
-    @Override
-    public String sinkName() {
-        return "kafka-enriched";
     }
 }

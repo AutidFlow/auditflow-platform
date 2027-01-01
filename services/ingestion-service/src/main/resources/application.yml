@@ -1,13 +1,60 @@
 server:
   port: 8081
+  tomcat:
+    # Whoever makes one of them wait gets only a part (RequestThreads): one customer 125,
+    # which is half, and refused bodies that are still arriving 50, which is 250 less
+    # max-in-flight and two tenths. All customers together get 175, so 25 are free of
+    # these. Health probes are never counted. They wait for nothing. The start fails if
+    # these settings leave the other customers nothing.
+    threads:
+      max: 250
+    # The longest wait for the next byte of a body
+    connection-timeout: 10s
+    keep-alive-timeout: 20s
 
 spring:
   application:
     name: ingestion-service
+  # Both read a body, for as long as it takes, before anything here has judged the request.
+  mvc:
+    formcontent:
+      filter:
+        enabled: false
+  servlet:
+    multipart:
+      enabled: false
   kafka:
     bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
 
+# Health only, never with details (an unauthenticated probe should learn
+# "UP", not our bootstrap servers). Liveness is what ECS's container health
+# check hits: livenessState alone - "is this process still serving?" - so a
+# broker outage cannot get every task killed and replaced into the same
+# outage. Readiness adds the Kafka probe: a source that asks it learns
+# whether a POST would be accepted (202) or refused (503) right now.
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,kafkaCluster,enrollment,acceptedLedger
+
 audit:
+  metrics:
+    # Meters stay in-process. The aws profile exports them to CloudWatch.
+    cloudwatch:
+      enabled: false
+  health:
+    # One describeCluster round trip every five seconds, however many ask for
+    # readiness, bounded so a hung broker turns into DOWN.
+    kafka-timeout: 3s
   ingestion:
     topic: audit-events
     # Declared on startup with this retention (MSK Serverless retention is
@@ -15,19 +62,28 @@ audit:
     # a week is replay headroom for an enrichment outage, not storage.
     topic-partitions: 6
     topic-retention: 7d
-    # How long a POST waits for the broker to acknowledge before answering
-    # 503 (the caller retries). Bounded so a Kafka outage fails fast.
+    # How long a POST waits for Kafka to have its events before it is
+    # answered 503 and sent again by its source.
     ack-timeout: 10s
-    delivery-timeout: 10s
-    # Tokens every event source must present as X-Audit-Token, each bound to
-    # the one customer it may write as: "tenant=token,tenant=token". A token
-    # that authenticates but authorises nothing lets any source forge any
-    # customer's audit trail, which is the one thing an audit trail may not
-    # allow - so the tenant half is not optional.
-    # Empty = open, for local development only.
+    # How much is taken on at once: one permit for every 64 KB of a request's
+    # body, at least one per request. What does not fit is a 503 at once.
+    # Each such request holds a Tomcat thread while it waits for Kafka, so
+    # this has to stay below eight tenths of server.tomcat.threads.max: the
+    # rest reads refused bodies, looks up credentials and answers the
+    # health probes while a broker is down.
+    max-in-flight: 150
+    # For all of a body. By then, events that are not complete are a 503 and a
+    # coverage claim is a 408. Both are sent again.
+    body-timeout: 20s
+    # An event older than this is refused. It is the retention of the
+    # audit_events table: the next nightly purge would delete an older one
+    # right after we called it stored.
+    max-age: 400d
+    # Only the isolated local profile accepts synthetic token mappings.
+    # Other environments require the primary PostgreSQL enrollment registry.
     tokens: ${AUDIT_INGESTION_TOKENS:}
-    # Per source IP: sources are few and chatty (one POST per event), so
-    # generous - the point is one runaway source cannot starve the rest.
+    allow-open: false
+    # Requests, per source address.
     rate-limit:
       enabled: true
       requests-per-second: 200
@@ -36,3 +92,15 @@ audit:
       # See the gateway's comment: only set this to a header a proxy you
       # control overwrites. Nothing proxies to ingestion today.
       client-ip-header: ""
+    # What a collector asks and claims about its coverage, per source. It
+    # needs a few for each page of its log.
+    coverage-rate-limit:
+      requests-per-second: 10
+      burst: 100
+    # Events, per tenant, however they are spread over requests: one tenant
+    # must not fill the pipeline all of them share. All tasks count together,
+    # in the enrollment database. Only the local profile counts for itself.
+    # A customer that sends 4,000/s for 30 seconds needs more, such as 3000 and 60000.
+    tenant-rate-limit:
+      events-per-second: 2000
+      burst: 20000

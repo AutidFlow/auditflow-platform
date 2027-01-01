@@ -1,0 +1,596 @@
+<!doctype html>
+<html lang="en" data-register="blueprint">
+<head>
+<title>AuditFlow · An event from source to evidence</title>
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; img-src data:; base-uri 'none'; form-action 'none'">
+<link rel="stylesheet" href="kit.css" data-ve-kit>
+<style>
+/*FONT_DATA*/
+:root { --accent:#086644; --accent-dim:#deefe6; --bg:#f9faf6; --text:#152a23; --text-dim:#50645b; --surface:#ffffff; --border:#cbd9cf; --border-bright:#6a8074; color-scheme:light }
+@media(prefers-color-scheme:dark) {
+  :root { --accent:#87e2ae; --accent-dim:#203c31; --bg:#101b17; --text:#edf7f1; --text-dim:#b1c4b9; --surface:#182720; --border:#385244; --border-bright:#7d9a86; color-scheme:dark }
+}
+body, body :is(h1,h2,h3,button,label,input,textarea,select),body svg text { font-family:Atkinson,"Trebuchet MS",sans-serif }
+body :is(code,.ve-label,.eyebrow,.meta,.stamp,.fig-n) { font-family:"Atkinson Mono",Consolas,monospace }
+body main { max-width:1180px; padding-top:var(--s-5) }
+body main > header { margin-bottom:var(--s-4); padding-bottom:0 }
+body main > figure.ve-steps { margin-top:var(--s-4) }
+body h1 { max-width:none; text-wrap:balance; font-size:clamp(2rem,4.4vw,3.5rem); letter-spacing:-.04em; line-height:1.06 }
+body h2 { text-wrap:balance; line-height:1.1 }
+body header p.lead { max-width:68ch; margin-top:var(--s-3) }
+body p.eyebrow { color:var(--accent) }
+body a,body code { overflow-wrap:anywhere }
+body .guide a,body .sources a { color:var(--accent); text-underline-offset:3px }
+body .ve-toc a { font-family:Atkinson,sans-serif }
+body section,body header { scroll-margin-top:6rem }
+body :focus-visible { outline:3px solid var(--accent); outline-offset:3px }
+body .frame { background-color:var(--surface) }
+body .ve-cap { min-height:3em }
+body .ve-cap li { line-height:1.45 }
+body .guide :is(button,select,input,textarea) { color:var(--text); background:var(--surface); border:1px solid var(--border-bright); border-radius:var(--r-1); min-height:42px; padding:var(--s-2) var(--s-3); font:inherit; min-width:0; max-width:100% }
+body .guide :is(select,input,textarea) { width:100%; display:block; margin-top:var(--s-2) }
+body .guide label { display:block; font-weight:600 }
+body .guide label :is(input,textarea,select) { font-weight:400 }
+body .guide button { cursor:pointer; font-size:var(--t-small); font-weight:600; line-height:1.3; overflow-wrap:anywhere }
+body .guide button:hover { background:var(--accent-dim); border-color:var(--accent); color:var(--text) }
+body .guide button:disabled { color:var(--text-dim); cursor:default; background:var(--bg); border-color:var(--border) }
+body .guide button.primary,body .guide button[aria-pressed=true] { color:var(--bg); background:var(--accent); border-color:var(--accent) }
+body .guide button.primary:disabled { background:var(--bg); color:var(--text-dim); border-color:var(--border) }
+.fields,.asides,.explorer,.writer { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--s-4) }
+.asides { margin:var(--s-5) 0 }
+.asides details { padding-top:var(--s-3); border-top:1px solid var(--border-bright) }
+.asides summary { font-weight:600; cursor:pointer }
+.asides p { color:var(--text-dim); font-size:var(--t-small); margin:var(--s-2) 0 }
+.ledger { border-block:1px solid var(--border-bright); background-color:var(--surface); padding:var(--s-4) }
+#access .platform { display:flex; align-items:center; gap:var(--s-2); margin-top:var(--s-3); cursor:pointer }
+#access .platform input { width:1.15rem; height:1.15rem; min-height:0; margin:0; accent-color:var(--accent) }
+.stamp { font-size:var(--t-small); color:var(--accent); overflow-wrap:anywhere }
+#runHeader { display:flex; flex-wrap:wrap; align-items:end; justify-content:space-between; gap:var(--s-3); margin-bottom:var(--s-4) }
+#runHeader label { flex:0 1 21rem; min-width:0 }
+#runFacts { color:var(--text-dim); font-size:var(--t-small); margin-bottom:var(--s-2); font-variant-numeric:tabular-nums }
+#runComparison { width:100%; margin-top:var(--s-5); border-collapse:collapse; font-variant-numeric:tabular-nums }
+#runComparison caption { text-align:left; font-weight:700; margin-bottom:var(--s-2) }
+#runComparison :is(th,td) { padding:var(--s-2); border-bottom:1px solid var(--border); text-align:right }
+#runComparison thead th { color:var(--text-dim); font-size:var(--t-small); line-height:1.25 }
+#runComparison th:first-child { text-align:left }
+#runRows tr[aria-current=true] { background:var(--accent-dim); box-shadow:inset 3px 0 var(--accent) }
+#runRows tr[aria-current=true] th,#runScope b { color:var(--accent) }
+#runRows td { white-space:nowrap }
+#runProgress { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--s-3); margin-top:var(--s-3) }
+#runProgress span { font-size:var(--t-small);color:var(--text-dim) }
+#runProgress strong { display:block; color:var(--text); font-size:clamp(1.2rem,3vw,2rem); font-variant-numeric:tabular-nums }
+#runPlot { width:100%; height:clamp(140px,21vw,220px); display:block; cursor:crosshair; overflow:visible }
+#runPlot path { vector-effect:non-scaling-stroke }
+#runPlot .grid { stroke:var(--border); stroke-width:1; fill:none }
+#runArea { fill:var(--accent-dim) }
+#runProfile { fill:none; stroke:var(--accent); stroke-width:2 }
+#runCursor { stroke:var(--text);stroke-width:1.5; stroke-dasharray:4 3 }
+#runScale { display:flex; justify-content:space-between; flex-wrap:wrap; gap:var(--s-1); margin-bottom:var(--s-2) }
+#runScale span,#runAxis { font-size:var(--t-small); font-variant-numeric:tabular-nums; color:var(--text-dim) }
+#runAxis { display:flex; justify-content:space-between; margin-top:var(--s-1) }
+#load .guide input[type=range] { accent-color:var(--accent); padding-inline:0; margin-top:0; cursor:pointer }
+@media (max-width:560px) {
+  #runProgress { grid-template-columns:1fr }
+  #runProgress div { display:flex; align-items:center; justify-content:space-between }
+}
+.steps { display:grid; grid-template-columns:repeat(4,1fr); gap:var(--s-2); margin-block:var(--s-5) }
+.steps div { min-width:0; padding:var(--s-3); border:1px dashed var(--border-bright); border-radius:var(--r-1); color:var(--text-dim) }
+.steps div.pass { border:1px solid var(--accent); background:var(--accent-dim); color:var(--text) }
+.steps div.stop { border:2px solid var(--risk); color:var(--text) }
+.steps strong,.steps span { display:block }
+.steps span { font-size:var(--t-small); margin-top:var(--s-1) }
+.explorer { grid-template-columns:minmax(0,1fr) minmax(0,1.85fr); margin-top:var(--s-4); gap:var(--s-5) }
+.writer { grid-template-columns:minmax(0,1fr) minmax(0,1.25fr); gap:var(--s-5) }
+.guide p { margin:var(--s-3) 0; overflow-wrap:anywhere }
+.guide h3 { margin:var(--s-2) 0; font-size:var(--t-h3); overflow-wrap:anywhere }
+.actions { display:flex; gap:var(--s-2); align-items:center; flex-wrap:wrap; margin:var(--s-3) 0 }
+.stack { display:grid; gap:var(--s-3); min-width:0; align-content:start }
+#results { max-height:23rem; overflow:auto; padding:4px; overscroll-behavior:contain }
+#results button { width:100%; display:block; text-align:left; border-color:transparent; border-bottom-color:var(--border) }
+#results small,#connections small { display:block; font-size:var(--t-label); font-weight:400 }
+#connections { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,13rem),1fr)); gap:var(--s-2); max-height:19rem; overflow:auto; padding:4px }
+#connections button { text-align:left }
+#connections small { margin-bottom:var(--s-1); color:var(--text-dim) }
+#connections strong { display:block; margin-bottom:var(--s-1) }
+#connections span { font-weight:400 }
+#itinerary { list-style:none; margin:0; padding:0; max-height:24rem; overflow:auto; max-width:none }
+#itinerary li { padding:var(--s-3) 0; border-bottom:1px solid var(--border); overflow-wrap:anywhere }
+#itinerary li::before { display:none }
+.guide .hint { color:var(--text-dim); font-size:var(--t-small) }
+.guide textarea { resize:vertical; min-height:7rem }
+#itinerary textarea { min-height:4rem }
+.pan { display:none }
+#preview { white-space:pre-wrap; max-height:22rem; font:var(--t-small)/1.5 "Atkinson Mono",monospace; overflow-wrap:anywhere }
+#selected { scroll-margin-top:6rem }
+@media(max-width:760px){
+  #runHeader label { flex:1 1 100% }
+  #runComparison,#runComparison caption { display:block }
+  #runComparison thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%) }
+  #runRows { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr)); gap:var(--s-2) }
+  #runRows tr { display:block; min-width:0; border:1px solid var(--border); padding:var(--s-2) var(--s-3) }
+  #runRows th { display:block; padding:0 0 var(--s-1); margin-bottom:var(--s-1) }
+  #runRows td { display:flex; justify-content:space-between; align-items:baseline; flex-wrap:wrap; gap:var(--s-1); padding:var(--s-1) 0; border:0; font-size:var(--t-small) }
+  #runRows td::before { content:attr(data-label); color:var(--text-dim) }
+  .asides,.explorer,.writer,.fields {grid-template-columns:1fr}
+  .steps {grid-template-columns:repeat(2,1fr)}
+  #results {max-height:12rem}
+  body .ve-cap { min-height:5em }
+  body main > .pan { display:block; font-size:var(--t-small); color:var(--text-dim); margin-block:var(--s-3) }
+  .ledger {padding:var(--s-3)}
+}
+</style>
+</head>
+<body>
+<nav class="ve-toc" aria-label="Sections"><div><a href="#journey">Event path</a><a href="#access">Access rules</a><a href="#load">Stress test</a><a href="#map">Code map</a><a href="#write">Build a guide</a></div><span class="pos"></span></nav>
+<main>
+<header id="journey">
+<p class="eyebrow">AuditFlow · Engineering guide</p>
+<h1>From failed <span style="white-space:nowrap">sign-in</span> to audit evidence</h1>
+<p class="lead">A source gets a receipt when Kafka accepts the event. <b>Evidence, reports and alerts follow separately.</b> Play through one fictional sign-in.</p>
+</header>
+<p class="pan">Swipe the diagram sideways to follow each step.</p>
+<figure class="ve-steps">
+<ve-flow label="A failed sign-in passes through ingestion, Kafka and enrichment. Separate workers publish the committed evidence before alerting. The gateway reads the indexed event for the console.">
+<ve-node id="source" at="1 1" sub="Login failed" data-s="0 1">Source</ve-node>
+<ve-node id="ingest" at="2 1" sub="Source + fields" data-s="0 1">Ingestion</ve-node>
+<ve-node id="broker" at="3 1" sub="audit-events" data-s="0 2" key>Kafka</ve-node>
+<ve-node id="classify" at="4 1" sub="Risk + controls" data-s="0 3">Enrichment</ve-node>
+<ve-node id="file" at="4 2" sub="S3 · JSONL" data-s="0 4" shape="db">Save file</ve-node>
+<ve-node id="index" at="3 2" sub="Postgres" data-s="0 5" shape="db">Commit event</ve-node>
+<ve-node id="publish" at="2 2" sub="Kafka" data-s="0 6">Send event</ve-node>
+<ve-node id="rules" at="1 2" sub="Rule match" data-s="0 6">Alerting</ve-node>
+<ve-node id="dispatch" at="1 3" sub="Approved routes" data-s="0 7">Delivery</ve-node>
+<ve-node id="gateway" at="3 3" sub="Tenant scope" data-s="0 8">Gateway</ve-node>
+<ve-node id="console" at="4 3" sub="Log + reports" data-s="0 8">Console</ve-node>
+<ve-edge from="source" to="ingest" label="posts" data-s="0 1"/>
+<ve-edge from="ingest" to="broker" label="appends" data-s="0 2" hot/>
+<ve-edge from="broker" to="classify" label="feeds" data-s="0 3" async/>
+<ve-edge from="classify" to="file" label="batches" data-s="0 4"/>
+<ve-edge from="file" to="index" label="then" data-s="0 5"/>
+<ve-edge from="index" to="publish" label="queues" data-s="0 6"/>
+<ve-edge from="publish" to="rules" label="feeds" data-s="0 6" async/>
+<ve-edge from="rules" to="dispatch" label="queues" data-s="0 7"/>
+<ve-edge from="index" to="gateway" label="returns" data-s="0 8"/>
+<ve-edge from="gateway" to="console" label="serves" data-s="0 8"/>
+</ve-flow>
+<div class="ve-player">
+<ol class="ve-cap">
+<li data-n="1/8">Ingestion checks the token’s enrolled customer and source, validates fields and rejects nonempty raw logs.</li>
+<li data-n="2/8">Kafka acknowledges the event and ingestion records its position for this customer. Only then does it return HTTP 202 for this single submission.</li>
+<li data-n="3/8">Enrichment marks LOGIN_FAILURE as medium risk and attaches control references such as SOC2 CC6.1.</li>
+<li data-n="4/8">Enrichment uploads one file per customer and UTC day, then records the confirmed object digest.</li>
+<li data-n="5/8">Postgres commits the first event and its publication together. Conflicts stay separate from rule evaluation.</li>
+<li data-n="6/8">A worker publishes the committed line through Kafka. Alerting verifies the evidence before recording a match.</li>
+<li data-n="7/8">Workers check the customer’s approval for the exact destination before each send, including retries.</li>
+<li data-n="8/8">The console reads through the gateway. The event can appear in a report even when no rule fired.</li>
+</ol>
+<button data-go="-1" aria-label="Previous step">Back</button>
+<button data-play>Play</button>
+<input type="range" aria-label="Event step" min="1" max="8" value="8">
+<button data-go="1" aria-label="Next step">Next</button>
+</div>
+<figcaption><span class="fig-n"></span>The raw consumer may advance before a publication worker gets the Kafka acknowledgement.</figcaption>
+</figure>
+<div class="asides">
+<details><summary>What if the intake receipt gets lost?</summary><p>Retry with the same event ID and timestamp. The database counts the event once per customer. A retry can leave a second evidence object.</p></details>
+<details><summary>How would a report show that something is missing?</summary><p>Each report states its coverage in words. A lost checkpoint, a replaced log or a restarted database leaves a gap with a time and a reason. Only the customer whose source it was sees it. An event that could not be stored makes the period incomplete until it is replayed. One that was accepted and is not stored yet leaves the period unverified. If a database session used another time zone, its events are listed under the wrong time. The period in which they were really written then has a gap too.</p></details>
+<details><summary>What if storage fails?</summary><p>Enrichment retries smaller batches. Check <code>audit-events.DLT</code> after retries. An occupied key without proof needs <a href="PUBLICATION.md#interruptions">independent verification</a>.</p></details>
+<details><summary>Can an alert arrive twice?</summary><p>Yes. A crash after sending but before saving success can trigger a second send. A missing receipt leaves delivery unconfirmed. Compare the receiver’s records.</p></details>
+</div>
+<section id="access">
+<p class="eyebrow">Access rules</p>
+<h2>Who can read, export or change data?</h2>
+<p>Home access requires one current customer role. Auditors can review records and summaries. Analysts can also preview rules and export evidence. Only Admins can save changes to their customer’s rules. Platform access is a separate grant.</p>
+<figure class="guide">
+<div class="ledger">
+<div class="fields">
+<label>Customer role<select id="role"><option value="auditor">Auditor</option><option value="analyst">Analyst</option><option value="admin">Admin</option></select></label>
+<label>Requested action<select id="intent"><optgroup label="Another customer"><option value="other">Read their log</option><option value="change">Edit their rule</option><option value="otherexport">Export their report</option></optgroup><optgroup label="My customer"><option value="own">Read my log</option><option value="preview">Preview my rule</option><option value="ownrule">Edit my rule</option><option value="export">Export my report</option></optgroup></select></label>
+<label>Access record<select id="reason"><option value="yes">Ticket reference supplied</option><option value="none">Missing reason</option><option value="down">Log unavailable</option></select></label>
+</div>
+<label class="platform"><input type="checkbox" id="platform" checked> Also a platform operator</label>
+<div aria-live="polite"><div id="gates" class="steps"></div><p id="result"></p></div>
+<p class="hint">This local simulation assumes a verified session, current grants and available capacity. No service receives these choices.</p>
+</div>
+<figcaption><span class="fig-n"></span>The gateway records an operator’s reason before it reads another customer’s data.</figcaption>
+</figure>
+</section>
+<section id="load">
+<p class="eyebrow">Local Docker · Synthetic data</p>
+<h2>How far behind did storage fall?</h2>
+<p>A Kafka receipt confirms that the batch reached the broker. Choose a run to estimate how many acknowledged events still awaited storage in Postgres at each sample.</p>
+<figure class="guide">
+<div class="ledger">
+<div id="runHeader">
+<label>Timeline<select id="runChoice" aria-controls="runPlot runProgress runRows"></select></label>
+<span id="runFacts"></span>
+</div>
+<div id="runScale"><b id="runTime"></b><span id="runCeiling"></span></div>
+<svg id="runPlot" viewBox="0 0 900 180" preserveAspectRatio="none" role="img" aria-label="Estimated number of acknowledged events still awaiting storage over the run. Explore the samples with the slider below.">
+<path class="grid" d="M0 0H900M0 60H900M0 120H900M0 180H900"/>
+<path id="runArea"/><path id="runProfile"/><path id="runCursor"/>
+</svg>
+<div id="runAxis" aria-hidden="true"></div>
+<input type="range" id="runSeek" min="0" value="0" aria-label="Select a workload sample">
+<div id="runProgress" aria-live="polite">
+<div><span>Acknowledged</span><strong id="runAccepted"></strong></div>
+<div><span>Stored</span><strong id="runStored"></strong></div>
+<div><span>Estimated gap</span><strong id="runGap"></strong></div>
+</div>
+<div class="actions"><button id="runMinute">First minute</button><button id="runPeak">Largest gap</button><button id="runLast">Last sample</button><a href="../docker/stress/README.md">Results and limits</a></div>
+<p class="hint">Postgres was sampled slightly later than the loader, so stored rows can briefly exceed receipts. The chart treats those gaps as zero.</p>
+<table id="runComparison" aria-describedby="runDefinitions">
+<caption>Compare completed runs</caption>
+<thead><tr><th scope="col">Customers</th><th scope="col">Partitions</th><th scope="col">Unique rows</th><th scope="col">Alerts</th><th scope="col">Storage time</th><th scope="col">Peak Kafka lag</th></tr></thead>
+<tbody id="runRows"></tbody>
+</table>
+<p id="runDefinitions" class="hint">Storage time measures the interval between the first and last rows stored in Postgres. Peak Kafka lag is the largest number of records observed waiting across all partitions of the raw topic, including replays.</p>
+<p id="runScope">The checks found <b>0 unexpected customer markers</b> in signed API responses, SOC 2 exports and evidence files. This finding covers only the synthetic data and requests tested. These runs predate the durable publication queue and upload receipts.</p>
+</div>
+<figcaption><span class="fig-n"></span>Move through the samples to compare intake and storage. The offline snapshot contains only aggregate counts.</figcaption>
+</figure>
+</section>
+<section id="map">
+<p class="eyebrow">Understand Anything · Source map</p>
+<h2>Find the code behind a decision</h2>
+<p>Follow a tour stop or search for a class, test or concept. Select a connection to follow the next dependency.</p>
+<figure class="guide">
+<div class="ledger">
+<div class="actions">
+<button id="prev" aria-label="Previous tour stop">Back</button>
+<label for="tour">Tour</label>
+<select id="tour" style="width:auto;flex:1;margin:0"></select>
+<button id="next" aria-label="Next tour stop">Next</button>
+</div>
+<p id="story"></p>
+<div class="actions"><button id="addStop">Add this stop to my guide</button><button id="all">Explore all files</button></div>
+<div class="explorer">
+<div class="stack">
+<label>Search the map<input type="search" id="find" placeholder="Try tenant or evidence" autocomplete="off"></label>
+<label>Layer<select id="layer"><option value="">Every layer</option></select></label>
+<div class="stamp" id="count" role="status"></div>
+<div id="results" aria-label="Matching files"></div>
+</div>
+<div id="selected">
+<div class="stamp" id="kind"></div>
+<h3 tabindex="-1" id="name"></h3>
+<p id="summary"></p>
+<a id="filePath" target="_blank" rel="noreferrer">Open source</a>
+<div class="actions"><button class="primary" id="add">Add to my guide</button><a id="listLink" href="#write">My guide</a></div>
+<p class="ve-label" id="relationLabel">Connections</p>
+<div id="connections" aria-labelledby="relationLabel"></div>
+</div>
+</div>
+</div>
+<figcaption><span class="fig-n"></span>This map covers selected source files and tests in the hardening worktree. Each path opens relative to this checkout.</figcaption>
+</figure>
+</section>
+<section id="write">
+<p class="eyebrow">Build a guide</p>
+<h2>Make a reading list for your team</h2>
+<p>Add a tour stop or individual files above. Adjust the order, write an introduction and export a Markdown document. Keep secrets and customer data out of notes.</p>
+<div class="guide ledger">
+<div class="writer">
+<div class="stack">
+<label>Guide title<input id="title" maxlength="100" value="How AuditFlow works" autocomplete="off"></label>
+<label>What should readers look for?<textarea id="notes" maxlength="2400" autocomplete="off" placeholder="Follow the tenant ID from intake through storage."></textarea></label>
+<div><strong id="picked">Selected files</strong><ol id="itinerary"></ol></div>
+</div>
+<div>
+<strong>Markdown preview</strong>
+<pre id="preview"></pre>
+<div class="actions"><button class="primary" id="download">Download Markdown</button><a href="#map">Find more files</a></div>
+<p class="hint">This page keeps your draft in memory. Download it before leaving. Save the file under <code>docs/</code> for working source links.</p>
+</div>
+</div>
+</div>
+</section>
+<section class="sources" aria-label="Sources">
+<p class="ve-label caps">Sources</p>
+<p><a href="CODE-TOUR.md">Code tour</a> · <a href="SECURITY.md">Security and operations</a> · <a href="../docker/stress/README.md">Stress test results</a> · <a href="graph.md">Regenerate the map</a> · <a href="../.ua/knowledge-graph.json">Knowledge graph</a></p>
+<p><a href="SOURCES.md">Source enrollment and rotation</a> · <a href="DELIVERY.md">Destination approval</a> · <a href="IDENTITY.md">Grant activation and revocation</a></p>
+<p><a href="../services/api-gateway-service/src/main/java/com/auditflow/gateway/controllers/RequestScope.java">Access policy</a> · <a href="../services/enrichment-service/src/main/java/com/auditflow/enrichment/adapters/KafkaConsumerAdapter.java">Processing order</a> · <a href="../shared/common-lib/src/main/resources/compliance/controls.json">Control catalog</a></p>
+<p id="revision"></p>
+</section>
+</main>
+<script type="application/json" id="graph">GRAPH_DATA</script>
+<script type="application/json" id="runData">RUN_DATA</script>
+<script id="guideLogic">
+'use strict';
+const $ = id => document.getElementById(id);
+const runs = JSON.parse($('runData').textContent);
+const format = n => n.toLocaleString('en-US');
+function compareRuns() {
+  const choice = $('runChoice');
+  const headers = $('runComparison').tHead.rows[0].cells;
+  runs.forEach((run,i) => {
+    const { customers, partitions, events, alerts, peakLag, storageMs } = run;
+    const series = partitions === 24 ? 'new' : partitions === 6 ? 'prior' : partitions+' partitions';
+    const name = format(customers)+' customers ('+series+')';
+    choice.add(new Option(name,String(i)));
+    const tr = document.createElement('tr');
+    const heading = document.createElement('th');
+    heading.scope = 'row';
+    heading.textContent = name;
+    tr.append(heading);
+    const duration = Math.floor(storageMs / 60000)+'m '+((storageMs % 60000)/1000).toFixed(3)+'s';
+    const values = [format(partitions), format(events), format(alerts), duration, format(peakLag)];
+    values.forEach((value, j) => {
+      const cell = tr.insertCell();
+      cell.dataset.label = headers[j+1].textContent;
+      cell.textContent = value;
+    });
+    $('runRows').append(tr);
+  });
+  choice.onchange = () => showRun(Number(choice.value));
+  choice.value = '0';
+  showRun(0);
+}
+function showRun(index) {
+  const { events, partitions, samples:rows } = runs[index];
+  const name = $('runChoice').options[index].textContent;
+  for (const [i,row] of [...$('runRows').rows].entries()) {
+    row.setAttribute('aria-current',String(i === index));
+  }
+  $('runFacts').textContent = format(events)+' unique events · '+format(partitions)+' Kafka partitions';
+  $('runPlot').setAttribute('aria-label',name+'. Estimated events awaiting storage. Explore the samples with the slider below.');
+  $('runAxis').replaceChildren();
+  const gap = ([, accepted, stored]) => Math.max(0, accepted - stored);
+  const peak = rows.reduce((best, row, i) => gap(row) > gap(rows[best]) ? i : best, 0);
+  const ceiling = Math.max(1000, Math.ceil(gap(rows[peak])/10000)*10000);
+  const last = rows.length - 1;
+  const x = i => Math.round(900 * (rows[i][0] - rows[0][0]) / (rows[last][0] - rows[0][0]));
+  for (let step = 0; step <= 4; step++) {
+    const tick = document.createElement('span');
+    const t = Math.round(rows[0][0] + step * (rows[last][0] - rows[0][0]) / 4);
+    tick.textContent = Math.floor(t/60)+':'+String(t%60).padStart(2,'0');
+    $('runAxis').append(tick);
+  }
+  const line = rows.map((row, i) => x(i)+' '+(180 - 180*gap(row)/ceiling).toFixed(1)).join('L');
+  $('runCeiling').textContent = 'Gap scale · 0 to '+format(ceiling)+' events';
+  $('runProfile').setAttribute('d', 'M'+line);
+  $('runArea').setAttribute('d', 'M0 180L'+line+'L900 180Z');
+  const slider = $('runSeek');
+  slider.max = String(last);
+  function seek(i) {
+    const [t, accepted, stored] = rows[i];
+    slider.value = String(i);
+    const time = Math.floor(t/60)+' min '+String(t%60).padStart(2,'0')+' s';
+    slider.setAttribute('aria-valuetext',time+' elapsed');
+    $('runTime').textContent = time+' elapsed';
+    $('runCursor').setAttribute('d','M'+x(i)+' 0V180');
+    $('runAccepted').textContent = format(accepted);
+    $('runStored').textContent = format(stored);
+    $('runGap').textContent = format(gap(rows[i]));
+  }
+  slider.oninput = () => seek(Number(slider.value));
+  $('runPlot').onclick = event => {
+    const rect = $('runPlot').getBoundingClientRect();
+    const pos = 900*(event.clientX-rect.left)/rect.width;
+    seek(rows.reduce((best, _, i) => Math.abs(x(i)-pos) < Math.abs(x(best)-pos) ? i : best, 0));
+  };
+  const minute = rows.findIndex(row => row[0] >= 60);
+  $('runMinute').disabled = minute < 0;
+  $('runMinute').onclick = () => seek(minute < 0 ? last : minute);
+  $('runPeak').onclick = () => seek(peak);
+  $('runLast').onclick = () => seek(last);
+  seek(peak);
+}
+compareRuns();
+const make = (tag, text, cls) => {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+};
+function button(label, click) {
+  const el = make('button',label);
+  el.addEventListener('click',click);
+  return el;
+}
+function decision(role, operator, intent, reason) {
+  const cross = ['other','change','otherexport'].includes(intent);
+  const write = ['ownrule','change'].includes(intent);
+  const download = ['export','otherexport'].includes(intent);
+  const gates = [];
+  const pass = (name, detail) => gates.push([name,detail,'pass']);
+  function finish(message, blocked) {
+    for (const title of ['Role','Operation','Access log','Customer data'].slice(gates.length)) {
+      gates.push([title, blocked || 'Skipped', blocked ? 'stop' : '']);
+      blocked = '';
+    }
+    return { gates, message };
+  }
+  if (cross && !operator) return finish('403 Forbidden. Only operators may select a different customer.', 'Role denied');
+  pass('Role', cross ? 'Operator verified' : $('role').selectedOptions[0].textContent);
+  if (cross && (write || download)) return finish('403 Forbidden. An operator viewing another customer cannot change rules or download evidence.', 'Read only');
+  if (write && role !== 'admin') return finish('403 Forbidden. Only customer Admins can save rule changes.', 'Admin required');
+  if ((download || intent === 'preview') && role === 'auditor') return finish('403 Forbidden. Previews and downloads require Analyst or Admin access.', 'Auditor access');
+  pass('Operation', write ? 'Rule change' : download ? 'Export' : intent === 'preview' ? 'Preview' : 'Read');
+  if (cross && reason === 'none') return finish('400 Bad request. Supply a customer-visible reason of up to 200 characters.', 'Reason required');
+  if (download && reason === 'down') return finish('The download stops before the gateway sends any evidence.', 'Log failed');
+  if ((cross || write) && reason === 'down') return finish(cross ? 'The read stops before the gateway releases the customer ID.' : 'The rule change rolls back with the failed history entry.', 'Log failed');
+  if (cross || write || download) pass('Access log', cross ? 'Reason recorded' : download ? 'Export recorded' : 'Rule history');
+  else gates.push(['Access log','No entry needed','']);
+  pass('Customer data', cross ? 'Read only' : 'Own customer');
+  return finish(cross ? 'Allowed. The customer sees the reason in Access history. Repeated views can share one entry and a count.' :
+    write ? 'Allowed. The Admin’s rule change and its history commit together.' :
+    download ? 'Allowed. The request enters access history before the report starts streaming.' :
+    intent === 'preview' ? 'Allowed. The preview evaluates a draft without saving a rule or notifying anyone.' :
+    'Allowed. Ordinary reads by a customer’s own users fall outside this access log.');
+}
+function simulate() {
+  const request = $('intent').value;
+  const audited = ['ownrule','export'].includes(request);
+  $('reason').disabled = request !== 'other' && !audited;
+  $('reason').options[0].textContent = request === 'other' ? 'Ticket reference supplied' : 'Log available';
+  $('reason').options[1].disabled = request !== 'other';
+  if (request !== 'other' && $('reason').value === 'none') $('reason').value = 'yes';
+  const result = decision($('role').value,$('platform').checked,request,$('reason').value);
+  $('gates').replaceChildren(...result.gates.map(([name,detail,status]) => {
+    const box = make('div','',status);
+    box.append(make('strong',name),make('span',detail));
+    return box;
+  }));
+  $('result').textContent = result.message;
+}
+for (const id of ['role','platform','intent','reason']) $(id).onchange = simulate;
+simulate();
+
+const graph = JSON.parse($('graph').textContent);
+const nodes = new Map(graph.nodes.map(n => [n.id,n]));
+const layers = new Map();
+for (const layer of graph.layers) {
+  $('layer').add(new Option(layer.name,layer.id));
+  for (const id of layer.nodeIds) layers.set(id,layer);
+}
+const tour = [...graph.tour].sort((a,b) => a.order-b.order);
+$('tour').add(new Option('All files','-1'));
+tour.forEach((s,i) => $('tour').add(new Option((i+1)+' · '+s.title,i)));
+const fileLink = path => path && path.split('/').every(s => s && s !== '.' && s !== '..')
+  ? '../'+path.split('/').map(s => encodeURIComponent(s).replaceAll('(', '%28').replaceAll(')', '%29')).join('/') : '';
+let current;
+let picks = [];
+const annotations = new Map();
+let group = null;
+const label = n => n.name || n.filePath || n.id;
+const matches = n => [label(n),n.filePath,n.summary,...(n.tags || [])].join(' ').toLowerCase();
+$('revision').textContent = 'Working tree · base '+graph.project.gitCommitHash.slice(0,8)+' · '+graph.nodes.length+' entries · '+graph.edges.length+' connections. Built with Visual Explainer and Understand Anything.';
+function showList(reset = false) {
+  const q = $('find').value.trim().toLowerCase().split(/\s+/);
+  const layer = $('layer').value;
+  const visible = (group ? group.nodeIds.map(id => nodes.get(id)) : graph.nodes).filter(n =>
+    (!layer || layers.get(n.id)?.id === layer) && q.every(term => matches(n).includes(term)));
+  if (reset) current = visible[0];
+  $('count').textContent = visible.length+' of '+nodes.size+' entries';
+  $('results').replaceChildren(...visible.map(n => {
+    const b = button(label(n),() => selectNode(n));
+    b.append(make('small',layers.get(n.id)?.name || n.type));
+    b.setAttribute('aria-pressed',String(n === current));
+    return b;
+  }));
+  if (!visible.length) $('results').append(make('p','No matches. Try a different search or clear the filters.'));
+  showNode();
+}
+function selectNode(n) {
+  current = n;
+  if ((group && !group.nodeIds.includes(n.id)) || $('find').value || $('layer').value) setStop(-1,false);
+  else showList();
+  $('name').focus({preventScroll:true});
+  if (matchMedia('(max-width:760px)').matches) $('selected').scrollIntoView({block:'start'});
+}
+function showNode() {
+  $('selected').hidden = !current;
+  if (!current) return;
+  const n = current;
+  $('name').textContent = label(n);
+  $('summary').textContent = n.summary;
+  $('kind').textContent = (layers.get(n.id)?.name || 'Project')+' · '+n.type;
+  $('filePath').hidden = !fileLink(n.filePath);
+  $('filePath').textContent = n.filePath || '';
+  $('filePath').href = fileLink(n.filePath);
+  const edges = graph.edges.filter(e => e.source === n.id || e.target === n.id);
+  $('relationLabel').textContent = edges.length ? 'Connections · '+edges.length : 'No mapped connections';
+  $('connections').replaceChildren(...edges.map(edge => {
+    const outgoing = n.id === edge.source;
+    const other = nodes.get(outgoing ? edge.target : edge.source);
+    const b = button('',() => selectNode(other));
+    const verb = edge.type.replaceAll('_',' ');
+    b.append(make('small',outgoing ? 'Out · '+verb : 'In · '+verb+' this entry'),make('strong',label(other)));
+    if (edge.description) b.append(make('span',edge.description));
+    return b;
+  }));
+  $('connections').scrollTop = 0;
+  updateActions();
+}
+function setStop(i, reset=true, keepFilters=false) {
+  group = tour[i] || null;
+  $('tour').value = String(i);
+  $('prev').disabled = i <= 0;
+  $('next').disabled = i >= tour.length-1;
+  $('story').textContent = group?.description || 'Search across the mapped files. Follow an incoming or outgoing connection to see the neighboring code.';
+  $('addStop').hidden = !group;
+  if (!keepFilters) {
+    $('layer').value = '';
+    $('find').value = '';
+  }
+  showList(reset);
+  $('results').scrollTop = 0;
+}
+$('find').oninput = $('layer').onchange = () => setStop(-1,true,true);
+$('all').onclick = () => setStop(-1);
+$('tour').onchange = () => setStop(Number($('tour').value));
+$('prev').onclick = () => setStop(Number($('tour').value)-1);
+$('next').onclick = () => setStop(Number($('tour').value)+1);
+
+function updateActions() {
+  $('add').disabled = picks.includes(current);
+  $('add').textContent = $('add').disabled ? 'Added to guide' : 'Add to my guide';
+  $('addStop').disabled = group && group.nodeIds.every(id => picks.includes(nodes.get(id)));
+  $('listLink').textContent = 'My guide ('+picks.length+')';
+  $('download').disabled = !picks.length;
+}
+function plain(text) {
+  return text.replace(/([\\\x60*_[\]#|>~<])/g,'\\$1').replace(/\s+/g,' ').trim();
+}
+function preview() {
+  const parts = ['# '+(plain($('title').value) || 'AuditFlow')];
+  if ($('notes').value.trim()) parts.push(...$('notes').value.trim().split(/\n+/).map(plain));
+  picks.forEach((n,i) => {
+    parts.push('## '+(i+1)+'. '+plain(label(n)),plain(n.summary));
+    if (annotations.get(n.id)?.trim()) parts.push('> '+plain(annotations.get(n.id)));
+    if (fileLink(n.filePath)) parts.push('[Open source]('+fileLink(n.filePath)+')');
+  });
+  $('preview').textContent = picks.length ? parts.join('\n\n')+'\n' : 'Add a file or tour stop from the code map to start your guide.';
+}
+function renderGuide() {
+  $('picked').textContent = picks.length+' selected';
+  $('itinerary').replaceChildren(...picks.map((n,i) => {
+    const row = make('li',(i+1)+'. '+label(n));
+    const controls = make('div','','actions');
+    for (const [labelText,offset] of [['Move up',-1],['Move down',1],['Remove',0]]) {
+      const b = button(labelText,() => {
+        picks.splice(i,1);
+        if (offset) picks.splice(i+offset,0,n);
+        else annotations.delete(n.id);
+        renderGuide();
+        const neighbor = $('itinerary').children[Math.min(i+offset,picks.length-1)];
+        (neighbor?.querySelector('button:not(:disabled)') || $('title')).focus();
+      });
+      b.disabled = i+offset < 0 || i+offset >= picks.length;
+      b.setAttribute('aria-label',labelText+' · '+label(n));
+      controls.append(b);
+    }
+    const note = document.createElement('textarea');
+    note.setAttribute('aria-label','Note for '+label(n));
+    note.placeholder = 'Add a note for this file';
+    note.autocomplete = 'off';
+    note.maxLength = 1200;
+    note.value = annotations.get(n.id) || '';
+    note.oninput = () => { annotations.set(n.id,note.value); preview() };
+    row.append(note,controls);
+    return row;
+  }));
+  updateActions();
+  preview();
+}
+$('add').onclick = () => { if (current && !picks.includes(current)) picks.push(current); renderGuide() };
+$('addStop').onclick = () => {
+  picks = [...new Set([...picks,...group.nodeIds.map(id => nodes.get(id))])];
+  renderGuide();
+};
+$('notes').oninput = $('title').oninput = preview;
+$('download').onclick = () => {
+  if (!picks.length) return;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([$('preview').textContent], {type:'text/markdown;charset=utf-8'}));
+  a.download = 'auditflow-guide.md';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href),1000);
+};
+setStop(tour.length ? 0 : -1);
+renderGuide();
+</script>
+</body>
+</html>

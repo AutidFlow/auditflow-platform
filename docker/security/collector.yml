@@ -1,0 +1,56 @@
+# Keep the dedicated server, agent and TLS endpoint on the source network.
+# Only ingestion can reach both this network and the internal platform.
+services:
+  demo-mysql:
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: !reset null
+      MYSQL_ROOT_PASSWORD: synthetic-setup
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysql -h127.0.0.1 -ushop shop -e 'SELECT count(*) FROM orders'"]
+
+  collector-tls:
+    image: ${COMPOSE_PROJECT_NAME}-runner
+    command: ["node", "receivers.mjs", "proxy"]
+    networks: [sources]
+    volumes: ["keys:/keys:ro"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "node", "receivers.mjs", "proxy-ready"]
+      interval: 20s
+      start_period: 30s
+      start_interval: 2s
+      timeout: 5s
+      retries: 3
+
+  collector-agent:
+    depends_on: !override
+      demo-mysql: {condition: service_healthy}
+      collector-tls: {condition: service_healthy}
+      ingestion-service: {condition: service_healthy}
+    restart: "no"
+    volumes: ["tls:/tls:ro"]
+    environment:
+      SPRING_PROFILES_ACTIVE: default
+      AGENT_CUSTOMER_ID: load-01
+      AGENT_SOURCE_ID: mysql-load-01
+      AGENT_RESOURCE_NAME: enrolled-orders
+      AGENT_POLL_MS: "1500"
+      AGENT_CHECKPOINT_FILE: /data/enrolled.checkpoint
+      AGENT_INGESTION_URL: https://collector-tls:8444
+      AGENT_INGESTION_TOKEN: !reset null
+    # Only this process reads the single-use pipe on tmpfs. Keep the issued
+    # credential out of Compose configuration, arguments and persistent files.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        umask 077
+        mkfifo /tmp/registration
+        IFS='|' read -r AGENT_MYSQL_INSTANCE AGENT_INGESTION_TOKEN < /tmp/registration
+        export AGENT_MYSQL_INSTANCE AGENT_INGESTION_TOKEN
+        exec java -XX:MaxRAMPercentage=50 -XX:+ExitOnOutOfMemoryError \
+          -Djavax.net.ssl.trustStore=/tls/trust.p12 \
+          -Djavax.net.ssl.trustStorePassword=disposable -jar /app/app.jar

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, UnauthorizedError, fetchStats, getRateLimitRemaining, query, setAuthHeaders, setUnauthorizedHandler, updateRule } from '../api/client';
+import { ApiError, UnauthorizedError, downloadReport, fetchConfig, fetchStats, getRateLimitRemaining, query, setAuthHeaders, setUnauthorizedHandler, updateRule } from '../api/client';
 import { jsonResponse } from './helpers';
 
 describe('api client', () => {
   afterEach(() => {
+    setAuthHeaders();
+    setUnauthorizedHandler(() => {});
     vi.unstubAllGlobals();
     vi.useRealTimers();
   });
@@ -16,6 +18,56 @@ describe('api client', () => {
     await expect(fetchStats('a', 'b')).rejects.toMatchObject({ status: 403, code: 'forbidden', message: 'only operators may act as another customer' });
     const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
     expect((init.headers as Record<string, string>).Authorization).toBe('Bearer t');
+    expect(init).toMatchObject({ cache: 'no-store', mode: 'same-origin', credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' });
+  });
+
+  it('rejects a malformed public config instead of falling back to local headers', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({})));
+    await expect(fetchConfig()).rejects.toMatchObject({ code: 'config' });
+  });
+
+  it('never replays a delayed write after switching customers', async () => {
+    vi.useFakeTimers();
+    setAuthHeaders(async () => ({ 'X-Customer-Id': 'first' }));
+    const fetchMock = vi.fn(async () => jsonResponse({}, 429, { 'Retry-After': '2' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const result = updateRule('r-1', { name: 'x' }).catch((error) => error);
+    await vi.advanceTimersByTimeAsync(500);
+    setAuthHeaders(async () => ({ 'X-Customer-Id': 'second' }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(await result).toMatchObject({ name: 'AbortError' });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a stale 401 without signing out the new customer', async () => {
+    setAuthHeaders(async () => ({ 'X-Customer-Id': 'first' }));
+    const ended = vi.fn();
+    setUnauthorizedHandler(ended);
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      setAuthHeaders(async () => ({ 'X-Customer-Id': 'second' }));
+      return jsonResponse({}, 401);
+    }));
+    await expect(fetchStats('a', 'b')).rejects.toMatchObject({ name: 'AbortError' });
+    expect(ended).not.toHaveBeenCalled();
+  });
+
+  it('does not save an old customer’s report when its stream finishes after a scope change', async () => {
+    setAuthHeaders(async () => ({ 'X-Customer-Id': 'first' }));
+    let finish!: () => void;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('first customer evidence'));
+        finish = () => controller.close();
+      },
+    });
+    const response = new Response(stream, { headers: { 'Content-Type': 'text/csv' } });
+    vi.stubGlobal('fetch', vi.fn(async () => response));
+    const result = downloadReport('SOC2', 'a', 'b', 'csv').catch((error) => error);
+    await vi.waitFor(() => expect(response.bodyUsed).toBe(true));
+    setAuthHeaders(async () => ({ 'X-Customer-Id': 'second' }));
+    // Simulate a transport that completes even after fetch was aborted.
+    finish();
+    expect(await result).toMatchObject({ name: 'AbortError' });
   });
 
   it('a 401 is its own error type and tells the session handler, from any call site', async () => {

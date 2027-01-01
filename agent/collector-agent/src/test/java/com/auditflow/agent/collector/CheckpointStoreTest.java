@@ -1,121 +1,131 @@
 package com.auditflow.agent.collector;
 
-import com.auditflow.agent.collector.MySqlGeneralLogCollector.Cursor;
+import com.auditflow.agent.SourceBinding;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
-import java.util.Optional;
-import java.util.Set;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 
 class CheckpointStoreTest {
 
     private static final Instant WHEN = Instant.parse("2026-01-02T03:04:05.123456Z");
+    private static final SourceBinding SOURCE = new SourceBinding("one", "orders", "00000000-0000-0000-0000-000000000001");
 
     @TempDir
     Path dir;
 
     private CheckpointStore store() {
-        return new CheckpointStore(dir.resolve("agent.checkpoint"));
+        return new CheckpointStore(dir.resolve("agent.checkpoint"), SOURCE);
+    }
+
+    private Checkpoint saved(long position) {
+        return new Checkpoint(position, "mysql-" + position, WHEN, new LogState(true, "TABLE", WHEN, WHEN,
+                new Traces(new Traces.Trace(null, false), new Traces.Trace(WHEN, true))), WHEN,
+                Map.of(42L, new OpenLogin("mysql-login", WHEN, false, true)));
     }
 
     @Test
-    void aSavedCursorComesBackExactly() {
-        Cursor saved = new Cursor(WHEN, 4242L, Set.of("id-a", "id-b"));
-        store().save(saved);
-
-        assertThat(store().load()).contains(saved);
+    void aFileFromBeforeOpenLoginsWereKeptIsStillGood() throws Exception {
+        store().save(saved(3));
+        Path file = dir.resolve("agent.checkpoint");
+        String old = Files.readString(file).replaceFirst(",\"openLogins\":\\{.*?\\}\\}", "");
+        assertThat(old).doesNotContain("openLogins");
+        Files.writeString(file, old);
+        assertThat(store().load()).contains(new Checkpoint(3, "mysql-3", WHEN, new LogState(true, "TABLE", WHEN, WHEN,
+                new Traces(new Traces.Trace(null, false), new Traces.Trace(WHEN, true))), WHEN, Map.of()));
     }
 
     @Test
-    void microsecondPrecisionSurvivesTheRoundTrip() {
-        // The cursor is a keyset on (event_time, thread_id) and general_log
-        // timestamps are microsecond-precision. Truncate to seconds on the
-        // way through and a restart re-reads or skips a second of rows.
-        store().save(new Cursor(WHEN, 1L, Set.of()));
-
-        assertThat(store().load().orElseThrow().since()).isEqualTo(WHEN);
-    }
-
-    @Test
-    void noFileMeansNoCursorRatherThanAnError() {
+    void savesOnlyTheLastDeliveredPositionIncludingMicroseconds() {
         assertThat(store().load()).isEmpty();
+        store().save(saved(1));
+        store().save(saved(2));
+        assertThat(store().load()).contains(saved(2));
     }
 
     @Test
-    void aCorruptFileIsIgnoredRatherThanFatal() throws Exception {
+    void aCheckpointOfTheLastReleaseKeepsItsPosition() throws Exception {
+        Files.writeString(dir.resolve("agent.checkpoint"), """
+                {"binding":{"customer":"one","source":"orders","instance":"00000000-0000-0000-0000-000000000001"},
+                 "cursor":{"position":3,"lastRow":"mysql-3","since":"2026-01-02T03:04:05.123456Z",
+                           "log":{"recording":true,"settings":"TABLE","changedAt":null}}}
+                """);
+        assertThat(store().load()).hasValueSatisfying(saved -> {
+            assertThat(saved.position()).isEqualTo(3);
+            assertThat(saved.lastRow()).isEqualTo("mysql-3");
+            assertThat(saved.since()).isEqualTo(WHEN);
+            assertThat(saved.log().recording()).isTrue();
+            assertThat(saved.log().traces()).as("nobody looked for any").isNull();
+            assertThat(saved.log().startedAt()).as("not known to have watched restarts").isNull();
+        });
+    }
+
+    @Test
+    void previousClockNeedsExplicitReconciliation() throws Exception {
+        Files.writeString(dir.resolve("agent.checkpoint"), """
+                {"since":"2026-01-02T03:04:05.123456Z","sinceThreadId":42,"seenAtBoundary":["mysql-a"]}
+                """);
+        assertThatIllegalStateException().isThrownBy(store()::load);
+    }
+
+    @Test
+    void partialAndCorruptFilesAreNeverTrusted() throws Exception {
         Path file = dir.resolve("agent.checkpoint");
         Files.writeString(file, "{not json");
-
-        assertThat(new CheckpointStore(file).load()).isEmpty();
-    }
-
-    /**
-     * The dangerous case. A cursor missing its thread id would parse if the
-     * field defaulted, and the collector would silently skip every row
-     * before whatever the default happened to be. Treat it as absent so the
-     * caller falls back to its lookback, which at worst re-reads.
-     */
-    @Test
-    void aPartialCursorIsTreatedAsAbsentNotDefaulted() throws Exception {
-        Path file = dir.resolve("agent.checkpoint");
+        assertThatIllegalStateException().isThrownBy(store()::load);
         Files.writeString(file, "{\"since\":\"2026-01-02T03:04:05Z\",\"seenAtBoundary\":[]}");
-
-        assertThat(new CheckpointStore(file).load()).isEmpty();
+        assertThatIllegalStateException().isThrownBy(store()::load);
+        Files.writeString(file, "{\"since\":\"2026-01-02T03:04:05Z\",\"position\":9}");
+        assertThatIllegalStateException().isThrownBy(store()::load);
     }
 
     @Test
-    void aLeftoverTempFileIsNotMistakenForTheCheckpoint() throws Exception {
+    void aDamagedOpenLoginIsNeverTrusted() throws Exception {
+        store().save(saved(3));
         Path file = dir.resolve("agent.checkpoint");
-        Files.writeString(file.resolveSibling("agent.checkpoint.tmp"), "{\"since\":\"bogus\"}");
-
-        CheckpointStore store = new CheckpointStore(file);
-        assertThat(store.load()).isEmpty();
-
-        store.save(new Cursor(WHEN, 7L, Set.of()));
-        assertThat(store.load().orElseThrow().sinceThreadId()).isEqualTo(7L);
+        String good = Files.readString(file);
+        for (String part : new String[] {"\"eventId\":\"mysql-login\",", "\"time\":\"" + WHEN + "\",", "\"unnamed\":false,"}) {
+            assertThat(good).contains(part);
+            Files.writeString(file, good.replace(part, ""));
+            assertThatIllegalStateException().as(part).isThrownBy(store()::load);
+        }
     }
 
     @Test
-    void savingTwiceLeavesOnlyTheLatest() {
-        CheckpointStore store = store();
-        store.save(new Cursor(WHEN, 1L, Set.of("old")));
-        store.save(new Cursor(WHEN.plusSeconds(60), 2L, Set.of("new")));
-
-        Optional<Cursor> loaded = store.load();
-        assertThat(loaded).isPresent();
-        assertThat(loaded.get().sinceThreadId()).isEqualTo(2L);
-        assertThat(loaded.get().seenAtBoundary()).containsExactly("new");
+    void aLeftoverTempFileIsNeverTrustedOrOverwritten() throws Exception {
+        Path tmp = dir.resolve("agent.checkpoint.tmp");
+        Files.writeString(tmp, "not a checkpoint");
+        assertThat(store().load()).isEmpty();
+        store().save(saved(7));
+        assertThat(store().load()).contains(saved(7));
+        assertThat(Files.readString(tmp)).isEqualTo("not a checkpoint");
     }
 
     @Test
     void aSaveIntoAMissingDirectoryCreatesIt() {
-        Path nested = dir.resolve("a/b/agent.checkpoint");
-        CheckpointStore store = new CheckpointStore(nested);
-
-        store.save(new Cursor(WHEN, 9L, Set.of()));
-
-        assertThat(store.load().orElseThrow().sinceThreadId()).isEqualTo(9L);
+        CheckpointStore nested = new CheckpointStore(dir.resolve("a/b/agent.checkpoint"), SOURCE);
+        nested.save(saved(9));
+        assertThat(nested.load()).contains(saved(9));
     }
 
-    /**
-     * A save must never take the agent down: by the time commit() runs the
-     * events are already delivered, and failing here would not un-deliver
-     * them. The cost of a lost save is re-reading rows after a restart.
-     */
     @Test
-    void anUnwritableLocationIsLoggedNotThrown() {
-        // a directory where the file should be - the write cannot succeed
-        Path asDirectory = dir.resolve("occupied");
-        assertThat(asDirectory.toFile().mkdirs()).isTrue();
+    void anUnwritableLocationStopsProgress() {
+        CheckpointStore unwritable = new CheckpointStore(dir, SOURCE);
+        assertThatIllegalStateException().isThrownBy(() -> unwritable.save(saved(1)));
+        assertThatIllegalStateException().isThrownBy(unwritable::load);
+    }
 
-        CheckpointStore store = new CheckpointStore(asDirectory);
-
-        store.save(new Cursor(WHEN, 1L, Set.of()));
-        assertThat(store.load()).isEmpty();
+    @Test
+    void aDisabledCheckpointNeverTouchesDisk() {
+        CheckpointStore disabled = new CheckpointStore(null, SOURCE);
+        disabled.save(saved(1));
+        assertThat(disabled.load()).isEmpty();
+        assertThat(dir).isEmptyDirectory();
     }
 }

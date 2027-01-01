@@ -60,10 +60,10 @@ public class LocalBucketInitializer {
                 s3Client.createBucket(CreateBucketRequest.builder().bucket(bucket).build());
                 log.warn("Evidence bucket {} was missing on the local S3 endpoint; created it", bucket);
             } catch (RuntimeException create) {
-                log.warn("Evidence bucket {} is missing and could not be created: {}", bucket, create.toString());
+                log.warn("Evidence bucket {} is missing and could not be created: {}", bucket, create.getClass().getSimpleName());
             }
         } catch (RuntimeException e) {
-            log.warn("Could not check the evidence bucket on the local S3 endpoint: {}", e.toString());
+            log.warn("Could not check the evidence bucket on the local S3 endpoint: {}", e.getClass().getSimpleName());
         }
     }
 

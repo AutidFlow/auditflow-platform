@@ -1,10 +1,9 @@
 name: Deploy
 
-# Manual-only: builds every service image, pushes to the environment's ECR
-# repositories (created by auditflow-infrastructure), and asks ECS to roll
-# the services. Auth is the same GitHub-OIDC role the infra repo uses - no
-# stored AWS keys. Safe to run before ECS exists: the redeploy step just
-# reports that there is nothing to roll yet.
+# By hand only. Builds the service images from the chosen commit, pushes them to
+# the repositories auditflow-infrastructure made for the environment, and has ECS
+# start them. There are no AWS keys to steal: GitHub vouches for this workflow and
+# AWS answers with credentials that last an hour.
 on:
   workflow_dispatch:
     inputs:
@@ -14,64 +13,79 @@ on:
         type: choice
         options: [dev, staging, prod]
 
-permissions:
-  id-token: write
-  contents: read
+permissions: {}
 
-env:
-  AWS_REGION: ${{ vars.AWS_REGION }}
-  AWS_ROLE_ARN: ${{ vars.AWS_ROLE_ARN }}
-  SERVICES: api-gateway-service ingestion-service enrichment-service alerting-service
+# Two deployments to one environment take turns. Stopping the first halfway
+# would leave some services on the old commit.
+concurrency:
+  group: deploy-${{ inputs.environment }}
 
 jobs:
-  push-images:
-    name: build & push (${{ inputs.environment }})
-    runs-on: ubuntu-latest
+  deploy:
+    name: Deploy to ${{ inputs.environment }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     environment: ${{ inputs.environment }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SERVICES: api-gateway-service ingestion-service enrichment-service alerting-service
+      # Through the environment, never pasted into a script: a value cannot turn
+      # into a command there.
+      ENVIRONMENT: ${{ inputs.environment }}
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          distribution: temurin
-          java-version: "17"
-          cache: maven
+          persist-credentials: false
 
-      - uses: aws-actions/configure-aws-credentials@v4
-        with:
-          role-to-assume: ${{ env.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
-
-      - name: Login to ECR
-        id: ecr
-        uses: aws-actions/amazon-ecr-login@v2
-
-      - name: Build jars
-        run: mvn -B -DskipTests clean package
-
-      - name: Build and push images
-        env:
-          REGISTRY: ${{ steps.ecr.outputs.registry }}
-          PREFIX: auditflow-${{ inputs.environment }}
+      # Before signing in to AWS, and without a cache that another run could have
+      # written to. No attestations: ECR would count each one towards the images
+      # it keeps.
+      - name: Build
         run: |
-          for svc in $SERVICES; do
-            image="$REGISTRY/$PREFIX/$svc"
-            docker build --build-arg MODULE="$svc" \
-              -t "$image:$GITHUB_SHA" -t "$image:latest" .
-            docker push "$image:$GITHUB_SHA"
-            docker push "$image:latest"
+          for service in $SERVICES; do
+            docker build --provenance=false --build-arg MODULE="$service" --tag "$service" .
           done
 
-      - name: Roll the ECS services (no-op until ecs_enabled is applied)
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: aws-actions/amazon-ecr-login@4e2d8e39d7a39068ab482ed3757ebcfbe06f5e47 # v2.2.1
+        id: ecr
+
+      # A commit's tag is written once and never again, so it always means what was
+      # first tested under it. The task definitions ask for "latest": it moves only
+      # when every service has its image, and running this workflow on an older
+      # commit moves it back.
+      - name: Push
         env:
-          CLUSTER: auditflow-${{ inputs.environment }}
+          REPOSITORIES: ${{ steps.ecr.outputs.registry }}/auditflow-${{ inputs.environment }}
         run: |
-          if ! aws ecs describe-clusters --clusters "$CLUSTER" \
-              --query "clusters[?status=='ACTIVE']" --output text | grep -q .; then
-            echo "Cluster $CLUSTER not provisioned yet (ecs_enabled=false) - images pushed, nothing to roll."
+          for service in $SERVICES; do
+            image="$REPOSITORIES/$service:$GITHUB_SHA"
+            if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+              echo "$service has an image for this commit already."
+            else
+              docker tag "$service" "$image"
+              docker push --quiet "$image"
+            fi
+          done
+          for service in $SERVICES; do
+            docker buildx imagetools create --tag "$REPOSITORIES/$service:latest" "$REPOSITORIES/$service:$GITHUB_SHA"
+          done
+
+      - name: Roll out
+        run: |
+          cluster="auditflow-$ENVIRONMENT"
+          if [ -z "$(aws ecs describe-clusters --clusters "$cluster" --query "clusters[?status=='ACTIVE'].clusterName" --output text)" ]; then
+            echo "There is no cluster $cluster yet (ecs_enabled=false): the images are waiting for it."
             exit 0
           fi
-          for svc in $SERVICES; do
-            aws ecs update-service --cluster "$CLUSTER" --service "$svc" \
-              --force-new-deployment --query "service.serviceName" --output text
+          for service in $SERVICES; do
+            aws ecs update-service --cluster "$cluster" --service "$service" --force-new-deployment \
+              --query service.serviceName --output text
           done
+          # shellcheck disable=SC2086 # one argument per service
+          aws ecs wait services-stable --cluster "$cluster" --services $SERVICES

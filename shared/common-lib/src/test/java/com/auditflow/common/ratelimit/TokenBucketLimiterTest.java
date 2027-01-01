@@ -115,4 +115,21 @@ class TokenBucketLimiterTest {
         assertThatThrownBy(() -> new TokenBucketLimiter(0, 1, 1)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new TokenBucketLimiter(1, 0, 1)).isInstanceOf(IllegalArgumentException.class);
     }
+
+    @Test
+    void aBatchCostsWhatItHolds() {
+        TokenBucketLimiter limiter = new TokenBucketLimiter(100, 10, 10, nanos::get);
+
+        assertThat(limiter.tryAcquire("k", 60).allowed()).isTrue();
+        assertThat(limiter.tryAcquire("k", 60)).isEqualTo(new TokenBucketLimiter.Decision(false, 0, 2));
+        assertThat(limiter.tryAcquire("k", 40).allowed()).as("a refusal takes nothing").isTrue();
+    }
+
+    @Test
+    void aBatchLargerThanTheBucketIsNotRefusedForever() {
+        TokenBucketLimiter limiter = new TokenBucketLimiter(100, 10, 10, nanos::get);
+
+        assertThat(limiter.tryAcquire("k", 500).allowed()).isTrue();
+        assertThat(limiter.tryAcquire("k", 500)).isEqualTo(new TokenBucketLimiter.Decision(false, 0, 10));
+    }
 }

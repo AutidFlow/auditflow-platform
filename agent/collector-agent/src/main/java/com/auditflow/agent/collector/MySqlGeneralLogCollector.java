@@ -1,246 +1,472 @@
 package com.auditflow.agent.collector;
 
-import com.auditflow.agent.redact.QueryRedactor;
+import com.auditflow.agent.SourceBinding;
+import com.auditflow.agent.collector.CoverageClaim.Reason;
 import com.auditflow.common.enums.EventType;
 import com.auditflow.common.model.AuditEvent;
+import com.auditflow.common.sql.SqlRedactor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.SingleConnectionDataSource;
 import org.springframework.stereotype.Component;
 
+import javax.sql.DataSource;
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.sql.Timestamp;
 import java.nio.file.Path;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.HashSet;
-import java.util.HexFormat;
+import java.util.Comparator;
 import java.util.List;
-import java.util.Optional;
-import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
- * Tails MySQL's general query log (requires {@code log_output=TABLE} and
- * {@code general_log=ON} on the source database) and normalizes each
- * statement into an {@link AuditEvent}.
+ * Reads the general query log of a MySQL server and turns it into audit
+ * events. The server has to write that log to a table:
+ * {@code general_log=ON} and {@code log_output=TABLE}.
  *
- * <p>Security posture:
- * <ul>
- *   <li>every statement is redacted ({@link QueryRedactor}) before it
- *       leaves this process - literals never reach the platform;</li>
- *   <li>rawLog is deliberately never populated for the same reason;</li>
- *   <li>event ids are a deterministic hash of (time, thread, statement),
- *       so re-reading after a restart cannot double-count - the Aurora
- *       sink's ON CONFLICT DO NOTHING makes replays a no-op;</li>
- *   <li>run it with a dedicated read-only MySQL account (SELECT on
- *       mysql.general_log only) - the agent never needs to write.</li>
- * </ul>
+ * <p>{@link #collect()}, deliver the events, record their
+ * {@link #coverage(List) coverage}, {@link #commit()}. What was not
+ * committed is collected again and has the same event ids then, so a crash
+ * anywhere in between costs a repetition and nothing else.
  *
- * <h2>Why the cursor is a timestamp AND a set of ids</h2>
+ * <p>The log is read by position, in the order it was written: see
+ * {@link Checkpoint}. That it was emptied or replaced shows by the last row
+ * read, which is not where it was.
  *
- * <p>The obvious checkpoint - "the newest event_time I have seen" - loses
- * rows in two different ways, and this class exists to avoid both.
- *
- * <p><b>Skipping past unread rows.</b> A batch is capped at
- * {@code batch-size}, so a backlog is drained over several polls. Taking
- * the checkpoint from {@code SELECT MAX(event_time)} over the whole table -
- * which is what this did - moves it past rows the batch never returned, and
- * they are never read again. On a busy database that is silent, permanent
- * loss of exactly the evidence the agent exists to collect. The cursor now
- * advances only to the last row actually returned.
- *
- * <p><b>Losing rows that share a timestamp.</b> general_log timestamps have
- * microsecond resolution and a busy server writes several rows inside one.
- * A strictly-greater-than cursor skips the rest of that microsecond; a
- * greater-or-equal one re-reads them forever. So the cursor also carries
- * the ids already seen at its boundary timestamp: the query is {@code >=}
- * and those ids are filtered out, which is exact rather than approximate in
- * either direction.
+ * <p>All this ever does is read, in a read-only session, and all its account
+ * needs in enrolled mode is {@code SELECT} on {@code mysql.general_log}.
+ * The isolated demo also reads a fixture marker provisioned by Compose.
  */
 @Component
 public class MySqlGeneralLogCollector implements CommittableCollector {
 
     private static final Logger log = LoggerFactory.getLogger(MySqlGeneralLogCollector.class);
 
-    // Keyset pagination on (event_time, thread_id). ">= time" alone cannot
-    // drain a timestamp holding more rows than one batch: the query keeps
-    // returning the same first N and the cursor never moves.
-    private static final String QUERY = """
-            SELECT event_time, user_host, thread_id, command_type, argument
-            FROM mysql.general_log
-            WHERE (event_time > ? OR (event_time = ? AND thread_id >= ?))
-              AND command_type IN ('Query', 'Execute')
-            ORDER BY event_time, thread_id
-            LIMIT ?
-            """;
+    /** From the driver, when it connects. The rest of what it sends is chatter to anybody. */
+    private static final String DRIVER = "SET character_set_results = NULL";
 
-    /** One log row, before any decision about whether it is worth reporting. */
-    record RawRow(Instant eventTime, String userHost, long threadId, String statement) {
-    }
+    private static final Set<String> OWN =
+            Stream.of(GeneralLogSql.INSTANCE, GeneralLogSql.FIXTURE, GeneralLogSql.READ, GeneralLogSql.SILENCING,
+                            GeneralLogSql.COUNT, GeneralLogSql.TIMES, DRIVER,
+                            LogSettings.CLOCK, LogSettings.SETTINGS, LogSettings.START, LogSettings.LAST_CHANGE,
+                            "SET net_write_timeout=600", "SET net_write_timeout = 600")
+                    .map(SqlRedactor.MYSQL::redact).collect(Collectors.toUnmodifiableSet());
+
+    /** Room on a page for our own rows. Reading one writes 22 with the driver's, and a page has to get past them. */
+    private static final int OWN_ROWS = 64;
 
     /**
-     * Read position, as a keyset: everything before ({@code since},
-     * {@code sinceThreadId}) is done, plus the ids listed here at exactly
-     * that pair.
-     *
-     * <p>That id set is bounded by how many statements one thread logged in
-     * a single microsecond - one or two in practice - because the thread id
-     * carries the rest of the ordering.
+     * Looking at a statement takes several times its size in memory. On a
+     * small heap one huge statement would stop the agent at its row for good,
+     * and hide everything after it, so only as much is read as there is room
+     * for.
      */
-    record Cursor(Instant since, long sinceThreadId, Set<String> seenAtBoundary) {
-    }
+    private static final long MAX_STATEMENT = Math.min(GeneralLogSql.LONGEST_STATEMENT, Runtime.getRuntime().maxMemory() / 16);
 
-    /** The database, behind a seam so the cursor logic is testable without one. */
-    interface RowReader {
-        List<RawRow> read(Instant since, long sinceThreadId, int limit);
-    }
+    /** Rows of busy sessions are a little out of order. Two time zones are at least a minute apart. */
+    private static final Duration DISORDER = Duration.ofSeconds(30);
+    /** After a longer one, a row that is off by a minute is within the disorder that is allowed. */
+    private static final Duration SILENCE = Duration.ofMinutes(1).minus(DISORDER);
+    /** The registry takes no claim that is further ahead of its own clock. */
+    private static final Duration AHEAD = Duration.ofMinutes(5);
 
-    private final RowReader rowReader;
-    private final String customerId;
+    private final DataSource database;
+    private final ConfirmedCoverage confirmed;
+    private final Path checkpoint;
+    private final boolean local;
+    private SourceBinding binding;
+    private CheckpointStore store;
     private final String resourceName;
     private final int batchSize;
+    private final Duration startupLookback;
 
-    // committed read position; only advances via commit() after the runner
-    // confirms delivery, so a failed publish is re-read next poll (dedupe
-    // downstream makes the overlap harmless)
-    private volatile Cursor checkpoint;
-    private volatile Cursor pending;
+    /** How far the log is delivered; null until the server was reached for the first time. */
+    private Checkpoint settled;
+    /** The last page, null before the first. It is still to be delivered while {@link #settled} is not its end. */
+    private CollectedPage collected;
 
-    // null when no checkpoint file is configured: the cursor then lives only
-    // in memory, which is the pre-existing behaviour and fine for a test or
-    // a throwaway run
-    private final CheckpointStore checkpointStore;
-
-    @Autowired
-    public MySqlGeneralLogCollector(JdbcTemplate jdbcTemplate,
-                                    @Value("${agent.customer-id}") String customerId,
-                                    @Value("${agent.resource-name:mysql}") String resourceName,
-                                    @Value("${agent.batch-size:500}") int batchSize,
+    public MySqlGeneralLogCollector(DataSource database,
+                                    SourceBinding binding,
+                                    @Value("${agent.resource-name}") String resourceName,
+                                    @Value("${agent.batch-size:2000}") int batchSize,
                                     @Value("${agent.checkpoint-file:}") String checkpointFile,
-                                    @Value("${agent.startup-lookback:PT0S}") Duration startupLookback) {
-        this(reader(jdbcTemplate), customerId, resourceName, batchSize,
-                checkpointFile == null || checkpointFile.isBlank()
-                        ? null : new CheckpointStore(Path.of(checkpointFile)),
-                startupLookback);
-    }
-
-    /**
-     * A real database, no checkpoint file: the cursor lives only in memory
-     * and a restart starts at now. This is what the agent did before
-     * checkpointing existed, and it is what the integration tests want,
-     * since each builds a collector against a container it owns.
-     */
-    MySqlGeneralLogCollector(JdbcTemplate jdbcTemplate, String customerId, String resourceName, int batchSize) {
-        this(reader(jdbcTemplate), customerId, resourceName, batchSize, null, Duration.ZERO);
-    }
-
-    MySqlGeneralLogCollector(RowReader rowReader, String customerId, String resourceName, int batchSize) {
-        this(rowReader, customerId, resourceName, batchSize, null, Duration.ZERO);
-    }
-
-    /** Explicit start position, so tests do not depend on the wall clock. */
-    MySqlGeneralLogCollector(RowReader rowReader, String customerId, String resourceName, int batchSize,
-                             Instant startAt) {
-        this(rowReader, customerId, resourceName, batchSize, new Cursor(startAt, Long.MIN_VALUE, Set.of()), null);
-    }
-
-    /**
-     * The real constructor. The starting cursor is the saved one when there
-     * is a trustworthy one, otherwise {@code now - lookback}.
-     *
-     * <p>Zero lookback means "start at now": on a first run with no
-     * checkpoint the existing log is history nobody asked for, and reading
-     * it would flood the platform. A first deploy that does want some of it
-     * can set {@code agent.startup-lookback}.
-     */
-    MySqlGeneralLogCollector(RowReader rowReader, String customerId, String resourceName, int batchSize,
-                             CheckpointStore checkpointStore, Duration startupLookback) {
-        this(rowReader, customerId, resourceName, batchSize,
-                startCursor(checkpointStore, startupLookback), checkpointStore);
-        if (checkpointStore != null) {
-            log.info("Collector starting at {}/{} (checkpoint file {})",
-                    checkpoint.since(), checkpoint.sinceThreadId(), checkpointStore.file());
+                                    @Value("${agent.startup-lookback:PT0S}") Duration startupLookback,
+                                    ConfirmedCoverage confirmed) {
+        if (batchSize < 1 || batchSize > 10_000 || startupLookback.isNegative()) {
+            throw new IllegalStateException("agent.batch-size must be 1 to 10000 and agent.startup-lookback nonnegative");
         }
-    }
-
-    /**
-     * The saved position when there is one to trust, otherwise
-     * {@code now - lookback}. The lookback applies only on a first run: once
-     * a checkpoint exists it is the whole answer, and re-applying a lookback
-     * on top of it would re-read rows on every restart.
-     */
-    private static Cursor startCursor(CheckpointStore store, Duration startupLookback) {
-        if (store != null) {
-            Optional<Cursor> saved = store.load();
-            if (saved.isPresent()) {
-                return saved.get();
-            }
+        if (resourceName.isBlank() || resourceName.length() > 512 || resourceName.matches("(?s).*[\\p{C}\\p{Zl}\\p{Zp}].*")) {
+            throw new IllegalStateException("agent.resource-name must be a single line of 1 to 512 characters");
         }
-        Duration lookback = startupLookback == null ? Duration.ZERO : startupLookback;
-        return new Cursor(Instant.now().minus(lookback), Long.MIN_VALUE, Set.of());
-    }
-
-    private MySqlGeneralLogCollector(RowReader rowReader, String customerId, String resourceName, int batchSize,
-                                     Cursor startCursor, CheckpointStore checkpointStore) {
-        this.rowReader = rowReader;
-        this.customerId = customerId;
+        this.database = database;
+        this.local = binding.instance() == null;
+        this.binding = binding;
+        this.checkpoint = checkpointFile.isBlank() ? null : Path.of(checkpointFile);
         this.resourceName = resourceName;
         this.batchSize = batchSize;
-        this.checkpointStore = checkpointStore;
-        this.checkpoint = startCursor;
-        this.pending = startCursor;
+        this.startupLookback = startupLookback;
+        this.confirmed = confirmed;
     }
 
-    static RowReader reader(JdbcTemplate jdbcTemplate) {
-        return (since, sinceThreadId, limit) -> jdbcTemplate.query(QUERY, (rs, rowNum) -> {
-            byte[] argumentBytes = rs.getBytes("argument");
-            String argument = argumentBytes == null ? "" : new String(argumentBytes, StandardCharsets.UTF_8);
-            return new RawRow(rs.getTimestamp("event_time").toInstant(), rs.getString("user_host"),
-                    rs.getLong("thread_id"), argument);
-        }, Timestamp.from(since), Timestamp.from(since), sinceThreadId, limit);
+    /** What happened since the last commit, or the next part of it: see {@link #isBehind()}. */
+    @Override
+    public List<AuditEvent> collect() {
+        // Pin verification and all reads of this page to the same physical session.
+        try (var connection = database.getConnection()) {
+            JdbcTemplate jdbc = new JdbcTemplate(new SingleConnectionDataSource(connection, true));
+            jdbc.setFetchSize(Integer.MIN_VALUE);
+            binding = binding.onServer(local ? fixtureInstance(jdbc) : jdbc.queryForObject(GeneralLogSql.INSTANCE, String.class));
+            if (store == null) {
+                store = new CheckpointStore(checkpoint, binding);
+            }
+            return collectPage(jdbc);
+        } catch (SQLException unavailable) {
+            throw new IllegalStateException("Cannot verify the MySQL instance");
+        }
+    }
+
+    private String fixtureInstance(JdbcTemplate jdbc) {
+        // Require one marker on every poll, even after a UUID was pinned or
+        // a previous page was held for a delivery retry.
+        try {
+            return jdbc.queryForObject(GeneralLogSql.FIXTURE, (row, index) -> {
+                String actual = row.getString(1);
+                if (!binding.customer().equals(row.getString(2)) || !actual.equals(row.getString(3))) {
+                    throw new IllegalStateException("Synthetic MySQL fixture does not match the configured source");
+                }
+                return actual;
+            });
+        } catch (DataAccessException missingOrAmbiguous) {
+            throw new IllegalStateException("Cannot verify a unique synthetic MySQL fixture");
+        }
+    }
+
+    private List<AuditEvent> collectPage(JdbcTemplate jdbc) {
+        // Do not re-interpret a partly delivered page. A rotation, or even a
+        // later row resolving a login, could change it between attempts.
+        if (isPending()) {
+            return collected.events();
+        }
+        LogSettings settings = LogSettings.of(jdbc);
+        // Keep a new start only with its page. After a failure in between,
+        // the log can be another one, and nothing would show it.
+        Checkpoint saved = settled != null ? settled : store.load().orElse(null);
+        Instant through = null;
+        Reason opening = null;
+        if (settled == null && !provesWhatFollows(saved)) {
+            through = confirmed.confirmedThrough().orElse(null);
+            opening = through == null ? Reason.FIRST_ENROLLMENT : Reason.CHECKPOINT_LOST;
+        }
+        try {
+            Checkpoint from = saved != null ? saved : start(jdbc, settings.now(), through);
+            collected = collect(jdbc, settings, from, opening);
+        } catch (DataAccessException e) {
+            if (!(e.getMostSpecificCause() instanceof SQLException sql)
+                    || sql.getSQLState() == null || !sql.getSQLState().startsWith("42")) {
+                throw e;
+            }
+            // The server answered, and the answer is no: a grant, the account or the table is gone.
+            Checkpoint from = saved != null ? saved : new Checkpoint(0, null, settings.now(), null, null, Map.of());
+            Page page = new Page(from, settings.startedAt());
+            page.readBy = settings.now();
+            LogState state = new LogState(false, "mysql.general_log is unreadable", null, null,
+                    earlierTraces(from, settings));
+            collected = finish(page, settings, state, from, opening, false);
+        }
+        return collected.events();
+    }
+
+    private boolean isPending() {
+        return collected != null && settled != collected.end();
+    }
+
+    private CollectedPage collect(JdbcTemplate jdbc, LogSettings settings, Checkpoint from, Reason opening) {
+        Traces earlier = earlierTraces(from, settings);
+        if (earlier == null) {
+            earlier = search(jdbc, settings.startedAt());
+        }
+        Page page = read(jdbc, from, settings.startedAt());
+        boolean rotated = !page.matches;
+        if (rotated) {
+            // Replaying retained rows is safe. Guessing a new offset can lose evidence.
+            // They can be older than the open logins, so they cannot prove one.
+            page = read(jdbc, new Checkpoint(0, null, from.since(), from.log(), null, Map.of()), settings.startedAt());
+        }
+        page.readBy = LogSettings.clock(jdbc);
+        Traces traces = earlier.and(page.interpreter.traces());
+        LogState state = new LogState(settings.toTable() && !settings.silent() && settings.startedAt() != null
+                && !traces.logOff().possible(), settings.text()
+                + (traces.logOff().run() == null ? "" : ", a statement tried to set sql_log_off")
+                + (traces.logOff().lasting() ? ", a routine, trigger or event can set sql_log_off" : ""),
+                settings.changedAt(), settings.startedAt(), traces);
+        return finish(page, settings, state, from, opening, rotated);
+    }
+
+    /** What is left of the traces that were saved, null when nobody has looked for any. */
+    private static Traces earlierTraces(Checkpoint from, LogSettings settings) {
+        return from.log() == null || from.log().traces() == null ? null : from.log().traces().on(settings.startedAt());
+    }
+
+    /** What the rows that no page has can say about it. One that was already read by the last release is one of them. */
+    private Traces search(JdbcTemplate jdbc, Instant startedAt) {
+        return jdbc.query(GeneralLogSql.SILENCING, rows -> {
+            Traces found = Traces.NONE;
+            while (rows.next()) {
+                LogRow row = row(rows, startedAt);
+                found = StatementClassifier.classify(row.text(), row.cut()).map(it -> Traces.of(row, it, startedAt))
+                        .orElse(Traces.NONE).and(found);
+            }
+            return found;
+        }, MAX_STATEMENT, MAX_STATEMENT);
+    }
+
+    /**
+     * Without a checkpoint only the registry can tell a first enrollment from
+     * a loss. Either way the proof starts once the first page is read. What
+     * the log holds from before is delivered, but nobody watched it, so
+     * nothing shows that it is whole.
+     *
+     * <p>The same goes for a checkpoint of the last release. Its position is
+     * good, but it can come after a replaced log that was never claimed.
+     */
+    private static boolean provesWhatFollows(Checkpoint saved) {
+        return saved != null && !(saved.log().recording() && saved.log().startedAt() == null);
+    }
+
+    /**
+     * Where to read from without a checkpoint. After a loss, a look-back can
+     * only add to the replay. It takes one when the checkpoint was lost again
+     * with a backlog still to deliver: what is confirmed then reaches past
+     * rows that were never read.
+     *
+     * @param through how far the registry has confirmed coverage, null when it never did
+     */
+    private Checkpoint start(JdbcTemplate jdbc, Instant now, Instant through) {
+        if (through == null && startupLookback.isZero()) {
+            return new Checkpoint(jdbc.queryForObject(GeneralLogSql.COUNT, Long.class), null, now, null, null, Map.of());
+        }
+        Instant since = now.minus(startupLookback);
+        if (through != null && through.minus(Traces.ZONES).isBefore(since)) {
+            since = through.minus(Traces.ZONES);
+        }
+        Instant first = since;
+        // Stream just the times to locate the first row to replay.
+        long offset = jdbc.query(GeneralLogSql.TIMES, rows -> {
+            long before = 0;
+            while (rows.next() && LogSettings.instant(rows.getBigDecimal("written")).isBefore(first)) {
+                before++;
+            }
+            return before;
+        });
+        return new Checkpoint(offset, null, now, null, null, Map.of());
+    }
+
+    private Page read(JdbcTemplate jdbc, Checkpoint start, Instant startedAt) {
+        boolean overlap = start.position() > 0;
+        // Verify the anchor in the same read as the next page so rotation
+        // between two queries cannot silently skip the new table's first rows.
+        return jdbc.query(GeneralLogSql.READ, rows -> {
+            Page page = new Page(start, startedAt);
+            if (overlap) {
+                if (!rows.next()) {
+                    page.matches = false;
+                    return page;
+                }
+                page.last = row(rows, startedAt).id();
+                if (start.lastRow() != null && !start.lastRow().equals(page.last)) {
+                    page.matches = false;
+                    return page;
+                }
+            }
+            int watched = 0;
+            while (watched < batchSize && rows.next()) {
+                LogRow row = row(rows, startedAt);
+                if (!row.own()) {
+                    watched++;
+                }
+                page.interpreter.add(row);
+                page.times.add(row.time());
+                page.count++;
+                page.last = row.id();
+            }
+            page.more = watched == batchSize && rows.next() || page.count >= batchSize + OWN_ROWS;
+            return page;
+        }, MAX_STATEMENT, MAX_STATEMENT, overlap ? start.position() - 1 : 0L, batchSize + OWN_ROWS + (overlap ? 1 : 0));
+    }
+
+    private LogRow row(ResultSet rows, Instant serverStart) throws SQLException {
+        if (!binding.instance().equals(rows.getString("instance_id"))) {
+            throw new IllegalStateException("MySQL identity changed while collecting");
+        }
+        byte[] bytes = rows.getBytes("argument");
+        String text = bytes == null ? "" : new String(bytes, StandardCharsets.UTF_8);
+        long thread = rows.getLong("thread_id");
+        String id = LogRow.id(rows.getTimestamp("event_time").toInstant(), thread, text.trim());
+        id = "mysql-" + Hash.of(16, binding.source(), "|", binding.instance(), "|", id);
+        String command = rows.getString("command_type");
+        Instant written = LogSettings.instant(rows.getBigDecimal("written"));
+        String userHost = rows.getString("user_host");
+        boolean own = rows.getBoolean("ours") && isOfReader(userHost, rows.getString("reader"))
+                && (serverStart == null || !written.isBefore(serverStart)) && isOwn(command, text);
+        LogRow.Cut cut = LogRow.Cut.valueOf(rows.getString("cut"));
+        boolean whole = cut == LogRow.Cut.NO;
+        boolean hidden = !whole && rows.getBoolean("unreadable") && !StatementClassifier.startsHarmless(text);
+        if (hidden && cut == LogRow.Cut.HARMLESS) {
+            cut = rows.getBoolean("defines") ? LogRow.Cut.LASTING : LogRow.Cut.SILENCING;
+        }
+        return new LogRow(id, written, userHost, thread, own, command, text, cut,
+                whole ? StatementClassifier.canSetTimeZone(text) : hidden || rows.getBoolean("zoned"), !whole && rows.getBoolean("defines"));
+    }
+
+    /**
+     * What the session that reads can have logged itself. Its number is not
+     * enough to tell: after a restart the server hands out the same ones, and
+     * the rows of whoever had it before can still be unread. This session was
+     * let in and is still there, so a refusal or an end is never its own.
+     */
+    private static boolean isOwn(String command, String text) {
+        return switch (command) {
+            case "Query", "Execute" -> OWN.contains(SqlRedactor.MYSQL.redact(text));
+            case "Change user", "Quit" -> false;
+            default -> !LogInterpreter.refused(command, text);
+        };
+    }
+
+    /** @param reader as {@code USER()} gives it, which is the login and the host */
+    private static boolean isOfReader(String userHost, String reader) {
+        return Account.of(userHost).user().equals(Account.fitting(reader.substring(0, reader.lastIndexOf('@'))));
+    }
+
+    private final class Page {
+        private final LogInterpreter interpreter;
+        private final List<Instant> times = new ArrayList<>();
+        private final long start;
+        private Instant highest;
+        private String last;
+        private int count;
+        private boolean more;
+        private boolean matches = true;
+        private Instant readBy;
+
+        Page(Checkpoint at, Instant startedAt) {
+            interpreter = new LogInterpreter(MySqlGeneralLogCollector.this::newEvent, at.openLogins(), startedAt);
+            start = at.position();
+            last = at.lastRow();
+            highest = at.highest();
+        }
+
+        /**
+         * Whether a row was dated in another time zone. The clock of the server can also have jumped.
+         *
+         * @param zoned whether a session can have a time zone of its own. After a silence its rows look right
+         */
+        boolean misdated(boolean zoned) {
+            boolean found = false;
+            for (Instant time : times) {
+                if (time.isAfter(readBy.plus(DISORDER))) {
+                    found = true; // and nothing to compare the next one with
+                } else {
+                    found |= highest != null && time.isBefore(highest.minus(DISORDER)) || zoned && silentUntil(time);
+                    highest = highest == null || time.isAfter(highest) ? time : highest;
+                }
+            }
+            return found || zoned && !more && silentUntil(readBy);
+        }
+
+        private boolean silentUntil(Instant time) {
+            return highest != null && time.isAfter(highest.plus(SILENCE));
+        }
+    }
+
+    /** @param opening what the first page after a start without a proven checkpoint is; null for any other */
+    private CollectedPage finish(Page page, LogSettings settings, LogState state, Checkpoint from, Reason opening,
+                                 boolean rotated) {
+        List<AuditEvent> events = page.interpreter.events();
+        if (rotated || state.isNewsAfter(from.log())) {
+            String description = (rotated ? "Log replaced or truncated. " : "") + state.settings();
+            if (!state.recording() || rotated) {
+                log.error("MySQL audit coverage interrupted. {}", description);
+            } else {
+                log.info("MySQL audit settings changed. {}", description);
+            }
+            String id = Hash.of(16, binding.source(), "|", binding.instance(), "|",
+                    resourceName, "|", settings.now().toString(), "|", description);
+            events.add(newEvent().eventId("mysql-state-" + id)
+                    .timestamp(settings.now()).type(EventType.PERMISSION_CHANGE)
+                    .userId(state.changedAfter(from.log()) ? Account.fitting(settings.changedBy()) : Account.UNKNOWN)
+                    .action(StatementClassifier.AUDIT_CONFIG_CHANGE).query(description).build());
+        }
+        Instant readBy = page.readBy;
+        List<Reason> breaks = new ArrayList<>();
+        if (opening != null) {
+            breaks.add(opening);
+        }
+        // Between two polls the log can have been off and on again
+        if (from.log() != null && opening == null && state.recording() && !state.continues(from.log())) {
+            breaks.add(Reason.RECORDING_OFF);
+        }
+        if (rotated) {
+            breaks.add(Reason.LOG_REPLACED);
+        }
+        // Such a row was written after what was proven, whatever it says. The gap of a log that is off already
+        // starts there, and the rows of a replay are from before
+        if (opening == null && state.recording() && page.misdated(state.traces().timeZone().possible())) {
+            breaks.add(Reason.TIMES_UNCERTAIN);
+        }
+        Instant since;
+        Instant brokenFrom = null;
+        boolean forgotten = false;
+        if (!breaks.isEmpty()) {
+            // Nobody can say when a log was replaced or came back on, only that it
+            // was before the page was read. So were the rows that an enrollment
+            // skips. A gap that ends earlier could be hiding a part of it.
+            since = readBy;
+            Instant through = confirmed.confirmedThrough().orElse(null);
+            forgotten = opening == null && (through == null || through.isBefore(from.since()));
+            brokenFrom = brokenFrom(since, from.since(), through, readBy);
+        } else if (!state.recording() && (from.log() == null || from.log().recording())) {
+            // Nor when it went off. The rows of this page do not tell, because a session chooses how they are dated.
+            Instant proven = from.since().isBefore(readBy) ? from.since() : readBy;
+            since = brokenFrom(proven, from.since(), confirmed.confirmedThrough().orElse(null), readBy);
+        } else {
+            // Nothing is proven until it is on again, so the time stays where it went off
+            since = page.more || !state.recording() ? from.since() : settings.now();
+        }
+        Checkpoint end = new Checkpoint(page.start + page.count, page.last, since, state, page.highest,
+                page.interpreter.openLogins());
+        return new CollectedPage(List.copyOf(events), from, end, page.more, List.copyOf(breaks), brokenFrom, forgotten, readBy);
+    }
+
+    /**
+     * The registry starts a gap where the last period ends, or at the start of
+     * the claim if that is earlier. The last period can end in the future, if
+     * the clock of the server was ahead and has been corrected. Then the loss
+     * is inside it, but not before the time at which it was confirmed.
+     */
+    private static Instant brokenFrom(Instant usually, Instant settledSince, Instant through, Instant readBy) {
+        return through == null || !through.isAfter(readBy) ? usually
+                : Stream.of(readBy, settledSince, through.minus(AHEAD)).min(Comparator.naturalOrder()).get();
     }
 
     @Override
-    public List<AuditEvent> collect() {
-        Cursor current = checkpoint;
-        List<RawRow> rows = rowReader.read(current.since(), current.sinceThreadId(), batchSize);
-
-        List<AuditEvent> events = new ArrayList<>();
-        for (RawRow row : rows) {
-            // rows at the boundary timestamp a previous batch already
-            // returned; the query is >= so they come back every time
-            if (current.seenAtBoundary().contains(key(row))) {
-                continue;
-            }
-            AuditEvent event = toEvent(row.eventTime(), row.userHost(), row.threadId(), row.statement());
-            if (event != null) {
-                events.add(event);
-            }
-        }
-
-        Cursor next = advance(current, rows);
-        if (rows.size() == batchSize && next.equals(current)) {
-            // Should be unreachable with keyset pagination: it would mean a
-            // whole batch of rows sharing one (event_time, thread_id).
-            log.warn("A full batch of {} rows did not advance the cursor past {}/{}; "
-                    + "consider raising agent.batch-size",
-                    batchSize, current.since(), current.sinceThreadId());
-        }
-        pending = next;
-        return events;
+    public List<CoverageClaim> coverage(List<Instant> refused) {
+        return collected.coverage(refused);
     }
 
     @Override
     public void commit() {
-        checkpoint = pending;
-        if (checkpointStore != null) {
-            checkpointStore.save(checkpoint);
+        if (isPending()) {
+            store.save(collected.end());
+            settled = collected.end();
         }
     }
 
@@ -249,99 +475,12 @@ public class MySqlGeneralLogCollector implements CommittableCollector {
         return "mysql-general-log:" + resourceName;
     }
 
-    /**
-     * The cursor after this batch: the last row actually returned, never a
-     * time read from elsewhere in the table.
-     */
-    static Cursor advance(Cursor current, List<RawRow> rows) {
-        if (rows.isEmpty()) {
-            return current;
-        }
-        RawRow lastRow = rows.get(rows.size() - 1);
-        Instant last = lastRow.eventTime();
-        long lastThread = lastRow.threadId();
-
-        // only rows sharing the boundary's exact (time, thread) can come back
-        // on the next poll, so only those need remembering
-        Set<String> atBoundary = new HashSet<>();
-        for (RawRow row : rows) {
-            if (row.eventTime().equals(last) && row.threadId() == lastThread) {
-                atBoundary.add(key(row));
-            }
-        }
-        if (last.equals(current.since()) && lastThread == current.sinceThreadId()) {
-            atBoundary.addAll(current.seenAtBoundary());
-        }
-        return new Cursor(last, lastThread, Set.copyOf(atBoundary));
+    @Override
+    public boolean isBehind() {
+        return collected != null && collected.behind();
     }
 
-    /** Identifies a row within its timestamp. Same value as the event id. */
-    private static String key(RawRow row) {
-        return deterministicId(row.eventTime(), row.threadId(),
-                row.statement() == null ? "" : row.statement().trim());
-    }
-
-    /** Package-private so the mapping/filtering rules are unit-testable without a DB. */
-    AuditEvent toEvent(Instant eventTime, String userHost, long threadId, String statement) {
-        String trimmed = statement == null ? "" : statement.trim();
-        if (isNoise(trimmed)) {
-            return null;
-        }
-        return AuditEvent.builder()
-                .eventId(deterministicId(eventTime, threadId, trimmed))
-                .customerId(customerId)
-                .userId(parseUser(userHost))
-                .timestamp(eventTime)
-                .type(EventType.DATABASE_QUERY)
-                .resource(resourceName)
-                .action(firstKeyword(trimmed))
-                .query(QueryRedactor.redact(trimmed))
-                .build();
-    }
-
-    /**
-     * Skips statements that would make the trail self-referential or
-     * worthless: the agent's own polling, system-schema traffic, and
-     * connection chatter (SET/SHOW/USE and driver @@ probes).
-     */
-    private boolean isNoise(String statement) {
-        if (statement.isEmpty()) {
-            return true;
-        }
-        String lower = statement.toLowerCase(Locale.ROOT);
-        return lower.contains("general_log")
-                || lower.contains("information_schema")
-                || lower.contains("performance_schema")
-                || lower.startsWith("set ")
-                || lower.startsWith("show ")
-                || lower.startsWith("use ")
-                || lower.contains("@@");
-    }
-
-    // "boris[boris] @ localhost [127.0.0.1]" -> "boris"
-    private static String parseUser(String userHost) {
-        if (userHost == null || userHost.isBlank()) {
-            return "unknown";
-        }
-        int bracket = userHost.indexOf('[');
-        String user = bracket > 0 ? userHost.substring(0, bracket) : userHost;
-        return user.isBlank() ? "unknown" : user.trim();
-    }
-
-    private static String firstKeyword(String statement) {
-        int space = statement.indexOf(' ');
-        String keyword = space > 0 ? statement.substring(0, space) : statement;
-        return keyword.toUpperCase(Locale.ROOT);
-    }
-
-    private static String deterministicId(Instant eventTime, long threadId, String statement) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            digest.update((eventTime.toString() + '|' + threadId + '|' + statement)
-                    .getBytes(StandardCharsets.UTF_8));
-            return "mysql-" + HexFormat.of().formatHex(digest.digest(), 0, 16);
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
+    private AuditEvent.Builder newEvent() {
+        return AuditEvent.builder().customerId(binding.customer()).sourceId(binding.source()).resource(resourceName);
     }
 }

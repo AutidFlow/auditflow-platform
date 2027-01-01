@@ -1,4 +1,5 @@
 import type { ConsoleConfig } from '../api/types';
+import { safeReturnTo } from './session';
 
 /**
  * Cognito sign-in, for when the gateway says auth is enforced. The whole
@@ -18,9 +19,11 @@ export interface OidcSession {
 }
 
 export interface Oidc {
-  currentUser(): Promise<OidcSession | null>;
+  /** null means no previous user, unlike an expired session that failed renewal. */
+  currentUser(): Promise<OidcSession | 'expired' | null>;
   signIn(returnTo: string): Promise<void>;
   completeSignIn(): Promise<string>;
+  forget(): Promise<void>;
   signOut(): Promise<void>;
 }
 
@@ -40,6 +43,7 @@ export async function createOidc(config: ConsoleConfig): Promise<Oidc> {
     response_type: 'code',
     scope: SCOPE,
     automaticSilentRenew: true,
+    stateStore: new WebStorageStateStore({ store: window.sessionStorage }),
     userStore: new WebStorageStateStore({ store: window.sessionStorage }),
   });
 
@@ -53,28 +57,34 @@ export async function createOidc(config: ConsoleConfig): Promise<Oidc> {
     };
   }
 
+  async function forget() {
+    manager.stopSilentRenew();
+    await manager.removeUser();
+  }
+
   return {
     async currentUser() {
       const user = await manager.getUser();
       if (user && user.expired) {
         try {
-          return toSession(await manager.signinSilent());
+          return toSession(await manager.signinSilent()) ?? 'expired';
         } catch {
-          return null;
+          return 'expired';
         }
       }
       return toSession(user);
     },
     signIn(returnTo) {
-      return manager.signinRedirect({ state: { returnTo } });
+      return manager.signinRedirect({ state: { returnTo: safeReturnTo(returnTo) } });
     },
     async completeSignIn() {
       const user = await manager.signinCallback();
       const state = user?.state as { returnTo?: string } | undefined;
-      return state?.returnTo ?? '/';
+      return safeReturnTo(state?.returnTo);
     },
+    forget,
     async signOut() {
-      await manager.removeUser();
+      await forget();
       // Cognito's hosted UI has its own session cookie and its own logout
       // shape (client_id + logout_uri), which is why the discovery document
       // carries no end_session_endpoint and the URL is built by hand.

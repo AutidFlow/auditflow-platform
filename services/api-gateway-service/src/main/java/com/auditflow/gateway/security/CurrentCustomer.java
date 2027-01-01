@@ -3,6 +3,7 @@ package com.auditflow.gateway.security;
 import com.auditflow.gateway.security.DevHeaderAuthenticationFilter.DevAuthentication;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.jwt.Jwt;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.stereotype.Component;
 
@@ -22,7 +23,17 @@ public class CurrentCustomer {
 
     public static final String DEV_HEADER = "X-Customer-Id";
 
-    /** The caller's own tenant. */
+    /**
+     * A person, for the record.
+     *
+     * @param customerId the customer they belong to
+     * @param id         what the identity provider calls them; never changes
+     * @param name       what people call them, or null
+     */
+    public record Actor(String customerId, String id, String name) {
+    }
+
+    /** The caller's own customer. */
     public Optional<String> customerId() {
         Authentication auth = authentication();
         if (auth instanceof JwtAuthenticationToken jwt) {
@@ -43,7 +54,19 @@ public class CurrentCustomer {
         return Optional.empty();
     }
 
-    /** {@code USER}, plus {@code OPERATOR} for platform operators; empty when anonymous. */
+    /** @throws IllegalStateException when nobody is signed in, so that nothing is ever put on record as done by nobody */
+    public Actor actor() {
+        String customerId = customerId().orElseThrow(() -> new IllegalStateException("nobody is signed in"));
+        if (authentication() instanceof JwtAuthenticationToken token) {
+            Jwt jwt = token.getToken();
+            String email = jwt.getClaimAsString("email");
+            return new Actor(customerId, jwt.getSubject(),
+                    email != null ? email : jwt.getClaimAsString("cognito:username"));
+        }
+        return new Actor(customerId, "dev", "local development");
+    }
+
+    /** Customer and platform roles of the signed-in identity, empty when anonymous. */
     public Set<String> roles() {
         Authentication auth = authentication();
         if (auth instanceof JwtAuthenticationToken || auth instanceof DevAuthentication) {
@@ -52,8 +75,22 @@ public class CurrentCustomer {
         return Set.of();
     }
 
+    /** Elevated actions are available only in this identity's home customer. */
+    public Set<Roles.Permission> permissions() {
+        return Roles.permissions(roles());
+    }
+
     public boolean isOperator() {
         return roles().contains(Roles.OPERATOR);
+    }
+
+    public boolean hasHomeAccess() {
+        return Roles.customerRole(roles()) != null;
+    }
+
+    public String grantVersion() {
+        return authentication() instanceof JwtAuthenticationToken jwt
+                ? jwt.getToken().getClaimAsString(CognitoTokenValidator.REVISION) : null;
     }
 
     private static Authentication authentication() {

@@ -1,0 +1,17 @@
+# Fresh brokers only. Changing an active topic's partition count remaps customer keys.
+# Partition each dead-letter topic exactly like its source. Enriched topics stay at six.
+services:
+  ingestion-service:
+    environment:
+      AUDIT_INGESTION_TOPIC_PARTITIONS: "24"
+      AUDIT_INGESTION_BACKLOG_MAX_PER_PARTITION: "2000"
+      AUDIT_INGESTION_BACKLOG_SAMPLE_MS: "100"
+      # Let a customer use spare capacity as other senders finish. Keep
+      # the 20k burst, FIFO waits and 48k aggregate backlog budget. All of
+      # these hold for all copies of intake together.
+      AUDIT_INGESTION_TENANT_RATE_LIMIT_EVENTS_PER_SECOND: "6000"
+  enrichment-service:
+    environment:
+      AUDIT_ENRICHMENT_DEAD_LETTER_TOPIC_PARTITIONS: "24"
+      AUDIT_ENRICHMENT_CONCURRENCY: "8"
+      AUDIT_ENRICHMENT_MAX_POLL_RECORDS: "1000"

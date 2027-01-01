@@ -1,0 +1,20 @@
+# For measured runs with DIAGNOSE=1, on top of measured.yml. The disposable
+# database counts what each statement costs and logs plans and automatic vacuums
+# as JSON. The values of parameters stay out of the log.
+services:
+  postgres:
+    command:
+      - postgres
+      - -ctrack_commit_timestamp=on
+      - -cshared_preload_libraries=pg_stat_statements,auto_explain
+      - -cpg_stat_statements.track_planning=on
+      - -clogging_collector=on
+      - -clog_destination=jsonlog
+      - -clog_timezone=UTC
+      - -clog_autovacuum_min_duration=0
+      # Which logins are explained is set in measured.sh. One in 20 of their statements is.
+      - -cauto_explain.sample_rate=0.05
+      - -cauto_explain.log_analyze=on
+      - -cauto_explain.log_buffers=on
+      - -cauto_explain.log_format=json
+      - -cauto_explain.log_parameter_max_length=0

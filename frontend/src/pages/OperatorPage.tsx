@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
-import { fetchOperatorCustomers, fetchPlatformStats } from '../api/client';
+import { useMemo, useState, type FormEvent } from 'react';
+import { ApiError, fetchOperatorCustomers, fetchPlatformStats } from '../api/client';
 import type { OperatorCustomer, PlatformStats } from '../api/types';
 import { useAuth } from '../auth/AuthContext';
 import PlatformPerDayChart from '../charts/PlatformPerDayChart';
+import Dialog from '../components/Dialog';
 import EmptyState from '../components/EmptyState';
 import ErrorBanner from '../components/ErrorBanner';
 import Skeleton from '../components/Skeleton';
@@ -11,7 +11,6 @@ import StatCard from '../components/StatCard';
 import { useAsync } from '../hooks/useAsync';
 import { useTimeRange } from '../hooks/useTimeRange';
 import { formatCount, relativeTime } from '../util/format';
-import { rangeQuery } from '../util/timeRange';
 
 type SortKey = 'events7d' | 'events24h' | 'alerts7d' | 'rules' | 'customerId';
 
@@ -23,23 +22,8 @@ type SortKey = 'events7d' | 'events24h' | 'alerts7d' | 'rules' | 'customerId';
  * gets here: the gateway answers 403 and the page says so.
  */
 export default function OperatorPage() {
-  const { me, actAs } = useAuth();
-  const navigate = useNavigate();
-  const [params] = useSearchParams();
-  const { range, fromIso, toIso } = useTimeRange();
-  const stats = useAsync<PlatformStats>(() => fetchPlatformStats(fromIso, toIso), [fromIso, toIso]);
-  const customers = useAsync<OperatorCustomer[]>(fetchOperatorCustomers, []);
-  const [search, setSearch] = useState('');
-  const [sort, setSort] = useState<SortKey>('events7d');
-  const [switching, setSwitching] = useState<string | null>(null);
-
-  const rows = useMemo(() => {
-    const needle = search.trim().toLowerCase();
-    const list = (customers.data ?? []).filter((c) => !needle || c.customerId.toLowerCase().includes(needle) || (c.name ?? '').toLowerCase().includes(needle));
-    return [...list].sort((a, b) => (sort === 'customerId' ? a.customerId.localeCompare(b.customerId) : b[sort] - a[sort] || a.customerId.localeCompare(b.customerId)));
-  }, [customers.data, search, sort]);
-
-  if (me && !me.roles.includes('OPERATOR')) {
+  const { me } = useAuth();
+  if (!me?.roles.includes('OPERATOR')) {
     return (
       <>
         <div className="page-title">
@@ -51,23 +35,39 @@ export default function OperatorPage() {
       </>
     );
   }
-
-  async function viewAs(c: OperatorCustomer) {
-    setSwitching(c.customerId);
-    // leave first: switching the acting customer refetches every page for
-    // the new scope, and this one is about to unmount anyway
-    navigate(`/dashboard${rangeQuery(params)}`);
-    try {
-      await actAs(c.customerId);
-    } finally {
-      setSwitching(null);
-    }
+  // Never show platform-wide data under a single customer's banner.
+  if (me.actingAs) {
+    return (
+      <>
+        <div className="page-title"><h1>Operator</h1></div>
+        <section className="card">
+          <EmptyState title="Customer view is active">Use “Back to my view” above to see platform activity.</EmptyState>
+        </section>
+      </>
+    );
   }
+  return <PlatformOverview />;
+}
+
+function PlatformOverview() {
+  const { me } = useAuth();
+  const { range, fromIso, toIso } = useTimeRange();
+  const stats = useAsync<PlatformStats>(() => fetchPlatformStats(fromIso, toIso), [fromIso, toIso]);
+  const customers = useAsync<OperatorCustomer[]>(fetchOperatorCustomers, []);
+  const [search, setSearch] = useState('');
+  const [sort, setSort] = useState<SortKey>('events7d');
+  const [selected, setSelected] = useState<OperatorCustomer | null>(null);
+
+  const rows = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    const list = (customers.data ?? []).filter((c) => !needle || c.customerId.toLowerCase().includes(needle) || (c.name ?? '').toLowerCase().includes(needle));
+    return [...list].sort((a, b) => (sort === 'customerId' ? a.customerId.localeCompare(b.customerId) : b[sort] - a[sort] || a.customerId.localeCompare(b.customerId)));
+  }, [customers.data, search, sort]);
 
   function header(key: SortKey, label: string) {
     const active = sort === key;
     return (
-      <th scope="col" className={key === 'customerId' ? '' : 'num'} aria-sort={active ? 'descending' : 'none'}>
+      <th scope="col" className={key === 'customerId' ? '' : 'num'} aria-sort={active ? (key === 'customerId' ? 'ascending' : 'descending') : 'none'}>
         <button type="button" className="sort" onClick={() => setSort(key)} aria-pressed={active}>
           {label}
         </button>
@@ -80,7 +80,7 @@ export default function OperatorPage() {
       <div className="page-title">
         <div>
           <h1>Operator</h1>
-          <p className="muted">Every customer on the platform, {range.label.toLowerCase()}.</p>
+          <p className="muted">Activity across all customers, {range.label.toLowerCase()}.</p>
         </div>
       </div>
 
@@ -101,7 +101,7 @@ export default function OperatorPage() {
         <div className="card-title card-title-pad">
           <div>
             <h2>Customers</h2>
-            <p className="muted small">A tenant appears here as soon as anything mentions it, registered or not.</p>
+            <p className="muted small">Includes unregistered customers with events or rules. Activity columns use fixed windows.</p>
           </div>
           <input type="search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Find a customer" aria-label="Find a customer" className="search-inline" />
         </div>
@@ -131,7 +131,6 @@ export default function OperatorPage() {
                     <div className="rule-name">{c.name ?? c.customerId}</div>
                     <div className="muted small">
                       {c.name ? c.customerId : 'not registered'}
-                      {me?.actingAs === c.customerId && <span className="badge badge-role"> viewing</span>}
                     </div>
                   </td>
                   <td className="num">{formatCount(c.events24h)}</td>
@@ -142,9 +141,11 @@ export default function OperatorPage() {
                     {c.lastEventAt ? relativeTime(c.lastEventAt) : <span className="muted">never</span>}
                   </td>
                   <td className="row-actions">
-                    <button type="button" className="btn btn-ghost" onClick={() => viewAs(c)} disabled={switching !== null || me?.actingAs === c.customerId}>
-                      {switching === c.customerId ? 'Switching…' : 'View as'}
-                    </button>
+                    {c.customerId === me?.customerId ? <span className="small muted">Your account</span> : (
+                      <button type="button" className="btn btn-ghost" onClick={() => setSelected(c)}>
+                        View as
+                      </button>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -152,6 +153,46 @@ export default function OperatorPage() {
           </table>
         )}
       </section>
+      {selected && <ViewAsDialog customer={selected} onClose={() => setSelected(null)} />}
     </>
+  );
+}
+
+function ViewAsDialog({ customer, onClose }: { customer: OperatorCustomer; onClose: () => void }) {
+  const { actAs } = useAuth();
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    if (busy || !reason.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await actAs(customer.customerId, reason);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : 'Could not switch customers. Please try again.');
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog title={`View as ${customer.name ?? customer.customerId}`} onClose={() => { if (!busy) onClose(); }}>
+      <form onSubmit={submit}>
+        <div className="confirm-body">
+          <p id="view-disclosure">Access to <code>{customer.customerId}</code> is read-only. The customer can see your reason in their access log.</p>
+          <label htmlFor="view-reason">Reason for access</label>
+          <input id="view-reason" autoFocus required autoComplete="off" maxLength={200} disabled={busy} value={reason}
+            aria-describedby="view-disclosure view-hint" onChange={(e) => setReason(e.target.value)} />
+          <p className="small muted" id="view-hint">Use a ticket reference. Leave out sensitive information. {reason.length}/200</p>
+          {error && <p className="error" role="alert">{error}</p>}
+        </div>
+        <div className="actions">
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>Cancel</button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !reason.trim()}>{busy ? 'Opening…' : 'Open read-only view'}</button>
+        </div>
+      </form>
+    </Dialog>
   );
 }

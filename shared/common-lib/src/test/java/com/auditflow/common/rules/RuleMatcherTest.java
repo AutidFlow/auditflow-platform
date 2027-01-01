@@ -9,10 +9,9 @@ import org.junit.jupiter.api.Test;
 import java.time.Instant;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RuleMatcherTest {
-
-    private final RuleMatcher matcher = new RuleMatcher(new ConditionEvaluator());
 
     private static AuditEvent event(EventType type, RiskLevel risk, String action) {
         return AuditEvent.builder().eventId("e").customerId("acme").type(type).riskLevel(risk)
@@ -24,34 +23,40 @@ class RuleMatcherTest {
     }
 
     @Test
-    void everyCriterionMustHold() {
+    void everyCriterionMustHold() throws Exception {
         AlertRule rule = rule().eventType(EventType.AUTH_EVENT).riskThreshold(RiskLevel.MEDIUM)
                 .conditionExpression("action == 'LOGIN_FAILURE'").build();
 
-        assertThat(matcher.matches(rule, event(EventType.AUTH_EVENT, RiskLevel.HIGH, "LOGIN_FAILURE"))).isTrue();
-        assertThat(matcher.matches(rule, event(EventType.AUTH_EVENT, RiskLevel.MEDIUM, "LOGIN_FAILURE"))).isTrue();
-        assertThat(matcher.matches(rule, event(EventType.AUTH_EVENT, RiskLevel.LOW, "LOGIN_FAILURE"))).isFalse();
-        assertThat(matcher.matches(rule, event(EventType.FILE_ACCESS, RiskLevel.HIGH, "LOGIN_FAILURE"))).isFalse();
-        assertThat(matcher.matches(rule, event(EventType.AUTH_EVENT, RiskLevel.HIGH, "LOGIN_SUCCESS"))).isFalse();
+        assertThat(RuleMatcher.of(rule).test(event(EventType.AUTH_EVENT, RiskLevel.HIGH, "LOGIN_FAILURE"))).isTrue();
+        assertThat(RuleMatcher.of(rule).test(event(EventType.AUTH_EVENT, RiskLevel.MEDIUM, "LOGIN_FAILURE"))).isTrue();
+        assertThat(RuleMatcher.of(rule).test(event(EventType.AUTH_EVENT, RiskLevel.LOW, "LOGIN_FAILURE"))).isFalse();
+        assertThat(RuleMatcher.of(rule).test(event(EventType.FILE_ACCESS, RiskLevel.HIGH, "LOGIN_FAILURE"))).isFalse();
+        assertThat(RuleMatcher.of(rule).test(event(EventType.AUTH_EVENT, RiskLevel.HIGH, "LOGIN_SUCCESS"))).isFalse();
     }
 
     @Test
-    void unsetCriteriaImposeNothing() {
+    void unsetCriteriaImposeNothing() throws Exception {
         AlertRule rule = rule().build();
-        assertThat(matcher.matches(rule, event(EventType.DATA_EXPORT, null, null))).isTrue();
+        assertThat(RuleMatcher.of(rule).test(event(EventType.DATA_EXPORT, null, null))).isTrue();
     }
 
     @Test
-    void disabledRulesAndOtherCustomersNeverMatch() {
-        assertThat(matcher.matches(rule().enabled(false).build(), event(EventType.AUTH_EVENT, RiskLevel.HIGH, "x")))
+    void disabledRulesAndOtherCustomersNeverMatch() throws Exception {
+        assertThat(RuleMatcher.of(rule().enabled(false).build()).test(event(EventType.AUTH_EVENT, RiskLevel.HIGH, "x")))
                 .isFalse();
-        assertThat(matcher.matches(rule().customerId("other").build(), event(EventType.AUTH_EVENT, RiskLevel.HIGH, "x")))
+        assertThat(RuleMatcher.of(rule().customerId("other").build()).test(event(EventType.AUTH_EVENT, RiskLevel.HIGH, "x")))
                 .isFalse();
     }
 
     @Test
-    void anEventWithoutARiskLevelIsBelowEveryThreshold() {
-        assertThat(matcher.matches(rule().riskThreshold(RiskLevel.LOW).build(), event(EventType.AUTH_EVENT, null, "x")))
+    void anEventWithoutARiskLevelIsBelowEveryThreshold() throws Exception {
+        assertThat(RuleMatcher.of(rule().riskThreshold(RiskLevel.LOW).build()).test(event(EventType.AUTH_EVENT, null, "x")))
                 .isFalse();
+    }
+
+    @Test
+    void aRuleWhoseConditionCannotRunIsRefusedRatherThanSilentlyNeverFiring() {
+        assertThatThrownBy(() -> RuleMatcher.of(rule().conditionExpression("oops((").build()))
+                .isInstanceOf(InvalidConditionException.class);
     }
 }

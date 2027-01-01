@@ -1,0 +1,81 @@
+# For collector.sh only, on top of docker/security/collector.yml and measured.yml.
+# One dedicated MySQL server with a client of its own, and the packaged collector
+# with the pause and page size that it ships with unless a run sets others.
+services:
+  loader:
+    build: !override ./docker/stress
+    working_dir: /stress
+    environment:
+      RATE: ${RATE:-}
+      WARMUP_SECONDS: ${WARMUP_SECONDS:-}
+      MEASURE_SECONDS: ${MEASURE_SECONDS:-}
+      STOP_SECONDS: ${STOP_SECONDS:-}
+      CATCH_UP_SECONDS: ${CATCH_UP_SECONDS:-}
+      DRAIN_SECONDS: ${DRAIN_SECONDS:-}
+      REFUSED_ROWS: ${REFUSED_ROWS:-}
+      HISTORY_ROWS: ${HISTORY_ROWS:-}
+      COLLECTOR_POLL_MS: ${COLLECTOR_POLL_MS:-}
+      COLLECTOR_BATCH_SIZE: ${COLLECTOR_BATCH_SIZE:-}
+      CLOCK_LIMIT_MS: ${CLOCK_LIMIT_MS:-}
+      LATE_LIMIT_MS: ${LATE_LIMIT_MS:-}
+      OTHER_CPU_LIMIT_PERCENT: ${OTHER_CPU_LIMIT_PERCENT:-}
+      QUALIFICATION: ${QUALIFICATION:-}
+
+  demo-mysql:
+    environment:
+      MYSQL_INITDB_SKIP_TZINFO: "1"
+    healthcheck:
+      # Each check is activity that the collector would report
+      interval: 1h
+
+  # The only client that generates statements. It reads them from its input.
+  source-client:
+    image: mysql:9.7.4@sha256:5f4a2cb7e07ec00c119d129fea05b4f6013017ff1967eec9754c33dbb076be96
+    profiles: [demo]
+    user: mysql
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    read_only: true
+    tmpfs: [/tmp, /var/lib/mysql]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    networks: [sources]
+    environment:
+      MYSQL_PWD: shop
+
+  collector-tls:
+    command: ["node", "collector-proxy.mjs", "serve"]
+    working_dir: /stress
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "node", "collector-proxy.mjs", "ready"]
+
+  collector-agent:
+    environment:
+      AGENT_POLL_MS: ${COLLECTOR_POLL_MS:-15000}
+      AGENT_BATCH_SIZE: ${COLLECTOR_BATCH_SIZE:-500}
+
+  # Reads the files of the collector with its user. It has no network.
+  collector-sample:
+    image: ${COMPOSE_PROJECT_NAME}-runner
+    profiles: [demo]
+    user: "10001:10001"
+    command: ["node", "collector-sample.mjs"]
+    working_dir: /stress
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    network_mode: none
+    volumes: ["demo-agent-data:/data:ro"]
+
+  ingestion-service:
+    environment:
+      # A session can date its rows further back than this, and so have one refused
+      AUDIT_INGESTION_MAXAGE: 12h
+      # The limits that intake ships with. Measured runs have others.
+      AUDIT_INGESTION_TENANT_RATE_LIMIT_EVENTS_PER_SECOND: "2000"
+      AUDIT_INGESTION_TENANT_RATE_LIMIT_BURST: "20000"

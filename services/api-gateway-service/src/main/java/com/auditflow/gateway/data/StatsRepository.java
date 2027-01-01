@@ -2,165 +2,142 @@ package com.auditflow.gateway.data;
 
 import com.auditflow.common.enums.RiskLevel;
 import com.auditflow.gateway.api.Stats;
-import com.auditflow.gateway.controllers.TimeWindow;
-import org.springframework.jdbc.core.JdbcTemplate;
+import com.auditflow.gateway.data.EventCounts.Dimension;
+import org.springframework.jdbc.core.JdbcOperations;
 import org.springframework.stereotype.Repository;
 
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
-import java.util.ArrayList;
+import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.TreeMap;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
- * The dashboard's numbers, computed in SQL and scoped by customer like
- * every other query here. Days are UTC days: the console shows the same
- * chart to everyone, and the source clocks that stamped the events are UTC
- * too. Every per-day series is zero-filled in Java so a quiet day is a
- * zero on the chart rather than a missing bar.
+ * The dashboard's numbers for one customer and one window, all from the
+ * same moment. Event numbers come from {@link EventCounts}, so a year of a
+ * busy customer costs about as much as a day of a quiet one. Days and hours
+ * are UTC, and one without events is a zero rather than missing.
  */
 @Repository
 public class StatsRepository {
 
     private static final int TOP_N = 10;
 
-    private final JdbcTemplate jdbcTemplate;
+    /** A window up to this long also comes by the hour: "the last 24 hours" is two days, and two bars say little. */
+    private static final Duration HOURLY_UP_TO = Duration.ofDays(3);
 
-    public StatsRepository(JdbcTemplate jdbcTemplate) {
-        this.jdbcTemplate = jdbcTemplate;
+    private final TenantJdbc tenant;
+    private final HeavyWork heavy;
+
+    public StatsRepository(TenantJdbc tenant, HeavyWork heavy) {
+        this.tenant = tenant;
+        this.heavy = heavy;
     }
 
-    public Stats stats(String customerId, TimeWindow window) {
-        Instant from = window.from();
-        Instant to = window.to();
-        TimeWindow previous = window.previous();
-        return new Stats(
-                new Stats.Window(from, to),
-                totals(customerId, from, to),
-                totals(customerId, previous.from(), previous.to()),
-                perDay(customerId, from, to),
-                countBy(customerId, from, to, "event_type"),
-                withEveryRisk(countBy(customerId, from, to, "risk_level")),
-                byControl(customerId, from, to),
-                top(customerId, from, to, "user_id"),
-                top(customerId, from, to, "resource"));
+    public Stats stats(String customerId, Instant from, Instant to) {
+        Instant before = from.minus(Duration.between(from, to));
+        return heavy.lookUp(customerId, place -> tenant.read(customerId, place, jdbc -> {
+            EventCounts events = EventCounts.of(jdbc, customerId, from, to);
+            EventCounts earlier = EventCounts.of(jdbc, customerId, before, from);
+            Map<String, Long> byRisk = events.by(Dimension.RISK);
+            EventCounts.Top users = events.top(Dimension.USER, TOP_N);
+            Alerts alerts = Alerts.read(jdbc, customerId, from, to);
+
+            return new Stats(
+                    new Stats.Window(from, to),
+                    totals(byRisk, events, users, alerts),
+                    totals(earlier.by(Dimension.RISK), earlier, earlier.top(Dimension.USER, 1),
+                            Alerts.read(jdbc, customerId, before, from)),
+                    timeline(ChronoUnit.DAYS, from, to, events, alerts, (start, all, fired, anomalous, risks) ->
+                            new Stats.DayBucket(LocalDate.ofInstant(start, ZoneOffset.UTC), all, fired, anomalous, risks)),
+                    Duration.between(from, to).compareTo(HOURLY_UP_TO) > 0 ? List.of()
+                            : timeline(ChronoUnit.HOURS, from, to, events, alerts, Stats.HourBucket::new),
+                    events.by(Dimension.TYPE),
+                    withEveryRisk(byRisk),
+                    events.by(Dimension.CONTROL),
+                    ranked(users),
+                    ranked(events.top(Dimension.RESOURCE, TOP_N)),
+                    events.byHourOfWeek());
+        }));
     }
 
-    Stats.Totals totals(String customerId, Instant from, Instant to) {
-        Long alerts = jdbcTemplate.queryForObject("""
-                SELECT count(*) FROM alert_history
-                WHERE customer_id = ? AND triggered_at >= ? AND triggered_at < ?""",
-                Long.class, customerId, Timestamp.from(from), Timestamp.from(to));
-        long alertCount = alerts == null ? 0 : alerts;
-        return jdbcTemplate.queryForObject("""
-                SELECT count(*) AS events,
-                       count(*) FILTER (WHERE risk_level = 'CRITICAL') AS critical,
-                       count(*) FILTER (WHERE anomalous) AS anomalous,
-                       count(DISTINCT user_id) AS users
-                FROM audit_events
-                WHERE customer_id = ? AND occurred_at >= ? AND occurred_at < ?""",
-                (rs, i) -> new Stats.Totals(rs.getLong("events"), alertCount, rs.getLong("critical"),
-                        rs.getLong("anomalous"), rs.getLong("users")),
-                customerId, Timestamp.from(from), Timestamp.from(to));
+    private static Stats.Totals totals(Map<String, Long> byRisk, EventCounts events, EventCounts.Top users, Alerts alerts) {
+        return new Stats.Totals(sum(byRisk), alerts.count, alerts.undelivered,
+                byRisk.getOrDefault(RiskLevel.CRITICAL.name(), 0L),
+                sum(events.by(Dimension.ANOMALOUS)), users.distinct());
     }
 
-    List<Stats.DayBucket> perDay(String customerId, Instant from, Instant to) {
-        // day -> risk -> count; TreeMap keeps the days in order
-        Map<LocalDate, Map<String, Long>> eventsByDay = new TreeMap<>();
-        jdbcTemplate.query("""
-                SELECT (occurred_at AT TIME ZONE 'UTC')::date AS day, risk_level, count(*) AS n
-                FROM audit_events
-                WHERE customer_id = ? AND occurred_at >= ? AND occurred_at < ?
-                GROUP BY day, risk_level""",
-                rs -> {
-                    LocalDate day = rs.getDate("day").toLocalDate();
-                    String risk = rs.getString("risk_level");
-                    eventsByDay.computeIfAbsent(day, d -> new LinkedHashMap<>())
-                            .merge(risk == null ? "UNKNOWN" : risk, rs.getLong("n"), Long::sum);
-                }, customerId, Timestamp.from(from), Timestamp.from(to));
-        Map<LocalDate, Long> alertsByDay = new TreeMap<>();
-        jdbcTemplate.query("""
-                SELECT (triggered_at AT TIME ZONE 'UTC')::date AS day, count(*) AS n
-                FROM alert_history
-                WHERE customer_id = ? AND triggered_at >= ? AND triggered_at < ?
-                GROUP BY day""",
-                rs -> {
-                    alertsByDay.put(rs.getDate("day").toLocalDate(), rs.getLong("n"));
-                }, customerId, Timestamp.from(from), Timestamp.from(to));
+    private interface Bucket<T> {
+        T of(Instant start, long events, long alerts, long anomalous, Map<String, Long> byRisk);
+    }
 
-        List<Stats.DayBucket> buckets = new ArrayList<>();
-        for (LocalDate day : days(from, to)) {
-            Map<String, Long> byRisk = withEveryRisk(eventsByDay.getOrDefault(day, Map.of()));
-            long events = byRisk.values().stream().mapToLong(Long::longValue).sum();
-            buckets.add(new Stats.DayBucket(day, events, alertsByDay.getOrDefault(day, 0L), byRisk));
+    private static <T> List<T> timeline(ChronoUnit unit, Instant from, Instant to, EventCounts events, Alerts alerts,
+                                        Bucket<T> bucket) {
+        Map<Instant, Map<String, Long>> byRisk = events.per(unit, Dimension.RISK);
+        Map<Instant, Map<String, Long>> anomalous = events.per(unit, Dimension.ANOMALOUS);
+        Map<Instant, Long> fired = alerts.per(unit);
+        return every(unit, from, to).stream().map(start -> {
+            Map<String, Long> risks = withEveryRisk(byRisk.getOrDefault(start, Map.of()));
+            return bucket.of(start, sum(risks), fired.getOrDefault(start, 0L),
+                    sum(anomalous.getOrDefault(start, Map.of())), risks);
+        }).toList();
+    }
+
+    private static final class Alerts {
+        private long count;
+        private long undelivered;
+        private final Map<Instant, Long> byHour = new HashMap<>();
+
+        /** Counted from the alerts themselves: there is one for many thousands of events. */
+        private static Alerts read(JdbcOperations jdbc, String customerId, Instant from, Instant to) {
+            Alerts alerts = new Alerts();
+            jdbc.query("""
+                    SELECT date_trunc('hour', triggered_at, 'UTC') AS hour, count(*) AS n,
+                           count(*) FILTER (WHERE delivery IN ('FAILED', 'PARTIAL')) AS undelivered
+                    FROM alert_history
+                    WHERE customer_id = ? AND triggered_at >= ? AND triggered_at < ?
+                    GROUP BY hour""",
+                    rs -> {
+                        alerts.count += rs.getLong("n");
+                        alerts.undelivered += rs.getLong("undelivered");
+                        alerts.byHour.put(rs.getTimestamp("hour").toInstant(), rs.getLong("n"));
+                    }, customerId, Timestamp.from(EventCounts.windowBound(from)), Timestamp.from(EventCounts.windowBound(to)));
+            return alerts;
         }
-        return buckets;
-    }
 
-    /** Every UTC day the window touches, oldest first. */
-    static List<LocalDate> days(Instant from, Instant to) {
-        List<LocalDate> days = new ArrayList<>();
-        LocalDate day = from.atZone(ZoneOffset.UTC).toLocalDate();
-        // "to" is exclusive: a window ending exactly at midnight does not include that day
-        LocalDate last = to.minusNanos(1).atZone(ZoneOffset.UTC).toLocalDate();
-        while (!day.isAfter(last)) {
-            days.add(day);
-            day = day.plusDays(1);
+        private Map<Instant, Long> per(ChronoUnit unit) {
+            return byHour.entrySet().stream().collect(Collectors.groupingBy(
+                    hour -> hour.getKey().truncatedTo(unit), Collectors.summingLong(Map.Entry::getValue)));
         }
-        return days;
     }
 
-    /** Only these two columns are ever grouped on; the name is code, not input. */
-    Map<String, Long> countBy(String customerId, Instant from, Instant to, String column) {
-        if (!column.equals("event_type") && !column.equals("risk_level")) {
-            throw new IllegalArgumentException(column);
-        }
-        Map<String, Long> counts = new LinkedHashMap<>();
-        jdbcTemplate.query("SELECT " + column + " AS k, count(*) AS n FROM audit_events "
-                        + "WHERE customer_id = ? AND occurred_at >= ? AND occurred_at < ? AND " + column
-                        + " IS NOT NULL GROUP BY k ORDER BY n DESC, k",
-                rs -> {
-                    counts.put(rs.getString("k"), rs.getLong("n"));
-                }, customerId, Timestamp.from(from), Timestamp.from(to));
-        return counts;
+    private static List<Stats.NameCount> ranked(EventCounts.Top top) {
+        return top.most().entrySet().stream().map(e -> new Stats.NameCount(e.getKey(), e.getValue())).toList();
     }
 
-    /** {@code FRAMEWORK:CONTROL} pairs are stored comma-joined; unnest splits them back out. */
-    Map<String, Long> byControl(String customerId, Instant from, Instant to) {
-        Map<String, Long> counts = new LinkedHashMap<>();
-        jdbcTemplate.query("""
-                SELECT trim(c) AS control, count(*) AS n
-                FROM audit_events, unnest(string_to_array(controls, ',')) AS c
-                WHERE customer_id = ? AND occurred_at >= ? AND occurred_at < ? AND controls IS NOT NULL
-                GROUP BY control ORDER BY n DESC, control""",
-                rs -> {
-                    counts.put(rs.getString("control"), rs.getLong("n"));
-                }, customerId, Timestamp.from(from), Timestamp.from(to));
-        return counts;
+    private static long sum(Map<String, Long> counts) {
+        return counts.values().stream().mapToLong(Long::longValue).sum();
     }
 
-    List<Stats.NameCount> top(String customerId, Instant from, Instant to, String column) {
-        if (!column.equals("user_id") && !column.equals("resource")) {
-            throw new IllegalArgumentException(column);
-        }
-        return jdbcTemplate.query("SELECT " + column + " AS k, count(*) AS n FROM audit_events "
-                        + "WHERE customer_id = ? AND occurred_at >= ? AND occurred_at < ? AND " + column
-                        + " IS NOT NULL GROUP BY k ORDER BY n DESC, k LIMIT ?",
-                (rs, i) -> new Stats.NameCount(rs.getString("k"), rs.getLong("n")),
-                customerId, Timestamp.from(from), Timestamp.from(to), TOP_N);
+    /** The start of every UTC hour or day the window touches, oldest first. One that ends at midnight does not touch the next day. */
+    static List<Instant> every(ChronoUnit unit, Instant from, Instant to) {
+        return Stream.iterate(from.truncatedTo(unit), start -> start.isBefore(to), start -> start.plus(1, unit)).toList();
     }
 
-    /** LOW..CRITICAL always present, in order, so the chart's stack never changes shape. */
+    /** LOW to CRITICAL always present, in order, so the chart's stack never changes shape. */
     static Map<String, Long> withEveryRisk(Map<String, Long> counts) {
         Map<String, Long> full = new LinkedHashMap<>();
         for (RiskLevel level : RiskLevel.values()) {
             full.put(level.name(), counts.getOrDefault(level.name(), 0L));
         }
-        counts.forEach((k, v) -> full.putIfAbsent(k, v));
+        counts.forEach(full::putIfAbsent);
         return full;
     }
 }

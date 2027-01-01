@@ -1,21 +1,55 @@
-# Connection details every service needs, said once. They were repeated
-# verbatim across three services each, which is fine until one of them
-# is changed and the others are not.
-x-aurora-env: &aurora-env
-  AURORA_JDBC_URL: jdbc:postgresql://postgres:5432/auditflow
-  AURORA_USERNAME: auditflow
-  AURORA_PASSWORD: auditflow
+# The whole platform on one machine. Docker is all it needs.
+#
+#   docker compose up -d                          Kafka, Postgres and S3, for spring-boot:run
+#   docker compose --profile app up --build -d    and the four services
+#   docker compose --profile demo up --build -d   and a month of data, with live events coming in
+#
+# The console is at http://localhost:8080. Every port is open to this machine
+# only. All credentials here are synthetic. Local profiles are explicit.
+# The migration job exits before the services start with separate logins.
 
-x-kafka-env: &kafka-env
+# Ingestion wants a token from every source, here as in production. These are the
+# demo's four customers (docker/demo/seed.sql). Never pass a developer's
+# production credentials into the generator or send alerts outside this stack.
+x-ingestion-tokens: &ingestion-tokens "helios-payments=demo-only-token-for-helios-payments,northwind-health=demo-only-token-for-northwind-health,orbit-logistics=demo-only-token-for-orbit-logistics,juniper-legal=demo-only-token-for-juniper-legal"
+
+x-kafka: &kafka
   KAFKA_BOOTSTRAP_SERVERS: kafka:19092
+
+x-database: &database
+  AURORA_JDBC_URL: jdbc:postgresql://postgres:5432/auditflow
+
+x-confined: &confined
+  restart: unless-stopped
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+x-service: &service
+  <<: *confined
+  profiles: [app, demo]
+  read_only: true
+  tmpfs: /tmp
+  # The size of the ECS task: what does not fit there should not fit here.
+  mem_limit: 512m
+  # The command ECS runs too. Liveness only: Kafka or Postgres being away is no
+  # reason to restart a service.
+  healthcheck:
+    test: ["CMD-SHELL", "curl -fsS http://localhost:$$SERVER_PORT/actuator/health/liveness"]
+    interval: 30s
+    timeout: 5s
+    retries: 3
+    start_period: 120s
+    start_interval: 2s
 
 services:
   kafka:
-    image: apache/kafka:3.7.1
-    container_name: auditflow-kafka
-    ports:
-      - "9092:9092"
+    <<: *confined
+    image: apache/kafka:3.7.1@sha256:ed74d7d115968d5e8b00ba6822ac6a384cbaaf54ca38991828647000d7089b68
+    ports: ["127.0.0.1:9092:9092"]
+    mem_limit: 640m
     environment:
+      # Reserved for synthetic local intake. Existing volumes keep their original ID.
+      CLUSTER_ID: QXVkaXRGbG93RGVtb1YwMQ
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:19092,CONTROLLER://0.0.0.0:19093,PLAINTEXT_HOST://0.0.0.0:9092
@@ -25,18 +59,32 @@ services:
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:19093
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      # Only the owning service declares a topic's partitions and retention.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx256m
+    volumes:
+      # A 202 from ingestion means "Kafka has it", also after a "down" and "up".
+      - auditflow-kafka-data:/var/lib/kafka/data
+    # The image calls these volumes as well, and every "down" would leave two
+    # nameless ones behind.
+    tmpfs: [/etc/kafka/secrets, /mnt/shared/config]
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092"]
+      # Not the scripts in the image: each run starts another JVM.
+      test: ["CMD", "nc", "-z", "localhost", "9092"]
       interval: 10s
-      timeout: 10s
-      retries: 10
+      timeout: 5s
+      retries: 6
+      start_period: 60s
+      start_interval: 1s
 
   postgres:
-    image: postgres:16-alpine
-    container_name: auditflow-postgres
-    ports:
-      - "5432:5432"
+    <<: *confined
+    image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
+    # Not root first and postgres later: that switch needs capabilities.
+    user: postgres
+    ports: ["127.0.0.1:5432:5432"]
+    mem_limit: 384m
     environment:
       POSTGRES_DB: auditflow
       POSTGRES_USER: auditflow
@@ -44,126 +92,256 @@ services:
     volumes:
       - auditflow-postgres-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U auditflow -d auditflow"]
+      # Over TCP: the first start runs a private server on the socket only, and
+      # that one is about to stop again.
+      test: ["CMD", "pg_isready", "-h", "localhost", "-U", "auditflow"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 6
+      start_period: 60s
+      start_interval: 1s
 
-  localstack:
-    image: localstack/localstack:3.7
-    container_name: auditflow-localstack
-    ports:
-      - "4566:4566"
+  # An S3 server on a volume, so that evidence outlives a restart the way the
+  # rows pointing at it do. Enrichment creates the bucket.
+  s3:
+    <<: *confined
+    image: versity/versitygw:v1.12.0@sha256:6c597c8e9f7aa4ea25ebc1c414349949d1b385a08eac84705e1ec2a876bb8158
+    command: [--quiet, --health, /health, posix, /data]
+    ports: ["127.0.0.1:4566:4566"]
+    read_only: true
+    tmpfs: /tmp
+    mem_limit: 128m
     environment:
-      SERVICES: s3
-      DEFAULT_REGION: us-east-1
+      VGW_PORT: ":4566"
+      ROOT_ACCESS_KEY: test
+      ROOT_SECRET_KEY: test
     volumes:
-      - auditflow-localstack-data:/var/lib/localstack
-      # creates the auditflow-events bucket once LocalStack is ready
-      - ./docker/localstack-init:/etc/localstack/init/ready.d:ro
-    # enrichment writes S3 first and dead-letters an event after ~40s of
-    # failed retries, so it must not start consuming before LocalStack can
-    # answer. (The bucket itself is created by the ready hook above and,
-    # if that did not run, by enrichment's LocalBucketInitializer.)
+      - auditflow-evidence:/data
     healthcheck:
-      test: ["CMD-SHELL", "awslocal s3 ls"]
-      interval: 5s
-      timeout: 10s
-      retries: 24
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:4566/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+      start_interval: 1s
 
-  # ---------------------------------------------------------------------
-  # Application services. Off by default so `docker compose up -d` still
-  # gives you just the infrastructure for `mvn spring-boot:run`. To run
-  # the whole platform in containers:
-  #
-  #   mvn -DskipTests clean package
-  #   docker compose --profile app up --build -d
-  #
-  # Images come from the root Dockerfile (one per module, jar copied from
-  # target/). Secrets and switches pass through from your shell: set
-  # AUDIT_INGESTION_TOKENS ("tenant=token,...") to lock the intake,
-  # ALERT_SLACK_WEBHOOK_URL /
-  # ALERT_EMAIL_* to make alerts real, AUDIT_AUTH_ENABLED=true plus the
-  # COGNITO_* values to enforce JWTs on the gateway.
-  # ---------------------------------------------------------------------
-  ingestion-service:
+  migrate:
+    <<: *confined
+    profiles: [app, demo]
     build:
       context: .
-      args:
-        MODULE: ingestion-service
-    container_name: auditflow-ingestion
-    profiles: [app]
-    ports:
-      - "8081:8081"
+      args: {MODULE: api-gateway-service}
+    restart: "no"
+    read_only: true
+    tmpfs: /tmp
+    mem_limit: 384m
+    entrypoint: ["java", "-cp", "/app/app.jar", "com.auditflow.common.schema.Migrate"]
     environment:
-      <<: *kafka-env
-      AUDIT_INGESTION_TOKENS: ${AUDIT_INGESTION_TOKENS:-}
+      MIGRATION_JDBC_URL: jdbc:postgresql://postgres:5432/auditflow
+      MIGRATION_USERNAME: auditflow
+      MIGRATION_PASSWORD: auditflow
     depends_on:
-      kafka:
-        condition: service_healthy
+      postgres: {condition: service_healthy}
+
+  local-logins:
+    <<: *confined
+    profiles: [app, demo]
+    build: docker/demo
+    restart: "no"
+    read_only: true
+    tmpfs: /var/lib/postgresql/data
+    mem_limit: 64m
+    command: ["-ec", "exec psql -X -q -v ON_ERROR_STOP=1 -f runtime.sql"]
+    environment:
+      PGHOST: postgres
+      PGDATABASE: auditflow
+      PGUSER: auditflow
+      PGPASSWORD: auditflow
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+
+  ingestion-service:
+    <<: *service
+    build:
+      context: .
+      args: {MODULE: ingestion-service}
+    ports: ["127.0.0.1:8081:8081"]
+    networks: [default, sources]
+    environment:
+      <<: *kafka
+      SERVER_PORT: 8081
+      SPRING_PROFILES_ACTIVE: local
+      # Rate-limit only the partitions that enrichment cannot keep up with.
+      AUDIT_INGESTION_BACKLOG_ENABLED: "true"
+      AUDIT_INGESTION_TOKENS: *ingestion-tokens
+    depends_on:
+      kafka: {condition: service_healthy}
 
   enrichment-service:
+    <<: *service
     build:
       context: .
-      args:
-        MODULE: enrichment-service
-    container_name: auditflow-enrichment
-    profiles: [app]
-    ports:
-      - "8082:8082"
+      args: {MODULE: enrichment-service}
+    ports: ["127.0.0.1:8082:8082"]
     environment:
-      <<: [*kafka-env, *aurora-env]
-      AUDIT_S3_BUCKET: auditflow-events
-      AUDIT_S3_ENDPOINT: http://localstack:4566
-      AWS_REGION: us-east-1
+      <<: [*kafka, *database]
+      SERVER_PORT: 8082
+      AURORA_USERNAME: demo_enrichment
+      AURORA_PASSWORD: synthetic-enrichment
+      # One worker per partition on the local broker. Keep each tenant ordered.
+      AUDIT_ENRICHMENT_CONCURRENCY: "6"
+      AUDIT_S3_ENDPOINT: http://s3:4566
     depends_on:
-      kafka:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
-      localstack:
-        condition: service_healthy
+      kafka: {condition: service_healthy}
+      local-logins: {condition: service_completed_successfully}
+      s3: {condition: service_healthy}
 
   alerting-service:
+    <<: *service
     build:
       context: .
-      args:
-        MODULE: alerting-service
-    container_name: auditflow-alerting
-    profiles: [app]
-    ports:
-      - "8083:8083"
+      args: {MODULE: alerting-service}
+    ports: ["127.0.0.1:8083:8083"]
     environment:
-      <<: [*kafka-env, *aurora-env]
-      ALERT_SLACK_WEBHOOK_URL: ${ALERT_SLACK_WEBHOOK_URL:-}
-      ALERT_EMAIL_FROM: ${ALERT_EMAIL_FROM:-}
-      ALERT_EMAIL_TO: ${ALERT_EMAIL_TO:-}
-      AWS_REGION: us-east-1
+      <<: [*kafka, *database]
+      SERVER_PORT: 8083
+      AURORA_USERNAME: demo_alerting
+      AURORA_PASSWORD: synthetic-alerting
+      ALERT_SLACK_WEBHOOKS: ""
+      ALERT_SLACK_WEBHOOK_URL: ""
     depends_on:
-      kafka:
-        condition: service_healthy
-      postgres:
-        condition: service_healthy
+      kafka: {condition: service_healthy}
+      local-logins: {condition: service_completed_successfully}
 
   api-gateway-service:
+    <<: *service
     build:
       context: .
-      args:
-        MODULE: api-gateway-service
-    container_name: auditflow-gateway
-    profiles: [app]
-    ports:
-      - "8080:8080"
+      args: {MODULE: api-gateway-service}
+    ports: ["127.0.0.1:8080:8080"]
     environment:
-      <<: *aurora-env
-      AUDIT_AUTH_ENABLED: ${AUDIT_AUTH_ENABLED:-false}
-      COGNITO_ISSUER_URI: ${COGNITO_ISSUER_URI:-}
-      COGNITO_CLIENT_ID: ${COGNITO_CLIENT_ID:-}
-      COGNITO_HOSTED_UI_DOMAIN: ${COGNITO_HOSTED_UI_DOMAIN:-}
+      <<: *database
+      SERVER_PORT: 8080
+      AURORA_USERNAME: demo_gateway
+      AURORA_PASSWORD: synthetic-gateway
+      SPRING_PROFILES_ACTIVE: local
+      AUDIT_AUTH_ENABLED: "false"
     depends_on:
-      postgres:
-        condition: service_healthy
+      local-logins: {condition: service_completed_successfully}
+
+  demo-seed:
+    <<: *confined
+    profiles: [demo]
+    build: docker/demo
+    command: seed.sh
+    restart: "no"
+    read_only: true
+    mem_limit: 64m
+    # The image calls this a volume; see kafka.
+    tmpfs: /var/lib/postgresql/data
+    environment:
+      PGHOST: postgres
+      PGDATABASE: auditflow
+      PGUSER: auditflow
+      PGPASSWORD: auditflow
+    depends_on:
+      # The migration and runtime login jobs completed before the gateway started.
+      api-gateway-service: {condition: service_healthy}
+
+  demo-stream:
+    <<: *confined
+    profiles: [demo]
+    build: docker/demo
+    command: stream.sh
+    init: true
+    read_only: true
+    mem_limit: 32m
+    tmpfs: /var/lib/postgresql/data
+    networks: [sources]
+    environment:
+      INGESTION_URL: http://ingestion-service:8081
+      AUDIT_INGESTION_TOKENS: *ingestion-tokens
+    depends_on:
+      demo-seed: {condition: service_completed_successfully}
+      ingestion-service: {condition: service_healthy}
+      enrichment-service: {condition: service_healthy}
+      alerting-service: {condition: service_healthy}
+
+  # One customer's side of it: a database whose log the collector agent follows
+  # with an account that can also verify the isolated fixture marker.
+  demo-mysql:
+    <<: *confined
+    profiles: [demo]
+    image: mysql:9.7.4@sha256:5f4a2cb7e07ec00c119d129fea05b4f6013017ff1967eec9754c33dbb076be96
+    user: mysql
+    command: [--general-log=ON, --log-output=TABLE, --performance-schema=OFF]
+    mem_limit: 384m
+    networks: [sources]
+    environment:
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_DATABASE: shop
+      MYSQL_USER: shop
+      MYSQL_PASSWORD: shop
+    configs:
+      - {source: demo-mysql-setup, target: /docker-entrypoint-initdb.d/setup.sql}
+    volumes:
+      - demo-mysql-data:/var/lib/mysql
+    healthcheck:
+      # The shop's only customer as well: this query is what the agent reports.
+      test: ["CMD", "mysql", "-h127.0.0.1", "-ushop", "-pshop", "shop", "-e", "SELECT count(*) FROM orders WHERE status = 'open'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
+      start_interval: 2s
+
+  collector-agent:
+    <<: *confined
+    profiles: [demo]
+    build:
+      context: .
+      args: {MODULE: collector-agent}
+    read_only: true
+    tmpfs: /tmp
+    mem_limit: 256m
+    networks: [sources]
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      AGENT_DB_URL: jdbc:mysql://demo-mysql:3306/mysql
+      AGENT_DB_USERNAME: auditflow_agent
+      AGENT_DB_PASSWORD: demo
+      AGENT_CUSTOMER_ID: orbit-logistics
+      AGENT_RESOURCE_NAME: orders-mysql
+      AGENT_INGESTION_URL: http://ingestion-service:8081
+      AGENT_INGESTION_TOKEN: demo-only-token-for-orbit-logistics
+    volumes:
+      # Where it had got to, so that a restart leaves no gap.
+      - demo-agent-data:/data
+    depends_on:
+      demo-mysql: {condition: service_healthy}
+      demo-seed: {condition: service_completed_successfully}
+      ingestion-service: {condition: service_healthy}
+
+configs:
+  demo-mysql-setup:
+    content: |
+      CREATE TABLE shop.orders (id INT PRIMARY KEY, status VARCHAR(20));
+      CREATE DATABASE auditflow_fixture;
+      CREATE TABLE auditflow_fixture.synthetic_source (customer_id VARCHAR(64), mysql_instance CHAR(36));
+      INSERT INTO auditflow_fixture.synthetic_source VALUES ('orbit-logistics', @@global.server_uuid);
+      CREATE USER auditflow_agent IDENTIFIED BY 'demo';
+      GRANT SELECT ON mysql.general_log TO auditflow_agent;
+      GRANT SELECT ON auditflow_fixture.synthetic_source TO auditflow_agent;
+
+networks:
+  # The customers' side. From here only ingestion can be reached: not Kafka, not
+  # the database, not the internet.
+  sources:
+    internal: true
 
 volumes:
+  auditflow-kafka-data:
   auditflow-postgres-data:
-  auditflow-localstack-data:
+  auditflow-evidence:
+  demo-mysql-data:
+  demo-agent-data:
