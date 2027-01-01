@@ -418,7 +418,7 @@ previewed and searched all the time.
 
 **So with 384 MB this load missed a limit in some runs while auditors worked.** All other limits held in each of these runs. The results for
 5,000 events per second in the [supported load](CAPACITY.md), with its burst and with lost copies, are from 1,536 MB and three `heavy-requests`, the default.
-Only the collector was measured with 384 MB there. **That load needs at least 1.5 GB.** The results are from one PC and no promise for another database. If the database reads much from the disk during exports while
+Only the collector was measured with 384 MB there. **The 5,000 events per second need at least 1.5 GB.** The results are from one PC and no promise for another database. If the database reads much from the disk during exports while
 intake is slow, add memory before you raise `audit.database.heavy-requests`.
 To repeat such a run, set `DATABASE_MEMORY_MB` to 384 or 1536 in a [measured run](../docker/stress/README.md#measure-how-long-each-customer-waits).
 Its result names the value.

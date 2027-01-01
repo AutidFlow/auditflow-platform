@@ -144,10 +144,11 @@ test('statistics are refreshed on purpose only when a time is given', () => {
   assert.equal(settings({DIAGNOSE: '1'}).diagnose, true);
 });
 
-test('the rules that wait for a decision have the strict value until one is chosen', () => {
+test('a loss has the agreed rule and the database its local memory until others are given', () => {
   assert.deepEqual(settings({}).rules, {loss: 'relaxed', databaseMemoryMb: 384, customerEventsPerSecond: 6000, customerBurst: 20000, qualification: false});
-  assert.deepEqual(settings({LOSS_RULE: 'relaxed', DATABASE_MEMORY_MB: '1536', CUSTOMER_RATE_LIMIT: '3000', CUSTOMER_BURST: '60000', QUALIFICATION: '1', DELIVERY: '1', MEASURE_SECONDS: '120'}).rules,
-    {loss: 'relaxed', databaseMemoryMb: 1536, customerEventsPerSecond: 3000, customerBurst: 60000, qualification: true});
+  assert.equal(settings({LOSS_RULE: ''}).rules.loss, 'relaxed');
+  assert.deepEqual(settings({LOSS_RULE: 'strict', DATABASE_MEMORY_MB: '1536', CUSTOMER_RATE_LIMIT: '3000', CUSTOMER_BURST: '60000', QUALIFICATION: '1', DELIVERY: '1', MEASURE_SECONDS: '120'}).rules,
+    {loss: 'strict', databaseMemoryMb: 1536, customerEventsPerSecond: 3000, customerBurst: 60000, qualification: true});
   assert.throws(() => settings({LOSS_RULE: 'none'}), /LOSS_RULE must be strict or relaxed/);
   // Anything else would be a third rule that nobody has proposed.
   assert.throws(() => settings({DATABASE_MEMORY_MB: '512'}), /DATABASE_MEMORY_MB must be 384 or 1536/);

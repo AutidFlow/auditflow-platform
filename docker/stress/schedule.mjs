@@ -49,7 +49,7 @@ function number(env, name, fallback, min, max) {
   return value;
 }
 
-// Rules that decide what a result means. Every result names them. The first of each is the default.
+// Rules that decide what a result means. Every result names them. The first is the default, unless another one is named.
 const DATABASE_MEMORY_MB = [384, 1536];
 function oneOf(env, name, allowed, usual = allowed[0]) {
   const value = allowed.find(a => String(a) === (env[name] || String(usual)));

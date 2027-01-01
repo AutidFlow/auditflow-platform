@@ -7,7 +7,7 @@ import {plus, round} from './percentiles.mjs';
 export const LOSS_MS = 60000;
 // Then the copy is back and has worked under load before the next one goes.
 const RECOVERY_SECONDS = 60;
-// Which limits hold while a copy is lost. The first is the default.
+// Which limits hold while a copy is lost.
 export const LOSS_RULES = ['strict', 'relaxed'];
 // With the relaxed rule, search and the start of sending have this long. Everything else keeps its limit.
 const RELAXED_MS = 30000;

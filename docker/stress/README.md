@@ -222,7 +222,7 @@ reader and `scoring.env` the settings. They contain no token and no content of a
 
 With them a run can be scored again, for example after a change of the scoring. The saved files stay as they are, and
 the exit code is the verdict on the limits alone. It says nothing about the checks for isolation, evidence and order, because
-their failures are not in these files. For them the exit code of the run itself counts. A series saves it in `exit`. After a single run, note it yourself. `run` is the folder of the run. Add `-e LOSS_RULE=strict` before the name of the image to choose the other rule.
+their failures are not in these files. For them the exit code of the run itself counts. A series saves it in `exit`. After a single run, note it yourself. `run` is the folder of the run. `scoring.env` holds the rule of that run, if one was given. Add `-e LOSS_RULE=relaxed` or `-e LOSS_RULE=strict` before the name of the image to choose one.
 
 ```bash
 docker build --tag auditflow-stress-score docker/stress

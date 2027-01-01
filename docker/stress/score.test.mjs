@@ -504,7 +504,7 @@ test('one run states its outcome under both rules, and the chosen one decides', 
     assert.deepEqual(r.lossRules[loss].judged, r.judged);
   }
   // The relaxed rule also judges the steady load without the time of the loss.
-  const {strict, relaxed} = withLoss(slow('load-01', 60000, 79000, 12000)).lossRules;
+  const {strict, relaxed} = withLoss(slow('load-01', 60000, 79000, 12000), {LOSS_RULE: 'strict'}).lossRules;
   assert.match(strict.missed.join(), /^load-01: 95% searchable within 12000 ms/);
   assert.deepEqual(relaxed.missed, withLoss(slow('load-01', 60000, 79000, 12000), {LOSS_RULE: 'relaxed'}).missed);
   // Without a loss there is nothing to decide.
