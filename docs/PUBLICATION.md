@@ -125,10 +125,19 @@ SELECT id, customer_id, refused_at, attempts, cardinality(event_ids) FROM event_
  WHERE refused_at IS NOT NULL AND acknowledged_at IS NULL;
 ```
 
-**A release can cause this too.** The check also writes each event again with the code of the running release and expects the same bytes.
-So before a release that changes how SQL is redacted or how an event is written as JSON, let `publication.waiting` and
-`blocked` reach zero with intake stopped. Otherwise batches that the older release stored can fail the check. Their evidence is
-intact then. Going back to the older release publishes them.
+**A release can cause this too**, if it changes how SQL is redacted or how an event is written as JSON. Enrichment and alerting both write
+each event again with the code of the running release and compare the result with the stored evidence. Enrichment then holds back an intact
+batch of the other release. Alerting is worse: it raises no alert for such an event and leaves no trace of that. So never let two releases with
+different forms work on the same events. Upgrade in this order:
+
+1. Stop intake.
+2. Wait until the lag of enrichment on the raw topic and the gauges `publication.waiting` and `publication.blocked` are zero. The gauges are up to 15 seconds old.
+3. Wait until the lag of alerting on the enriched topic is zero.
+4. Stop all copies of enrichment and alerting, and start the new ones.
+5. Start intake.
+
+To go back to the older release, follow the same steps. If the new release already holds back batches of the older one, stop intake first. Then run only the older
+enrichment and alerting until what it stored is published and read. Batches that the newer release stored fail the check there, and need the newer one again.
 
 ## Resuming from storage
 
