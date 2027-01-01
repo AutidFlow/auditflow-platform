@@ -62,6 +62,10 @@ class ListsReadOnlyTheirPageTest extends DatabaseTest {
         for (String rule : List.of("rule-0", "rule-1")) {
             insert("alert_rules", "rule_id", rule, "customer_id", "acme", "name", rule);
         }
+        // Postgres may read a table of a few rules as a whole for every alert. Whether it does depends on when it last counted the rows.
+        jdbc.update("""
+                INSERT INTO alert_rules (rule_id, customer_id, name)
+                SELECT 'more-' || i, CASE WHEN i % 2 = 0 THEN 'acme' ELSE 'beta' END, 'more-' || i FROM generate_series(1, 5000) i""");
         jdbc.update("""
                 INSERT INTO audit_events (event_id, customer_id, occurred_at, event_type, user_id)
                 SELECT 'e-' || lpad(i::text, 6, '0'), 'acme', ?::timestamptz, 'AUTH_EVENT', 'user-' || i % 2
@@ -74,7 +78,7 @@ class ListsReadOnlyTheirPageTest extends DatabaseTest {
                 INSERT INTO access_log (entry_id, customer_id, at, last_at, actor, operator, action, target)
                 SELECT lpad(i::text, 32, '0')::uuid, 'acme', ?::timestamptz, ?::timestamptz, 'admin', false, 'RULE_CHANGED', 'r'
                 FROM generate_series(1, ?) i""", AT.toString(), AT.toString(), ROWS);
-        jdbc.execute("ANALYZE audit_events, alert_history, access_log");
+        jdbc.execute("ANALYZE alert_rules, audit_events, alert_history, access_log");
         awaitOwnReads();
 
         String url = jdbc.execute((ConnectionCallback<String>) c -> c.getMetaData().getURL());
@@ -92,7 +96,7 @@ class ListsReadOnlyTheirPageTest extends DatabaseTest {
     @AfterEach
     void leaveNoDeadRows() {
         connection.destroy();
-        jdbc.execute("TRUNCATE audit_events, audit_event_counts, alert_history, access_log");
+        jdbc.execute("TRUNCATE alert_rules, audit_events, audit_event_counts, alert_history, access_log");
     }
 
     @Test
