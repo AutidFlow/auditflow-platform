@@ -277,6 +277,8 @@ class IntakeCopiesTest {
         startCopies(1, "--audit.ingestion.backlog.enabled=true");
         List<String> tokens = customers(2);
         fill(tokens.get(0));
+        // A new copy refuses until its first reading, and the filling tries again meanwhile
+        double beforeTheFirstReading = counted("no_measurement");
 
         // As if it had just spent everything, and for longer than this test takes
         sql("UPDATE intake_rates SET events_left = 0, measured_at = clock_timestamp() + interval '1 minute' WHERE customer_id = '"
@@ -291,7 +293,8 @@ class IntakeCopiesTest {
         assertThat(noRoom.headers().firstValue("Retry-After")).isEqualTo(overItsRate.headers().firstValue("Retry-After"));
         assertThat(counted("customer_rate")).isEqualTo(500);
         assertThat(counted("partition_room")).isEqualTo(500);
-        assertThat(counted("no_measurement") + counted("no_coordination")).isZero();
+        assertThat(counted("no_measurement")).isEqualTo(beforeTheFirstReading);
+        assertThat(counted("no_coordination")).isZero();
     }
 
     @Test
