@@ -8,7 +8,7 @@ import {highest, percentile, round, sum} from './percentiles.mjs';
 
 // The statements of PublicationQueue, as diagnosis.sql recognizes them too.
 const STATEMENTS = [['claim', /^\s*WITH next AS \(/], ['check', /^\s*WITH locked AS MATERIALIZED/],
-  ['settle', /^\s*UPDATE event_publications\s+SET acknowledged_at/]];
+  ['extend', /^\s*UPDATE event_publications\s+SET lease_until/], ['settle', /^\s*UPDATE event_publications\s+SET acknowledged_at/]];
 // The statement of AlertOutbox that takes the next alerts for delivery.
 export const CLAIM_ALERTS = 'claim alerts';
 const EXPLAINED = [...STATEMENTS, [CLAIM_ALERTS, /^\s*WITH RECURSIVE waiting AS \(/]];

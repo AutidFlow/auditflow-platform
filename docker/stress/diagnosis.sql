@@ -8,6 +8,7 @@ SELECT json_build_object('at', extract(epoch FROM clock_timestamp()) * 1000,
     'statements', (SELECT coalesce(json_object_agg(name, json_build_array(calls, ms, n, blocks)), '{}') FROM (
         SELECT CASE WHEN query LIKE 'WITH next AS (%' THEN 'claim'
                     WHEN query LIKE 'WITH locked AS MATERIALIZED%' THEN 'check'
+                    WHEN query ~ '^UPDATE event_publications\s+SET lease_until' THEN 'extend'
                     WHEN query ~ '^UPDATE event_publications\s+SET acknowledged_at' THEN 'settle'
                     WHEN query LIKE 'INSERT INTO event_publications%' THEN 'enqueue' END AS name,
                sum(calls) AS calls, sum(total_plan_time + total_exec_time) AS ms, sum(rows) AS n,
@@ -35,6 +36,7 @@ SELECT json_build_object('at', extract(epoch FROM clock_timestamp()) * 1000,
         SELECT usename, state, wait_event_type, wait_event,
                CASE WHEN ltrim(query, E' \n') LIKE 'WITH next AS (%' THEN 'claim'
                     WHEN ltrim(query, E' \n') LIKE 'WITH locked AS MATERIALIZED%' THEN 'check'
+                    WHEN ltrim(query, E' \n') ~ '^UPDATE event_publications\s+SET lease_until' THEN 'extend'
                     WHEN ltrim(query, E' \n') ~ '^UPDATE event_publications\s+SET acknowledged_at' THEN 'settle'
                     WHEN ltrim(query, E' \n') LIKE 'WITH RECURSIVE waiting AS (%' THEN 'claim alerts'
                     WHEN ltrim(query, E' \n') LIKE 'WITH turn AS MATERIALIZED (%' THEN 'hold alert'

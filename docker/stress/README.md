@@ -538,7 +538,7 @@ run as a baseline.
 
 - **Time by stage** is split into time with a backlog and without. A backlog is at least
   ten waiting batches for each publishing thread. `claim` finds the next batch,
-  `check` compares it with the stored events and `settle` records the acknowledgement.
+  `check` compares it with the stored events, `extend` extends its lease before it is sent, and `settle` records the acknowledgement.
   `workerPercent` is the share of the time of the threads that had a customer to
   work for. The rest is what the database does not see: checking digests, sending,
   waiting for Kafka, commits and the way to the database. `enqueue` belongs to storage.

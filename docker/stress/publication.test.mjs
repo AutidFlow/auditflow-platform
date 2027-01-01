@@ -4,6 +4,7 @@ import {fromLog, publication} from './publication.mjs';
 
 const CLAIM = 'WITH next AS (\n    SELECT q.id FROM event_publications q ...';
 const CHECK = 'WITH locked AS MATERIALIZED (\n    SELECT customer_id FROM event_publications ...';
+const EXTEND = "UPDATE event_publications\n   SET lease_until = clock_timestamp() + interval '30 seconds',\n       refused_at = CASE ...";
 const scan = (index, extra = {}) => ({'Node Type': 'Index Scan', 'Relation Name': 'event_publications', 'Index Name': index, 'Plan Rows': 1, 'Actual Rows': 1, ...extra});
 const log = (query, plan, ms = 1.5) => JSON.stringify({timestamp: '2026-12-29 14:00:01.250 UTC', user: 'demo_enrichment',
   backend_type: 'client backend', message: `duration: ${ms} ms  plan:\n${JSON.stringify({'Query Text': query, Plan: plan})}`});
@@ -20,6 +21,8 @@ test('plans of the publication queue are taken from the server log', () => {
   assert.equal(p.generic, false);
   assert.equal(fromLog(log(CHECK, scan('event_publications_pkey', {'Index Cond': '(id = $1)'}))).generic, true);
   assert.equal(fromLog(log(CHECK, scan('event_publications_pkey'))).statement, 'check');
+  // The lease of a batch is extended before it is sent.
+  assert.equal(fromLog(log(EXTEND, scan('event_publications_pkey')))?.statement, 'extend');
   assert.equal(fromLog(log('INSERT INTO audit_events ...', scan('x'))), null);
 });
 
@@ -36,7 +39,7 @@ test('automatic vacuum and analyze are taken from the server log', () => {
 // A sample every second. Calls, time, rows and blocks grow from the start of the server.
 const table = (dead, estimate) => ({live: 100, dead, modified: 5, estimate, pages: 3, indexPages: 9, vacuums: 0, analyzes: 0});
 const sample = (second, batches, done, extra = {}) => ({at: 1000 * second, batches, events: 100 * batches, customers: 16,
-  statements: {claim: [done + 5, 20 * done, done, 100 * done], check: [done, 10 * done, done, 0], settle: [done, 2 * done, done, 0]},
+  statements: {claim: [done + 5, 20 * done, done, 100 * done], check: [done, 10 * done, done, 0], extend: [done, 3 * done, done, 0], settle: [done, 2 * done, done, 0]},
   tables: {event_publications: table(second, 0)}, sessions: [], connections: 40, ...extra});
 
 test('the time of the workers is split by stage, with and without a backlog', () => {
@@ -49,9 +52,10 @@ test('the time of the workers is split by stage, with and without a backlog', ()
   assert.equal(b.settledBatches, 40);
   assert.deepEqual(b.stages.claim, {calls: 40, rows: 40, msPerCall: 20, blocksPerCall: 100, workerPercent: 20});
   assert.equal(b.stages.check.workerPercent, 10);
+  assert.equal(b.stages.extend.workerPercent, 3);
   assert.equal(b.stages.settle.workerPercent, 2);
-  // Two workers had 4 s for 40 batches, and the three statements took 32 ms of each 100 ms.
-  assert.deepEqual(b.rest, {msPerBatch: 68, workerPercent: 68});
+  // Two workers had 4 s for 40 batches, and the four statements took 35 ms of each 100 ms.
+  assert.deepEqual(b.rest, {msPerBatch: 65, workerPercent: 65});
   assert.deepEqual(b.sessions, [{role: 'demo_enrichment', state: 'idle in transaction', wait: 'Client/ClientRead', statement: 'check', mean: 2}]);
   assert.equal(split.noBacklog.seconds, 2);
   assert.equal(split.noBacklog.settledBatches, 20);
@@ -87,6 +91,6 @@ test('a backlog of one customer can use only one worker', () => {
   const one = {customers: 1};
   const {split} = publication({workers: 2, records: [], toLoader: at => at,
     samples: [sample(0, 400, 0, one), sample(1, 400, 10, one)]});
-  // One worker had 1 s for 10 batches, and the statements took 32 ms of each 100 ms.
-  assert.deepEqual(split.backlog.rest, {msPerBatch: 68, workerPercent: 68});
+  // One worker had 1 s for 10 batches, and the statements took 35 ms of each 100 ms.
+  assert.deepEqual(split.backlog.rest, {msPerBatch: 65, workerPercent: 65});
 });
