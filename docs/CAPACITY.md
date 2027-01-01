@@ -7,7 +7,7 @@ They are no promise for other hardware, for a cloud or for a longer time. Before
 
 - **While every copy of every service runs**, all agreed limits held for every customer in every valid run.
 - **While a copy is lost**, no event was lost or stored twice, but after the loss of a copy of enrichment some
-  customers wait for 10 to 15 seconds. Whether that is acceptable [is not decided](#not-decided-yet).
+  customers wait for 10 to 15 seconds. So [two limits are wider](#while-a-copy-is-lost) for a minute, and all runs met them.
 - **The database needs at least 1.5 GB of memory (1,536 MB)** for this load. The separate runs of the collector had 384 MB.
 
 ## The agreed load and its limits
@@ -30,6 +30,9 @@ include refusals and the pauses before another attempt.
 | Required alert confirmed by its receiver, also in the first minutes of a new deployment | 30 seconds |
 | First attempt behind the schedule of the sender | 2 seconds. 30 for the largest customer in a burst and until its queue is empty. |
 | Every queue empty after a burst | 5 minutes |
+
+**In the minute after the loss of a copy** of a service, search and the first attempt may take 30 seconds for every customer. The maintainer
+decided that on 1 January 2027, after the runs on this page. All other limits stay.
 
 A sender that waits for refused or slow batches falls behind its schedule. Without the limit for the first attempt that wait would stay hidden.
 
@@ -146,12 +149,12 @@ These are the slowest 95% of any customer in the minute after each loss, over al
 | Alerting | 0.80 | 1.33 | 14.97 | 0.37 |
 | Gateway | 0.56 | 1.25 | 1.38 | 0.39 |
 
-Whether the two bold values are a miss depends on the rule for a lost copy. Both rules were applied to the same measurements:
+The two bold values are over the usual limits and within those for the minute after a loss. The test can apply two rules to the same measurements. `relaxed` is the agreed one:
 
 | Rule | Limits in the minute after a loss | Runs within all limits |
 | --- | --- | --- |
-| `strict` | The same as always, apart from the working values below | **0 of 4** |
-| `relaxed` | 30 seconds for search and for the time behind the schedule. 2 seconds for acceptance and 30 for alerts stay. | **4 of 4** |
+| `relaxed`, agreed | 30 seconds for search and for the time behind the schedule. 2 seconds for acceptance and 30 for alerts stay. | **4 of 4** |
+| `strict`, for comparison | The same as always, apart from the working values below | **0 of 4** |
 
 **Single requests waited longer.** The table shows 95% of the events. After the loss of the copy of enrichment the slowest request took 6.2 to 13.6 seconds until it was accepted, and in
 three of the four runs two requests took more than 10 seconds, one of the largest customer and one of a small one. That small customer needed up to 16.7% more attempts
@@ -182,12 +185,11 @@ the default rate and burst of a customer. Intake checked its backlog as in the l
 
 ## Not decided yet
 
-The first is an open decision of the maintainer. The last three are working values, with which the runs were judged. Nobody has agreed to any of them.
+These are working values, with which the runs were judged. Nobody has agreed to any of them.
 
 | Question | State |
 | --- | --- |
-| Which limits hold while a copy is lost? | Measured with [both rules](#while-a-copy-is-lost). The test uses `strict` unless told otherwise. Neither rule limits how long a single affected request may take. |
-| How often may a sender be refused? | Working value: at most 1% more attempts for each customer in steady load and 5% in a burst, and no batch accepted later than 10 seconds after its first attempt. Counted from two minutes after the start and without requests that a loss affected. So counted, the most was 4.17% in a burst, which was a single refusal of a small customer, and the slowest batch took 3.2 seconds. |
+| How often may a sender be refused? | Working value: at most 1% more attempts for each customer in steady load and 5% in a burst, and no batch accepted later than 10 seconds after its first attempt. Counted from two minutes after the start and without requests that a loss affected. How long a single request may take [after a loss](#while-a-copy-is-lost) has no limit. Otherwise the most was 4.17% in a burst, which was a single refusal of a small customer, and the slowest batch took 3.2 seconds. |
 | How much headroom must a build have? | Working value: 6,500 events per second, 30% above the steady load. |
 | How often may an auditor be refused? | Working value: at most half of the requests of a kind after one more attempt. |
 
@@ -209,7 +211,7 @@ The first is an open decision of the maintainer. The last three are working valu
 ## Repeat the measurement
 
 ```bash
-LOSS_RULE=strict DATABASE_MEMORY_MB=1536 REPEATS=3 bash docker/stress/series.sh docker/stress/qualification.list target/stress/qualification
+LOSS_RULE=relaxed DATABASE_MEMORY_MB=1536 REPEATS=3 bash docker/stress/series.sh docker/stress/qualification.list target/stress/qualification
 ```
 
 This takes more than three hours. Close other programs first. The output gives the result with both rules for a lost copy, and names the working values.

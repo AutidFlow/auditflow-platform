@@ -161,7 +161,7 @@ batches wait behind it. The schedule does not wait. `PER_TENANT` and
 | `INTAKE_COPIES` | 1 | Copies of the ingestion service, 1 to 3 |
 | `ENRICHMENT_COPIES`, `GATEWAY_COPIES`, `ALERTING_COPIES` | 1, 1, 1 | Copies of these services, 1 or 2 each. See [below](#run-several-copies). |
 | `LOSE`, `LOST_SECONDS` | none, 30 | Copies that are lost on purpose and for how long, see [below](#lose-a-copy) |
-| `LOSS_RULE` | strict | Which limits hold while a copy is lost: `strict` or `relaxed`, see [below](#lose-a-copy) |
+| `LOSS_RULE` | relaxed | Which limits hold while a copy is lost: `strict` or `relaxed`, see [below](#lose-a-copy) |
 | `DATABASE_MEMORY_MB` | 384 | Memory of the database container, 384 or 1536. See [what it changes](../../docs/DATABASE.md#memory). |
 | `CUSTOMER_RATE_LIMIT`, `CUSTOMER_BURST` | 6000, 20000 | Events per second that intake allows one customer, and how many at once |
 | `QUALIFICATION` | 0 | 1 also judges the burst, the first alerts and repeated attempts, and refuses other limits than those of the qualification and settings that would take a check away, see [below](#qualify-a-build) |
@@ -222,7 +222,7 @@ reader and `scoring.env` the settings. They contain no token and no content of a
 
 With them a run can be scored again, for example after a change of the scoring. The saved files stay as they are, and
 the exit code is the verdict on the limits alone. It says nothing about the checks for isolation, evidence and order, because
-their failures are not in these files. For them the exit code of the run itself counts. A series saves it in `exit`. After a single run, note it yourself. `run` is the folder of the run. Add `-e LOSS_RULE=relaxed` before the name of the image to choose the other rule.
+their failures are not in these files. For them the exit code of the run itself counts. A series saves it in `exit`. After a single run, note it yourself. `run` is the folder of the run. Add `-e LOSS_RULE=strict` before the name of the image to choose the other rule.
 
 ```bash
 docker build --tag auditflow-stress-score docker/stress
@@ -490,10 +490,10 @@ the next loss comes after that. The engine says when the copy ended and started.
 - **The time of a loss** is the minute after it. The events and alerts that were due in it, or
   were still under way when the copy went, are judged by themselves for each customer. In a long run the
   95% of the whole steady load would hide them.
-- **`LOSS_RULE=strict`** is the default. All limits hold during a loss too, and in the steady load with it.
-- **`LOSS_RULE=relaxed`** allows 30 seconds for search and for the start of sending during that minute.
+- **`LOSS_RULE=relaxed`** is the default and [the agreed rule](../../docs/CAPACITY.md#the-agreed-load-and-its-limits). It allows 30 seconds for search and for the start of sending during that minute.
   The limits for acceptance, 2 seconds, and for alerts, 30 seconds, stay the same.
   The rest of the steady load is judged without that time and keeps all limits.
+- **`LOSS_RULE=strict`** is for comparison. All limits hold during a loss too, and in the steady load with it.
 - **One run answers for both rules.** The summary, and `lossRules` in the file, state the outcome and its reasons with each of them,
   from the same measurements. The verdict and the exit code follow the chosen rule. The checks after the verdict are the same for both.
 - **Nothing may be lost** with either rule. All events and alerts have to arrive, and the final checks stay
@@ -633,17 +633,17 @@ MySQL collector with 250 rows per second, which was agreed separately.
 | `hanging` | 40 customers. 20 receivers never answer and one is slow. Without auditors. | 14 |
 
 ```bash
-LOSS_RULE=strict DATABASE_MEMORY_MB=1536 REPEATS=3 bash docker/stress/series.sh docker/stress/qualification.list target/stress/qualification
+LOSS_RULE=relaxed DATABASE_MEMORY_MB=1536 REPEATS=3 bash docker/stress/series.sh docker/stress/qualification.list target/stress/qualification
 ```
 
 These are the times on the PC of [the last qualification](../../docs/CAPACITY.md#where-and-how-it-was-measured), with the layers of the build already in the cache.
 Three repeats take more than three hours. Close other programs, and keep the PC awake. Every run builds the checkout as it is then, so do not change it before the series ends. Two rules are not in the list,
 because they decide what a pass means: the limits [during a loss](#lose-a-copy) and the
-[memory of the database](../../docs/DATABASE.md#memory). Without them the runs use the strict rule and 384 MB.
+[memory of the database](../../docs/DATABASE.md#memory). Without them the runs use the relaxed rule and 384 MB.
 Take another folder for other rules. A build is qualified only for the rules that the table names, and
 only if every run of every configuration has met its limits, the collector included. The rule for a loss decides only about `complete`,
 and the output [answers for both](#lose-a-copy), so one series is enough for either. The memory needs a series for each value.
-A build has to pass with 1,536 MB, which the supported load [requires](../../docs/CAPACITY.md#what-this-load-needs). Which rule for a loss it has to meet [is not decided](../../docs/CAPACITY.md#not-decided-yet).
+A build has to pass with 1,536 MB, which the supported load [requires](../../docs/CAPACITY.md#what-this-load-needs). While a copy is lost it has to meet the relaxed rule.
 Neither rule applies to the collector. Its stack has one copy each of ingestion, enrichment and the gateway, 384 MB for the database and the default rate and burst of a customer.
 
 The runs use `QUALIFICATION=1`. For a line with it `series.sh` takes only `LOSS_RULE` and `DATABASE_MEMORY_MB` from the environment.

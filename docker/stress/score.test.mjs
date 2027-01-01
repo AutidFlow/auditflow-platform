@@ -477,7 +477,7 @@ const slow = (customer, from, to, ms) => ({stored}) => {
 test('a run with a lost copy names its rules and what happened to the copy', () => {
   const r = withLoss();
   assert.deepEqual([r.verdict, r.missed, r.unfit], ['pass', [], []]);
-  assert.deepEqual(r.rules, {loss: 'strict', databaseMemoryMb: 384, customerEventsPerSecond: 6000, customerBurst: 20000, qualification: false});
+  assert.deepEqual(r.rules, {loss: 'relaxed', databaseMemoryMb: 384, customerEventsPerSecond: 6000, customerBurst: 20000, qualification: false});
   assert.deepEqual(r.losses, [{...LOSS, askedMs: 70000, fromMs: 70000, toMs: 130000, startedMs: 100000, healthyMs: 117000, outMs: 71500, backMs: 118000}]);
   assert.deepEqual(r.judged.map(j => j.name), ['', ', while copy 2 of intake was lost']);
   assert.deepEqual(r.judged[1].worst.searchable, {customer: 'load-01', p95: 1000});
@@ -486,10 +486,11 @@ test('a run with a lost copy names its rules and what happened to the copy', () 
 test('a delay during a loss counts, although the whole steady load hides it', () => {
   // Four of a hundred batches, but four of the thirty during the loss.
   const late = slow('load-02', 71000, 79000, 12000);
-  const strict = withLoss(late);
+  const strict = withLoss(late, {LOSS_RULE: 'strict'});
   assert.equal(strict.customers['load-02'].steady.searchable.fromFirstAttempt.p95, 1000);
   assert.deepEqual(strict.missed, ['load-02, while copy 2 of intake was lost: 95% searchable within 12000 ms, limit 10000 ms']);
-  const relaxed = withLoss(late, {LOSS_RULE: 'relaxed'});
+  // The agreed rule, and so the default
+  const relaxed = withLoss(late);
   assert.deepEqual([relaxed.verdict, relaxed.rules.loss], ['pass', 'relaxed']);
   assert.match(withLoss(slow('load-02', 71000, 79000, 31000), {LOSS_RULE: 'relaxed'}).missed.join(), /lost: 95% searchable within 31000 ms, limit 30000 ms/);
 });

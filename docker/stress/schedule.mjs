@@ -51,8 +51,8 @@ function number(env, name, fallback, min, max) {
 
 // Rules that decide what a result means. Every result names them. The first of each is the default.
 const DATABASE_MEMORY_MB = [384, 1536];
-function oneOf(env, name, allowed) {
-  const value = allowed.find(a => String(a) === (env[name] || String(allowed[0])));
+function oneOf(env, name, allowed, usual = allowed[0]) {
+  const value = allowed.find(a => String(a) === (env[name] || String(usual)));
   if (value === undefined) throw Error(`${name} must be ${allowed.join(' or ')}`);
   return value;
 }
@@ -103,7 +103,7 @@ export function settings(env) {
     },
     diagnose: number(env, 'DIAGNOSE', 0, 0, 1) === 1,
     rules: {
-      loss: oneOf(env, 'LOSS_RULE', LOSS_RULES),
+      loss: oneOf(env, 'LOSS_RULE', LOSS_RULES, 'relaxed'),
       databaseMemoryMb: oneOf(env, 'DATABASE_MEMORY_MB', DATABASE_MEMORY_MB),
       // What intake allows one customer. The overlay for throughput has the same defaults.
       customerEventsPerSecond: number(env, 'CUSTOMER_RATE_LIMIT', 6000, 1, 50000),

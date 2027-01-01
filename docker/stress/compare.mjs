@@ -130,7 +130,7 @@ export function compare(runs) {
     const all = mixed.includes(name) ? [] : scored.map(r => figures(r.result));
     const column = key => all.map(f => f[key]).filter(v => v !== undefined && v !== null);
     const tool = own.find(r => r.result)?.result.tool ?? 'platform';
-    // What a lost copy means is not decided by the figures, so both rules are applied to the same runs. A run
+    // Relaxed is the agreed rule for a lost copy. Both are applied to the same runs, to show what it allows. A run
     // can be unfit with one rule and scored with the other. A failed check counts for neither.
     const either = own.filter(r => r.result?.lossRules && VERDICTS[r.exit] && !contradiction(r)).map(r => r.result);
     return {name, tool, rules: [...new Set(own.filter(r => r.result).map(r => rulesOf(r.result)))].join(' or ') || 'unknown', runs: own.length, scored: scored.length, met: scored.filter(r => r.exit === 0).length,
